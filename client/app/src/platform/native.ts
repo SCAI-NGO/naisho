@@ -29,6 +29,8 @@ export async function wipeWebViewData(): Promise<void> {
     // Storage unavailable: nothing to forget.
   }
   if (isNative()) await NaishoNative.wipeWebData();
+  // The PWA: drop the browser's push subscription, so a wiped device is never woken again (its endpoint dies).
+  if (import.meta.env.VITE_NAISHO_PWA === '1') await (await import('../pwa/client')).unsubscribe();
 }
 
 // ---------------------------------------------------------------------------------------------------------------

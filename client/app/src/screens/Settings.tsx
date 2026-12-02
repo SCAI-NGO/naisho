@@ -9,6 +9,7 @@ import { CodeShare } from '../components/Codes';
 import { ConfirmDialog } from '../components/Dialog';
 import { Button, ErrorLine, Field, formatBytes, Section, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
+import { NotificationsSettings } from '../components/NotificationsSettings';
 import { MIN_PASSWORD } from './Onboarding';
 import pkg from '../../package.json';
 
@@ -35,6 +36,7 @@ export function Settings() {
             )}
           </div>
         </Section>
+        <NotificationsSettings />
         <Storage />
         {session.isAdmin && (
           <Section title="Administration">

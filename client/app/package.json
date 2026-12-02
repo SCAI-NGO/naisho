@@ -9,6 +9,8 @@
     "dev:mock": "VITE_NAISHO_MOCK=1 vite",
     "build": "tsc -p . && vite build",
     "build:mock": "VITE_NAISHO_MOCK=1 vite build --outDir dist-mock",
+    "build:pwa": "tsc -p . && vite build --mode pwa",
+    "preview:pwa": "vite preview --mode pwa --outDir dist-pwa",
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc -p .",
