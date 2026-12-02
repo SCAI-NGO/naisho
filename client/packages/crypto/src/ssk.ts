@@ -7,20 +7,26 @@ import { open, seal } from './aead.js';
 import { type Bytes, concat, utf8 } from './bytes.js';
 import { hkdf } from './kdf.js';
 
-export const sskWrapId = (trustSecret: Bytes, ownerIdentityKey: Bytes): Promise<Bytes> =>
-  hkdf(trustSecret, concat(utf8('naisho/v1/ssk-wrap-id/'), ownerIdentityKey));
+// `salt` is empty for an account's first SSK (generation 0). After a device removal the owner rotates its SSK and
+// sends a fresh 32-byte salt to its contacts over MLS only (spec §9): a removed device still knows the trust
+// secrets, but without the salt it can neither find nor open the new wraps.
 
-const sskWrapKey = (trustSecret: Bytes, ownerIdentityKey: Bytes): Promise<Bytes> =>
-  hkdf(trustSecret, concat(utf8('naisho/v1/ssk-wrap-key/'), ownerIdentityKey));
+const NO_SALT = new Uint8Array(0);
 
-export async function wrapSsk(trustSecret: Bytes, ownerIdentityKey: Bytes, ssk: Bytes): Promise<{ wrapId: Bytes; wrap: Bytes }> {
-  const wrapId = await sskWrapId(trustSecret, ownerIdentityKey);
-  return { wrapId, wrap: seal(await sskWrapKey(trustSecret, ownerIdentityKey), ssk, wrapId) };
+export const sskWrapId = (trustSecret: Bytes, ownerIdentityKey: Bytes, salt: Bytes = NO_SALT): Promise<Bytes> =>
+  hkdf(trustSecret, concat(utf8('naisho/v1/ssk-wrap-id/'), ownerIdentityKey, salt));
+
+const sskWrapKey = (trustSecret: Bytes, ownerIdentityKey: Bytes, salt: Bytes): Promise<Bytes> =>
+  hkdf(trustSecret, concat(utf8('naisho/v1/ssk-wrap-key/'), ownerIdentityKey, salt));
+
+export async function wrapSsk(trustSecret: Bytes, ownerIdentityKey: Bytes, ssk: Bytes, salt: Bytes = NO_SALT): Promise<{ wrapId: Bytes; wrap: Bytes }> {
+  const wrapId = await sskWrapId(trustSecret, ownerIdentityKey, salt);
+  return { wrapId, wrap: seal(await sskWrapKey(trustSecret, ownerIdentityKey, salt), ssk, wrapId) };
 }
 
-export async function unwrapSsk(trustSecret: Bytes, ownerIdentityKey: Bytes, wrap: Bytes): Promise<Bytes> {
-  const wrapId = await sskWrapId(trustSecret, ownerIdentityKey);
-  const ssk = open(await sskWrapKey(trustSecret, ownerIdentityKey), wrap, wrapId);
+export async function unwrapSsk(trustSecret: Bytes, ownerIdentityKey: Bytes, wrap: Bytes, salt: Bytes = NO_SALT): Promise<Bytes> {
+  const wrapId = await sskWrapId(trustSecret, ownerIdentityKey, salt);
+  const ssk = open(await sskWrapKey(trustSecret, ownerIdentityKey, salt), wrap, wrapId);
   if (ssk.length !== 32) throw new Error('ssk: bad key');
   return ssk;
 }

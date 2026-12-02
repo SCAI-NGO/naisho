@@ -123,8 +123,11 @@ export interface DeviceLinkOffer {
   code: ShareCode;
   /** Resolves when the new device has connected, with a 6-digit code to compare on both screens. */
   waitForDevice(): Promise<{ confirmationCode: string }>;
-  /** The user confirmed the codes match: transfer and approve. */
-  approve(onProgress?: (fraction: number) => void): Promise<void>;
+  /**
+   * The user typed the 6-digit code shown on the new device (`confirmationCode`, must equal the one
+   * `waitForDevice` returned, else `link-code-mismatch`) and the account password: transfer and approve.
+   */
+  approve(password: string, confirmationCode: string, onProgress?: (fraction: number) => void): Promise<void>;
   cancel(): void;
 }
 
@@ -185,13 +188,14 @@ export interface Naisho {
 
   // Devices, security, storage
   devices(): Promise<DeviceInfo[]>;
-  removeDevice(deviceId: string): Promise<void>;
+  /** Sensitive calls take the current password (server re-authentication, spec §4.4); the duress password wipes. */
+  removeDevice(deviceId: string, password: string): Promise<void>;
   changePassword(oldPassword: string, newPassword: string): Promise<void>;
   hasDuressPassword(): Promise<boolean>;
   setDuressPassword(currentPassword: string, duressPassword: string): Promise<void>;
-  removeDuressPassword(): Promise<void>;
+  removeDuressPassword(password: string): Promise<void>;
   /** "Destroy my account now": the same as a duress login (spec §8). */
-  destroyAccount(): Promise<void>;
+  destroyAccount(password: string): Promise<void>;
   usage(): Promise<UsageInfo>;
 
   // Admin (only for admins)

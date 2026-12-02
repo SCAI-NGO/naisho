@@ -217,15 +217,15 @@ describe('groups', () => {
     // A malicious inviter skips the vote: carol refuses the commit and flags the group.
     const anyA = a.n as unknown as {
       run<T>(f: () => Promise<T>): Promise<T>;
-      ctx: { groups: Map<string, { groupId: Uint8Array }>; mls: { addMembers(g: Uint8Array, k: Uint8Array[]): unknown }; contacts: Map<string, { poolId: Uint8Array; identityKey: Uint8Array }> };
-      claimFor(c: unknown, p: Uint8Array, i: Uint8Array): Promise<{ kps: Uint8Array[]; routes: Uint8Array[] }>;
+      ctx: { groups: Map<string, { groupId: Uint8Array }>; mls: { addMembers(g: Uint8Array, k: Uint8Array[]): unknown }; contacts: Map<string, { poolId: Uint8Array; poolSecret: Uint8Array; identityKey: Uint8Array }> };
+      claimFor(c: unknown, p: Uint8Array, s: Uint8Array, i: Uint8Array): Promise<{ kps: Uint8Array[]; routes: Uint8Array[] }>;
       groupCommit(c: unknown, g: unknown, make: () => unknown, routes: Uint8Array[]): Promise<boolean>;
     };
     await anyA.run(async () => {
       const ctx = anyA.ctx;
       const g = ctx.groups.get(chatId.slice(2))!;
       const dave = ctx.contacts.get(ids.d)!;
-      const { kps, routes } = await anyA.claimFor(ctx, dave.poolId, dave.identityKey);
+      const { kps, routes } = await anyA.claimFor(ctx, dave.poolId, dave.poolSecret, dave.identityKey);
       await anyA.groupCommit(ctx, g, () => ctx.mls.addMembers(g.groupId, kps), routes);
     });
     await until(async () => (await groupOn(c))?.compromised, 'carol flags the group');
@@ -255,7 +255,7 @@ describe('device linking', () => {
     const [offerCode, joinCode] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
     expect(offerCode.confirmationCode).toMatch(/^\d{6}$/);
     expect(joinCode.confirmationCode).toBe(offerCode.confirmationCode);
-    const [, session] = await Promise.all([offer.approve(), join.complete()]);
+    const [, session] = await Promise.all([offer.approve('pw-alice', joinCode.confirmationCode), join.complete()]);
     expect(session.accountId).toBe((await a.n.devices()).find((d) => d.current) && session.accountId);
 
     expect((await a2.n.contacts())[0]).toMatchObject({ id: t.bId, state: 'trusted', displayName: 'bob' });
@@ -284,12 +284,12 @@ describe('device linking', () => {
     await a2.n.login('login-alice', 'pw-alice');
     const offer = a.n.startDeviceLink();
     const join = a2.n.joinDeviceLink();
-    await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
-    await Promise.all([offer.approve(), join.complete()]);
+    const [, shown] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
+    await Promise.all([offer.approve('pw-alice', shown.confirmationCode), join.complete()]);
     // Both devices listen on the account signal route before the destruction (the signal is best effort).
     const signalRoute = b64url((a2.n as unknown as { ctx: { account: { signalRoute: Uint8Array } } }).ctx.account.signalRoute);
     await until(() => [...server.sockets].filter((s) => s.routes.has(signalRoute)).length === 2, 'both devices subscribed');
-    await a.n.destroyAccount();
+    await a.n.destroyAccount('pw-alice');
     await until(() => a2.events.find((e) => e.type === 'wiped'), 'a2 wiped');
     expect(a2.secure.map.size).toBe(0);
     expect(a.secure.map.size).toBe(0);

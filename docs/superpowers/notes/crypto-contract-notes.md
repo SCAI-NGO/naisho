@@ -66,7 +66,8 @@ needs the server to agree (marked **server**) or the spec to be updated (marked 
     use: the leaf credential must verify, name the expected identity key and the same deviceId the server listed —
     otherwise a server could slip its own device into a group.
 21. **Local database**: values are sealed with the local DB key; message rows keep a keyed tag of the chat id and the
-    timestamp in the clear (for listing and the retention purge).
+    UTC day of the message in the clear (for listing and the retention purge); the exact time is sealed and a day's
+    messages are ordered in memory (audit L3).
 
 ## Facade additions (no existing signature changed incompatibly)
 
@@ -85,8 +86,8 @@ needs the server to agree (marked **server**) or the spec to be updated (marked 
   plugin first).
 - Pending add proposals (votes) are kept in memory; an app restart during a vote drops it (the inviter can retry).
 - Upload resume across app restarts (within a session, chunks are retried with backoff).
-- Key rotation after a device is removed (the removed device leaves all groups, but its copy of MK, the identity key
-  and the SSK are not rotated).
+- Identity-key and MK rotation after a device is removed (the SSK and signal key are rotated and the device list
+  shuts the device out, spec §6.5 and ADR 0001; the removed device keeps the identity key and MK).
 - Client-side enforcement of `maxGroupMembers` (the server's limit applies).
 
 ## Resolved in integration (2026-12-02)

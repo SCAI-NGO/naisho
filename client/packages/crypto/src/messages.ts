@@ -24,11 +24,14 @@ export interface SyncedContact {
   id: string;
   identityKey: Bytes;
   poolId: Bytes;
+  poolSecret: Bytes;
   trustSecret: Bytes;
   displayName: string;
   state: 'pending' | 'trusted' | 'revoked';
   trustedAt: number;
   trustCursor: number;
+  deviceList?: Bytes; // the contact's signed device list (spec §6.5)
+  sskSalts?: Bytes[]; // the contact's SSK wrap salts by generation (spec §9); absent = generation 0 only
 }
 
 export type Body =
@@ -36,12 +39,39 @@ export type Body =
   | { type: 'attachment'; attachment: AttachmentRef }
   | { type: 'delivered'; ids: string[] }
   | { type: 'add-proposal'; candidateIdentityKey: Bytes; proposalId: string }
-  | { type: 'add-vote'; proposalId: string; trust: boolean }
+  | { type: 'add-vote'; proposalId: string; sealed: Bytes } // AEAD under HKDF(trustSecret with the proposer, "naisho/v1/vote-key")
   | { type: 'group-meta'; kind: 'self' | 'direct' | 'group'; name?: string }
   | { type: 'profile'; displayName: string }
-  | { type: 'self-sync'; contact?: SyncedContact; displayName?: string; hasDuress?: boolean };
+  | { type: 'device-list'; list: Bytes }
+  | { type: 'ssk-rekey'; salt: Bytes }
+  | {
+      type: 'self-sync';
+      contact?: SyncedContact;
+      displayName?: string;
+      hasDuress?: boolean;
+      deviceList?: Bytes;
+      ssk?: { key: Bytes; salt: Bytes };
+      signal?: { route: Bytes; key: Bytes };
+    };
 
 export type Payload = { v: 1; id: string; at: number } & Body;
+
+/**
+ * A received file name, made safe to show and to save (audit L5): no path separators, control characters or
+ * bidirectional overrides (which can disguise "exe.pdf" as "fdp.exe"), no leading dots, at most 255 bytes of UTF-8.
+ */
+export function sanitiseFileName(name: string): string {
+  let n = name
+    .normalize('NFC')
+    .replace(/[\/\\:]/g, '_')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+    .replace(/^\.+/, '');
+  const enc = new TextEncoder();
+  while (enc.encode(n).length > 255) n = Array.from(n).slice(0, -1).join('');
+  return n || 'file';
+}
 
 export function encodePayload(p: Payload): Bytes {
   return padBucket(encode(p, { ignoreUndefined: true }));
@@ -74,11 +104,15 @@ export function decodePayload(bytes: Bytes): Payload | null {
     case 'add-proposal':
       return bin(p.candidateIdentityKey, 32) && str(p.proposalId, 64) ? (p as Payload) : null;
     case 'add-vote':
-      return str(p.proposalId, 64) && typeof p.trust === 'boolean' ? (p as Payload) : null;
+      return str(p.proposalId, 64) && bin(p.sealed) && p.sealed.length <= 256 ? (p as Payload) : null;
     case 'group-meta':
       return (p.kind === 'self' || p.kind === 'direct' || p.kind === 'group') && (p.name === undefined || str(p.name, 200)) ? (p as Payload) : null;
     case 'profile':
       return str(p.displayName, 200) ? (p as Payload) : null;
+    case 'device-list':
+      return bin(p.list) && p.list.length <= 8192 ? (p as Payload) : null;
+    case 'ssk-rekey':
+      return bin(p.salt, 32) ? (p as Payload) : null;
     case 'self-sync':
       return p as Payload; // only accepted from own devices; validated where used
     default:

@@ -28,7 +28,7 @@ Calls made by Claude without Chris (marked so they can be checked):
 - **C2 — Login name.** OPAQUE needs a handle to find the record. Users pick a private *login name* that is never shown to anyone; the server stores only `SHA-256("naisho/v1/login" ‖ instanceSalt ‖ lowercase(loginName))`. Display names are separate and end-to-end encrypted. The README says to pick a login name that does not identify you.
 - **C3 — Two OPAQUE slots in every login.** Each login runs two OPAQUE logins in parallel (slot 0 = real, slot 1 = duress). The server answers both, with opaque-ke's dummy record only for an unknown login name. Every account holds **two real records from its registration on**: slot 1 is registered with a random password the client discards, and a duress password replaces it (audit H2: a missing slot-1 record in the keys database would show who has no duress password). The client can finish at most one slot.
 - **C4 — Per-device MK wraps with a device secret.** The server stores, per device, `Outer(exportKey, Inner(deviceSecret, MK))`. A compelled server handing out wraps gives nothing to someone who only has the password; a wiped device plus a pre-event DB snapshot gives nothing either.
-- **C5 — Routing capabilities.** Mailboxes ("routes") are 32-byte random or derived identifiers; knowing a route id is the capability to read and post. MLS group routes rotate every epoch (derived from the MLS exporter). The database holds no account-to-route mapping. Every realtime connection is authenticated by a session (membership), so the server *process* could correlate session and routes in RAM; it does not store or log it. Unlinkable access tokens (RFC 9474 blind signatures) are the roadmap item that turns this "won't" into "can't".
+- **C5 — Routing capabilities.** Mailboxes ("routes") are 32-byte random or derived identifiers; knowing a route id is the capability to read and post. MLS group routes rotate every epoch (derived from the MLS exporter). The database holds no account-to-route mapping. Every realtime connection is authenticated by a session (membership), so the server *process* could correlate session and routes in RAM; it does not store or log it. Unlinkable access tokens (RFC 9474 blind signatures) are the roadmap item that turns this "won't" into "can't". The same holds for trust edges: `GET /ssk/{wrapId}`, `watch` and `POST /pools/{poolId}/claim` are made with a session, so the running server can see which account fetches whose wrap or claims whose pool. The database stores no such link. To blunt timing correlation the client fetches wraps after login in random order spread over ~8 s (on demand when a message needs a key earlier), pauses a random 0–30 s before auto-creating the 1:1 chat after a trust exchange, and claims the peer's and its own pool up to 1.5 s apart. That is mitigation, not hiding (audit M5).
 - **C6 — UnifiedPush.** The server side (endpoint registration, payload-free wake) ships in v1. The Android client side needs a native plugin; v1 reconnects on foreground and the plugin follows (tracked in README roadmap).
 - **C7 — No offline unlock.** Opening the app always needs the server (OPAQUE → MK wrap). This is the price of remote-share Jericho and SSK revocability, and consistent with brief §6.2 (no offline history).
 
@@ -181,12 +181,14 @@ Server → client:
 | `{ t: "ok" }` | auth accepted; also carries `retention: { messagesDays, attachmentsDays }` |
 | `{ t: "msg", r, s, k, b, at }` | message `s` on route `r` |
 | `{ t: "ack", id, s }` / `{ t: "nack", id, e }` | publish result; `e ∈ { epoch-closed, too-large, rate-limited, bad-request }` |
-| `{ t: "revoked", w }` | SSK wrap `w` was deleted |
+| `{ t: "revoked", w }` | SSK wrap `w` was deleted. A hint only: the client drops the sender's key and history only after `GET /ssk/{w}` answers `404` |
 | `{ t: "pong" }` | |
+
+Clients clamp the announced retention to 1–365 days. A pushed message whose `s` jumps past `cursor + 1` (with a cursor already set) makes the client fetch the gap over HTTP first; the pushed message is processed only if the route really holds it, so one inflated seq cannot skip messages. A login answer naming this device pending never deletes local data; the old database goes only when a new device link completes (audit L1).
 
 HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b, x? }` → `{ s }` (`409 epoch-closed`, `413 too-large`, `400 bad-request` for `x < 60` or a non-integer `x`). Messages past their `expireAt` are no longer served, even before the TTL monitor removes them. Routes may be used with a full or a `pending-device` session.
 
-A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way.
+A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way. A commit whose ack was lost keeps its pending state: the client reads the route over HTTP and merges if the stored commit is byte-identical to its own, retries if the route has no commit, and otherwise processes the other commit. A device that still cannot follow a group (after `epoch-closed`, catching up leaves it on the same route) drops its copy and posts `resync { groupId, deviceId }` on the account signal route (at most every 10 minutes per group); the own device with the lowest leaf in that group removes the stuck leaf and re-adds the device from a fresh KeyPackage (listed devices only, §6.5), and the stuck device accepts that Welcome for the group it already knew (audit M7).
 
 ### 5.1.1 Errors and identifiers
 
@@ -217,14 +219,14 @@ Each account has a random 32-byte `poolId` (in account state, shared with contac
 
 ### 6.2 1:1 chats
 
-A 1:1 chat is an MLS group containing all devices of both accounts. After the trust exchange the side with the lexicographically smaller identity key creates it; if both create one anyway, both serve the same chat and sending uses the one with the smaller group id. The Welcome goes to each device's welcome route.
+A 1:1 chat is an MLS group containing all devices of both accounts, and nobody else: a client refuses a commit that adds a leaf of any third account to a direct group and flags a Welcome to a "direct" group with other than exactly one other account (both → "compromised", not sendable); a chat's `memberIds` always come from the MLS member list. Reason: the UI shows a 1:1 chat as two people, so a peer could otherwise hide a listener (audit M1). After the trust exchange the side with the lexicographically smaller identity key creates it; if both create one anyway, both serve the same chat and sending uses the one with the smaller group id. The Welcome goes to each device's welcome route.
 
 A welcome-route body is MessagePack `{ w: <MLS Welcome>, m: AEAD(MLS-Exporter("naisho/v1/group-meta", groupId, 32), { kind, name }, ad = groupId) }`: the group's kind (`self`, `direct`, `group`) and name travel with the Welcome, readable only by members of the new epoch, so a joiner never sees a message before it knows what the group is. There is no separate `group-meta` message.
 
 ### 6.3 Groups with the unanimity rule (brief §4.5)
 
 1. Inviter sends app message `add-proposal { candidateIdentityKey, proposalId }`.
-2. Every member device answers automatically with `add-vote { proposalId, trust: bool }` (one vote per account counts; any device of the account may answer).
+2. Every member device answers automatically with `add-vote { proposalId, sealed }`, `sealed = AEAD(HKDF(trustSecret with the proposer, "naisho/v1/vote-key"), { proposalId, trust: bool }, ad = "naisho/v1/vote/" ‖ proposalId)` (one vote per account counts; any device of the account may answer). Only the proposer can open it, so other members see that someone voted, never how: a `false` names no one to anyone but the proposer. A device answers only proposers it trusts, and at most 5 automatic answers per proposer account in 10 minutes, so a member cannot probe its contact list with made-up candidates; the proposer treats silence as a failed vote after 2 minutes. (The voter cannot check that the proposer trusts the candidate; the rate limit bounds what a probing proposer learns.) Reason: plain votes told every member who trusts whom (audit M4).
 3. On unanimous `true` the inviter claims the candidate's pool (pool id known from the inviter's own trust exchange) and commits the Add of all candidate devices. Any `false` → proposal fails; the UI tells the inviter "not everyone in this group trusts this person", without naming anyone. The candidate learns nothing.
 4. Every member validates the commit (§6 rule) regardless of votes — a malicious inviter cannot skip the vote.
 
@@ -232,7 +234,15 @@ New devices of existing members are added without a vote (their cert is signed b
 
 ### 6.4 Self group
 
-The devices of one account form a self group. It carries: new/revoked contacts (with their key material), new groups, profile changes, device list changes. The device link (§7) adds the new device to the self group and the new device then appears in all of the account's groups through Adds committed by any existing own device.
+The devices of one account form a self group. It carries: new/revoked contacts (with their key material), new groups, profile changes, device list changes. Its group id is **pinned** in the account state at registration and moves with the device link (§7); a device accepts exactly one self-group Welcome (the pinned id, own devices only) and applies `self-sync` only from that group. Every synced field is validated strictly (32-byte keys, `id = hex(identityKey)`, known state, integer counters; never the own identity). Reason: any device holding the identity key — a seized one — could otherwise create a second "self" group and push fake trusted contacts. The device link (§7) adds the new device to the self group and the new device then appears in all of the account's groups through Adds committed by any existing own device.
+
+### 6.5 Signed device list
+
+Each account keeps a **device list**, signed with its identity key: `{ l, sig }` with `l = encode({ identityKey, version, devices: [{ deviceId, sigKey }] })` (`sigKey` = the device's MLS signature key) and `sig = Ed25519(identityKey, "naisho/v1/device-list" ‖ l)`. `version` starts at 1 and only grows.
+
+- Distribution: to own devices as `self-sync { deviceList }` in the self group (accepted only from a device on the current list, only if it still lists the receiving device, and only with a higher version); to contacts in the trust `confirm` (§11), as app message `device-list { list }` in every group, sent **before** any commit that adds a device of the account, and inside every Welcome's sealed metadata (`lists`, the members' lists the inviter knows). Contacts accept any correctly signed list of a known, non-revoked contact with a higher version (the signature is what counts, so relaying is fine).
+- Use: a group leaf (Welcome, added or updated in a commit) and a claimed KeyPackage are accepted only if its `(deviceId, sigKey)` is on its account's current list. Reason: the server's device list is not trusted; without this a seized, removed device plus a compelled server could get the removed device re-added (auditor finding H2).
+- **Residual risk** (documented in README): a removed device still holds the identity key, the trust secrets and the master key. It can sign a newer device list that contacts would accept if a malicious member relays it, and it can post a forged `revoke` on a trust route. Own devices never take an own list from outside the self group. Rotating the identity key is a later step.
 
 ---
 
@@ -244,13 +254,13 @@ A `pending-device` session may use routes (HTTP and WebSocket: the link channel)
 
 1. A: Settings → Devices → "Link a new device". A creates `linkSecret` (32 B) and shows it as **QR and copy/paste code** (`naisho-link:` + base32 Crockford of `version ‖ linkSecret`, grouped in fives). Valid 10 minutes.
 2. B: after logging in, shows "Scan the code from your other device" (camera) or "Paste code".
-3. Both derive `linkRoute` and `linkKey = HKDF(linkSecret, "naisho/v1/link-key")`. B posts `hello { pendingDeviceId, devicePublicKey, ephX25519 }` encrypted under linkKey; A answers with its ephemeral key; both derive `channelKey = HKDF(linkSecret ‖ X25519(ephA, ephB), "naisho/v1/link-channel")`. Both show a 6-digit confirmation code derived from the transcript; the user confirms on A.
+3. Both derive `linkRoute` and `linkKey = HKDF(linkSecret, "naisho/v1/link-key")`. **Commit, then reveal:** B posts `hello { pendingDeviceId, devicePublicKey, commit = SHA-256("naisho/v1/link-commit" ‖ ephB ‖ nonceB) }` (nonceB 32 random bytes); A answers `answer { eph: ephA }`; B then posts `reveal { eph: ephB, nonce: nonceB }`, and A checks it against the commitment (else `link-commit-mismatch`). All three are sealed under linkKey (ad `naisho/v1/link/hello`, `…/answer`, `…/reveal`). Both derive `channelKey = HKDF(linkSecret ‖ X25519(ephA, ephB), "naisho/v1/link-channel")` and show a 6-digit code `HKDF(channelKey, "naisho/v1/link-confirm", salt = SHA-256(hello ‖ answer ‖ reveal), 4 bytes) mod 10⁶`. The user **types B's code on A** (`approve(password, code)`; a mismatch refuses). Reason: without the commitment, someone who knows the link secret (a compelled server that saw a pasted code) could try ephemeral keys until both screens showed the same digits (~10⁶ X25519 operations); now each side's key is fixed before it sees the other's, so a man in the middle gets one guess in a million (audit M2).
 4. A verifies `pendingDeviceId`/`devicePublicKey` against `GET /api/v1/devices` → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]` (own account, pending devices included), then sends over the channel: MK, account state, and local history (≤ retention), chunked (≤ 128 KiB per part).
 5. B computes its MK wrap and calls `PUT /api/v1/devices/self/wrap` `{ wrappedMk }` (pending scope).
 6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve` (with a re-authentication token, §4.5); the server activates the device and upgrades B's session to full scope.
-7. B uploads KeyPackages; A adds B to the self group and to every group of the account.
+7. A signs a new device list with B's `(deviceId, sigKey)` (taken from B's KeyPackages in `ready`, which must all carry the same key), publishes it (§6.5) and sends it to B in `approved { deviceList }`; B checks that it names B and is newer than the transferred one. Then A adds B to the self group and to every group of the account.
 
-`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, KeyPackages. Its push registration is not linked to it (additions A.4): it stops being woken when the groups remove the device and expires after 30 days; a device that can still run deletes its own. Own devices then remove its leaves from all groups.
+`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, KeyPackages. Its push registration is not linked to it (additions A.4): it stops being woken when the groups remove the device and expires after 30 days; a device that can still run deletes its own. The removing device then (1) publishes a device list without it (§6.5), (2) removes its leaves from all groups, (3) once the self group no longer contains it, rotates: a new SSK generation (§9) and a new account signal route and key, sent to own devices as `self-sync { ssk: { key, salt }, signal: { route, key } }`; new SSK wraps for every trusted contact; and `ssk-rekey { salt }` in every group the removed device has left. Nothing new goes into a group that still contains the removed device.
 
 ---
 
@@ -267,7 +277,7 @@ Server, in two steps that the client cannot interrupt (audit H1: the request's c
 
 The account's other devices learn it at their next login attempt (generic failure → local data stays encrypted under an MK whose wraps no longer exist). Only "Destroy my account now" (a full session) posts a wipe signal on the account signal route first, which online own devices act on. A duress login does not: it has no session to post with, and an extra request would make it look different from a normal login.
 
-The duress client must not show anything distinguishing during the event: the same spinner as a normal login, then the first-run screen.
+The duress client must not show anything distinguishing during the event: the same spinner as a normal login, then the first-run screen. On the network it makes the requests a normal login makes next: every `login/finish` body is padded to 1024 bytes (§4.2), and after a duress finish the client opens the WebSocket with a random session and posts real-sized KeyPackage entries for a random pool with a random bearer token (the server answers both as unauthorised) before it wipes (audit L4).
 
 ---
 
@@ -278,13 +288,15 @@ The duress client must not show anything distinguishing during the event: the sa
 - `PUT /api/v1/ssk/{wrapId}` `{ wrap }` (owner, full session), `GET /api/v1/ssk/{wrapId}` → `{ wrap }` or `404` (any full session), `DELETE /api/v1/ssk/{wrapId}` (owner).
 - Recipients store each received message as `AEAD(HKDF(SSK_sender, "naisho/v1/msg/" ‖ messageId), message)` in the local DB. The sender's SSK is fetched at session start, held in memory only, and dropped on `revoked`.
 - Own sent messages are stored under the own SSK.
+- No plaintext derived from a message is kept outside that sealed record: a chat's last-message preview is computed from the record when listed (the chat metadata stores only its message id and time), so a revoke removes previews too, and the device link carries no previews.
 - Revoking trust deletes the wrap for that contact, so the contact loses access to the history at once.
+- **Generations.** A device removal rotates the SSK (§7). Generation *g* > 0 has a random 32-byte `salt_g`, and its wrap uses `HKDF(trustSecret, "naisho/v1/ssk-wrap-key/" ‖ ownerIdentityKey ‖ salt_g)` at `wrapId = HKDF(trustSecret, "naisho/v1/ssk-wrap-id/" ‖ ownerIdentityKey ‖ salt_g)` (generation 0: empty salt, the formulas above). The salt reaches contacts only over MLS (`ssk-rekey { salt }`, after the removal commit), and a new contact in the trust `confirm` (`sskSalt`), so a removed device that knows the trust secret can neither find nor open the new wrap. Older wraps stay, so history stored under older generations stays readable; a revoke deletes every generation's wrap. Stored messages record their generation.
 
 ---
 
 ## 10. Messages and attachments
 
-Application payload inside MLS (MessagePack): `{ v: 1, id, type, at, … }`, `type ∈ { text, attachment, delivered, add-proposal, add-vote, profile, self-sync }`. Text ≤ 64 KiB. Envelope padded to buckets 512 B, 2 KiB, 8 KiB, 32 KiB, 128 KiB, 256 KiB before MLS encryption.
+Application payload inside MLS (MessagePack): `{ v: 1, id, type, at, … }`, `type ∈ { text, attachment, delivered, add-proposal, add-vote, profile, self-sync, device-list, ssk-rekey }`. Text ≤ 64 KiB. Envelope padded to buckets 512 B, 2 KiB, 8 KiB, 32 KiB, 128 KiB, 256 KiB before MLS encryption.
 
 Delivery state: *sent* = server ack; *delivered* = first `delivered` from another account's device (no read receipts). Every receiving device sends `delivered { ids }`, batched per group within 200 ms.
 
@@ -293,7 +305,7 @@ Delivery state: *sent* = server ack; *delivered* = first `delivered` from anothe
 - Per file: random 32-byte key, libsodium `secretstream` (XChaCha20-Poly1305) over the plaintext stream `u64be(length) ‖ content ‖ zeros`, padded to its Padmé size; every chunk but the last holds exactly 64 KiB, the last is tagged `FINAL`. Length prefix and padding are inside the stream, so they are authenticated, and the ciphertext size is a function of the Padmé bucket alone.
 - Upload: `POST /api/v1/blobs` `{ size, chunkSize }` → `{ blobId }` (quota checked and reserved for the uploader); `PUT /api/v1/blobs/{id}/chunks/{n}` (raw bytes, ≤ chunkSize); `GET /api/v1/blobs/{id}` → `{ size, chunkSize, received: [n…], complete }` (resume; owner only); `POST /api/v1/blobs/{id}/complete`. Download: `GET /api/v1/blobs/{id}/chunks/{n}` (any full session, complete blobs only; `application/octet-stream`). `DELETE /api/v1/blobs/{id}` (owner). Every chunk but the last is exactly `chunkSize` bytes (1 KiB–1 MiB), chunks count from 0.
 - Upload transport chunk: 1 MiB. A downloader takes the sizes from the message, never from the server: the ciphertext size follows from `size`, and the chunks from the 1 MiB transport chunk.
-- The MLS message carries `{ blobId, key, name, mime, size, sha256, thumbnail?: { blobId, key, size } }` (the thumbnail's plaintext size, ≤ 4 MiB).
+- The MLS message carries `{ blobId, key, name, mime, size, sha256, thumbnail?: { blobId, key, size } }` (the thumbnail's plaintext size, ≤ 4 MiB). The receiver sanitises `name` before storing it: path separators become `_`, control characters and bidirectional marks/overrides go, leading dots go, at most 255 bytes of UTF-8, `file` if nothing is left (audit L5).
 - Images: decoded and re-encoded client-side (canvas → JPEG/WebP) which drops all EXIF/GPS; thumbnail ≤ 320 px as separate blob. Camera via Capacitor Camera.
 - Other files: decrypted to a temp file, opened with the OS, temp file deleted when the app returns.
 - Blobs expire after the attachment retention regardless of downloads.
@@ -310,10 +322,10 @@ Byte-based per uploader account, charged with the padded size at `POST /blobs`, 
 
 In person, mutual:
 
-1. Each side shows a QR (also as copy/paste code `naisho-trust:`…): `version(1) ‖ identityKey(32) ‖ ephX25519(32) ‖ nonce(16) ‖ poolId(32)` in Crockford base32, groups of five, with a CRC-32 against typos.
+1. Each side shows a QR (also as copy/paste code `naisho-trust:`…): `version(2) ‖ identityKey(32) ‖ ephX25519(32) ‖ nonce(16) ‖ poolId(32) ‖ poolSecret(32)` in Crockford base32, groups of five, with a CRC-32 against typos. `poolSecret` opens the account's sealed KeyPackage pool entries (§6.1); a pool entry's associated data is `poolId ‖ deviceId` (16 raw bytes), so the server cannot move an entry to another device.
 2. Each side scans the other's (or pastes). Both compute `trustSecret = HKDF(X25519(ephA, ephB) ‖ sorted(nonces), "naisho/v1/trust", sorted(identityKeys))`.
 3. Both show the safety code: 6 groups of 5 digits from `SHA-512(sorted(identityKeys))`; the users compare and confirm.
-4. Over the trust route (encrypted with keys from trustSecret, signed with identity keys) they exchange profile (display name, avatar later) and confirm; each side then stores its SSK wrap for the other and the contact becomes **trusted** on both sides only after both confirmations arrived.
+4. Over the trust route (encrypted with keys from trustSecret, signed with identity keys) they exchange profile (display name, avatar later), the signed device list (§6.5) and the current SSK salt (§9, absent for generation 0) in `confirm`, which also carries a **key confirmation** `kc = HKDF(trustSecret, "naisho/v1/trust-confirm", salt = SHA-256("naisho/v1/trust-transcript" ‖ sorted(codeA, codeB)))` over both raw trust codes as that side saw them (ephemeral keys included). A `confirm` whose `kc` differs fails the exchange (`trust-mismatch`). Only when **both** confirmations arrived does each side store its SSK wrap for the other (never before: a wrap uploaded on one-sided confirmation would hand the history key to someone the user may still reject) and mark the contact **trusted**. Reason: the safety code covers the identity keys only; the key confirmation also binds the ephemeral keys (audit M3).
 5. Revoke: delete own SSK wrap for the contact, post `revoke` on the trust route, remove from 1:1 group, mark contact revoked; the other side does the same on receipt.
 
 The server sees two posts to a random route and two SSK wrap uploads; nothing names the parties.

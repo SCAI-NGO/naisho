@@ -41,12 +41,18 @@ impl OpenMlsProvider for Provider {
     }
 }
 
+// Keys of past epochs are kept for one epoch only: every epoch has its own route, and a route closes with its
+// commit, so a client processes all application messages of epoch n before the commit to n+1. The one past epoch
+// covers the remaining case (an app message the client itself handles right around its own commit, e.g. after a
+// lost ack). Keeping fewer old keys shortens what a seized device can still decrypt (forward secrecy).
+const MAX_PAST_EPOCHS: usize = 1;
+
 fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .padding_size(PADDING)
         .use_ratchet_tree_extension(true)
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
-        .max_past_epochs(2)
+        .max_past_epochs(MAX_PAST_EPOCHS)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(32, 1000))
         .build()
 }
@@ -62,7 +68,7 @@ fn create_config() -> MlsGroupCreateConfig {
         .padding_size(PADDING)
         .use_ratchet_tree_extension(true)
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
-        .max_past_epochs(2)
+        .max_past_epochs(MAX_PAST_EPOCHS)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(32, 1000))
         .build()
 }

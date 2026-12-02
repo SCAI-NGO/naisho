@@ -7,7 +7,7 @@ import { open, seal } from './aead.js';
 import { type Bytes, compare, concat, equal, utf8 } from './bytes.js';
 import { decodeCode, encodeCode } from './codes.js';
 import type { IdentityKeys } from './credential.js';
-import { hkdf } from './kdf.js';
+import { hkdf, sha256 } from './kdf.js';
 import { na } from './sodium.js';
 
 export interface TrustCode {
@@ -15,19 +15,20 @@ export interface TrustCode {
   eph: Bytes; // X25519 public, 32
   nonce: Bytes; // 16
   poolId: Bytes; // 32
+  poolSecret: Bytes; // 32: opens the pool entries (spec §6.1)
 }
 
-const VERSION = 1;
-const LEN = 1 + 32 + 32 + 16 + 32;
+const VERSION = 2;
+const LEN = 1 + 32 + 32 + 16 + 32 + 32;
 
 export function encodeTrustCode(c: TrustCode): string {
-  return encodeCode('naisho-trust', concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId));
+  return encodeCode('naisho-trust', concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId, c.poolSecret));
 }
 
 export function decodeTrustCode(text: string): TrustCode {
   const b = decodeCode('naisho-trust', text);
   if (b.length !== LEN || b[0] !== VERSION) throw new Error('trust: unsupported code');
-  return { identityKey: b.slice(1, 33), eph: b.slice(33, 65), nonce: b.slice(65, 81), poolId: b.slice(81, 113) };
+  return { identityKey: b.slice(1, 33), eph: b.slice(33, 65), nonce: b.slice(65, 81), poolId: b.slice(81, 113), poolSecret: b.slice(113, 145) };
 }
 
 export interface TrustKeys {
@@ -51,11 +52,25 @@ export async function trustKeysFrom(trustSecret: Bytes): Promise<TrustKeys> {
   return { trustSecret, route: await hkdf(trustSecret, 'naisho/v1/trust-route'), key: await hkdf(trustSecret, 'naisho/v1/trust-key') };
 }
 
-export type TrustMessage = { type: 'confirm'; displayName: string } | { type: 'revoke' };
+export type TrustMessage = { type: 'confirm'; displayName: string; deviceList?: Bytes; sskSalt?: Bytes; kc?: Bytes } | { type: 'revoke' };
+
+const codeBytes = (c: TrustCode): Bytes => concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId, c.poolSecret);
+
+/** Hash of both trust codes (sorted), i.e. everything each side saw, ephemeral keys included. */
+export async function trustTranscript(mine: TrustCode, theirs: TrustCode): Promise<Bytes> {
+  const a = codeBytes(mine);
+  const b = codeBytes(theirs);
+  return sha256(concat(utf8('naisho/v1/trust-transcript'), compare(a, b) <= 0 ? concat(a, b) : concat(b, a)));
+}
+
+/** Key confirmation sent in `confirm`: proves the same trust secret and the same transcript on both sides. */
+export function keyConfirmation(trustSecret: Bytes, transcript: Bytes): Promise<Bytes> {
+  return hkdf(trustSecret, 'naisho/v1/trust-confirm', transcript);
+}
 
 /** Encrypted under the trust key and signed with the sender's identity key; bound to the route. */
 export function sealTrustMessage(keys: TrustKeys, identity: IdentityKeys, msg: TrustMessage): Bytes {
-  const m = encode(msg);
+  const m = encode(msg, { ignoreUndefined: true });
   const sig = na().crypto_sign_detached(concat(utf8('naisho/v1/trust-msg'), keys.route, m), identity.sk);
   return seal(keys.key, encode({ from: identity.pk, m, sig }), keys.route);
 }
@@ -66,7 +81,13 @@ export function openTrustMessage(keys: TrustKeys, body: Bytes): { from: Bytes; m
     if (!(o.from instanceof Uint8Array) || !(o.m instanceof Uint8Array) || !(o.sig instanceof Uint8Array)) return null;
     if (!na().crypto_sign_verify_detached(o.sig, concat(utf8('naisho/v1/trust-msg'), keys.route, o.m), o.from)) return null;
     const msg = decode(o.m) as TrustMessage;
-    if (msg.type === 'confirm' && typeof msg.displayName === 'string') return { from: o.from, msg: { type: 'confirm', displayName: msg.displayName.slice(0, 200) } };
+    if (msg.type === 'confirm' && typeof msg.displayName === 'string') {
+      const out: TrustMessage = { type: 'confirm', displayName: msg.displayName.slice(0, 200) };
+      if (msg.deviceList instanceof Uint8Array && msg.deviceList.length <= 8192) out.deviceList = msg.deviceList;
+      if (msg.sskSalt instanceof Uint8Array && msg.sskSalt.length === 32) out.sskSalt = msg.sskSalt;
+      if (msg.kc instanceof Uint8Array && msg.kc.length === 32) out.kc = msg.kc;
+      return { from: o.from, msg: out };
+    }
     if (msg.type === 'revoke') return { from: o.from, msg };
     return null;
   } catch {
