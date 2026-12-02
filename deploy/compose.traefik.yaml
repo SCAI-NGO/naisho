@@ -1,0 +1,41 @@
+# Naisho behind an existing Traefik, the shape of the reference instance (a Komodo stack on a VPS):
+#
+#   docker compose -f compose.yaml -f compose.traefik.yaml up -d
+#
+# In Komodo: a stack from this repository with run directory `deploy`, file paths `compose.yaml` and
+# `compose.traefik.yaml`, and the variables of .env.example in the stack's Environment.
+#
+# Assumes Traefik already runs with an entry point `websecure`, a certificate resolver `letsencrypt` and a Docker
+# network `traefik-proxy` (external) that it watches; change the names below if yours differ.
+#
+# What it changes against compose.yaml:
+# - No port on the host: Traefik is the only way in, which is what Naisho__Proxy__Trusted relies on (rate limits take
+#   the client address from the X-Forwarded-For entry Traefik appends).
+# - The API joins `traefik-proxy` instead of the default network; MongoDB stays on the internal `db` network and never
+#   sees Traefik.
+# - WebSockets (/api/v1/ws) pass without configuration. Keep Traefik's access log off, or keep /api out of it: an
+#   access log is exactly the "who talked when" record Naisho avoids keeping.
+# - Large attachment uploads arrive in 1 MiB chunks, so Traefik's default timeouts are fine.
+#
+# Router and service names are global in Traefik: a second instance on the same Traefik needs its own NAISHO_ROUTER.
+
+services:
+  naisho:
+    ports: !reset []
+    environment:
+      Naisho__PublicUrl: https://${NAISHO_HOST:?set NAISHO_HOST to the host name Naisho is reached at}
+      Naisho__Proxy__Trusted: "true"
+    networks: !override
+      - db
+      - traefik-proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=traefik-proxy
+      - traefik.http.routers.${NAISHO_ROUTER:-naisho}.rule=Host(`${NAISHO_HOST}`)
+      - traefik.http.routers.${NAISHO_ROUTER:-naisho}.entrypoints=websecure
+      - traefik.http.routers.${NAISHO_ROUTER:-naisho}.tls.certresolver=letsencrypt
+      - traefik.http.services.${NAISHO_ROUTER:-naisho}.loadbalancer.server.port=8080
+
+networks:
+  traefik-proxy:
+    external: true

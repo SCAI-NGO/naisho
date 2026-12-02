@@ -1,0 +1,59 @@
+# Naisho with Caddy in front: automatic TLS from Let's Encrypt, the "one docker compose up" of the brief (§7).
+#
+#   docker compose -f compose.yaml -f compose.caddy.yaml up -d
+#
+# (or COMPOSE_FILE=compose.yaml:compose.caddy.yaml in .env, then plain `docker compose up -d`). Needs NAISHO_HOST in
+# .env, a DNS A (and AAAA) record for it pointing at this host, and ports 80 and 443 free and reachable.
+#
+# Caddy keeps no access log unless told to (the Caddyfile below doesn't), and it is the only way in: Naisho's own
+# port is not published, so Naisho__Proxy__Trusted holds.
+
+services:
+  caddy:
+    image: ${NAISHO_CADDY_IMAGE:-caddy:2}
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      NAISHO_HOST: ${NAISHO_HOST:?set NAISHO_HOST to the host name Naisho is reached at}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - edge
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+
+  naisho:
+    ports: !reset []
+    environment:
+      Naisho__PublicUrl: https://${NAISHO_HOST}
+      Naisho__Proxy__Trusted: "true"
+    networks: !override
+      - db
+      - edge
+
+configs:
+  caddyfile:
+    content: |
+      {
+        admin off
+      }
+      {$$NAISHO_HOST} {
+        encode zstd gzip
+        reverse_proxy naisho:8080
+      }
+
+networks:
+  edge:
+
+volumes:
+  caddy-data:
+  caddy-config:
