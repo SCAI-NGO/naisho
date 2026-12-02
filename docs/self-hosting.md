@@ -104,6 +104,21 @@ Admins set how long messages and attachments are kept (default 30 days each, sep
 
 The instance serves only the API, never the app's code. The browser app (PWA) comes from its own static origin, by default the official one on GitHub Pages (`https://scai-ngo.github.io`), which the server allows in CORS out of the box. `Naisho__Cors__PwaOrigins` (environment `NAISHO_PWA_ORIGINS` in the compose file) is a comma-separated list of the PWA origins your instance accepts: set it empty to allow none, or add the host name of a PWA you serve yourself (e.g. `https://chat-app.example.org`, on a different host name from the instance). Serving the PWA yourself puts code delivery and the API back into one operator's hands; the official origin or the Android app is the stronger choice. Other extra origins (a development server) go in `Naisho__Cors__Origins__0`, `__1`, and so on. Cross-origin calls carry only `Authorization`, `Content-Type` and `X-Naisho-Reauth`; no cookies are used and no response header is exposed.
 
+### Serving the PWA yourself
+
+Only if the official origin is not an option for your group. `deploy/compose.pwa.yaml` runs a static, read-only Caddy that serves one release's PWA on **its own host name** (never the instance's), with the CSP also as an HTTP header (which additionally forbids framing):
+
+```sh
+# on the PWA host, with NAISHO_PWA_HOST=app.example.org in .env
+mkdir naisho-pwa                       # unpack the release's "naisho-pwa-vX.Y.Z" artifact here
+(cd naisho-pwa && sha256sum -c ../pwa-hashes.txt)
+docker compose -f compose.pwa.yaml up -d
+```
+
+The files are served unchanged under `/naisho/`, exactly as on the official origin, so the release's `pwa-hashes.txt` applies to them; `/` redirects there. Instead of the CI artifact you can build the same tag yourself (`NAISHO_PWA_BASE=/naisho/ pnpm -C client/app build:pwa`) and compare the hashes. Then add `https://app.example.org` to the instance's `NAISHO_PWA_ORIGINS`.
+
+Be honest with your users about what this changes: the PWA's integrity rests on the origin that serves it. Whoever runs that origin can ship different JavaScript to the next visitor, and an installed PWA takes an update when the user taps "Update" or when every window of it is closed. Serving it yourself puts code delivery and the API into one operator's hands again, which is exactly what the official origin (and the Android app) keeps apart. Run it on a different machine than the instance at the very least, and update it only to published releases.
+
 ### Push
 
 Notifications are content-free wake-ups (no payload, no sender, no chat). The server sends them to the push service a device registered (Web Push: Google, Mozilla, Apple; UnifiedPush: the distributor the phone uses), signed with the instance's VAPID key, which the server creates on first start and keeps sealed in `naisho-keys` like its other secrets. `Naisho__Push__Subject` sets the contact the push services see (`mailto:` or `https:`), by default `Naisho__PublicUrl`. The server needs outbound HTTPS to the internet for this; it connects only to public addresses on port 443. The database holds each registration (its endpoint and a hash of the device's wake token, for 30 days) and nothing that links it to an account or a device.

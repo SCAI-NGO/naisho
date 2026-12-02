@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The official PWA origin (additions spec A.1): GitHub Pages of this repository, published from version tags only.
+# The SHA-256 of every published file goes into pwa-hashes.txt (a workflow artifact, with the build itself), so anyone
+# can compare what the origin serves with a reproducible build of the same tag.
+
+name: PWA
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the PWA
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm install -g pnpm@10.32.1
+      - name: MLS to WebAssembly
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --locked --version 0.15.1
+          pnpm install --frozen-lockfile
+          pnpm -C crypto/naisho-mls build
+      - name: Build
+        run: pnpm -C client/app build:pwa
+        env:
+          NAISHO_PWA_BASE: /naisho/
+          NAISHO_RELEASE: "true"
+      - name: Hashes
+        working-directory: client/app/dist-pwa
+        run: |
+          find . -type f -print0 | sort -z | xargs -0 sha256sum | sed 's#  \./#  #' > ../pwa-hashes.txt
+          cat ../pwa-hashes.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: naisho-pwa-${{ github.ref_name }}
+          path: |
+            client/app/dist-pwa
+            client/app/pwa-hashes.txt
+          retention-days: 90
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: client/app/dist-pwa
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

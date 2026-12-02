@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The Naisho PWA, self-hosted (additions spec A.1): a static, read-only Caddy that serves one release's dist-pwa on
+# its own host name, never the instance's. Run it on its own (ideally on another machine than the instance):
+#
+#   docker compose -f compose.pwa.yaml up -d
+#
+# Needs NAISHO_PWA_HOST in .env (e.g. app.example.org), a DNS record for it pointing at this host, ports 80 and 443
+# free, and the release's files in ./naisho-pwa: the "naisho-pwa-vX.Y.Z" artifact of the PWA workflow, or your own
+# build of the same tag (`NAISHO_PWA_BASE=/naisho/ pnpm -C client/app build:pwa`), checked against its
+# pwa-hashes.txt:
+#
+#   cd naisho-pwa && sha256sum -c ../pwa-hashes.txt
+#
+# The files are served unchanged under /naisho/, exactly as on the official origin, so the published hashes apply.
+# Add the host to the instance's PWA origins: NAISHO_PWA_ORIGINS=https://scai-ngo.github.io,https://<NAISHO_PWA_HOST>
+# (Naisho__Cors__PwaOrigins) in the instance's .env.
+#
+# Be aware: hosting the PWA puts code delivery and the API into one operator's hands again, which the official origin
+# (or the Android app) keeps apart. See README, "The PWA".
+
+services:
+  pwa:
+    # Pinned by digest (audit L7); update deliberately:
+    #   docker pull caddy:2 && docker image inspect --format '{{index .RepoDigests 0}}' caddy:2
+    image: ${NAISHO_CADDY_IMAGE:-caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b}
+    restart: unless-stopped
+    read_only: true
+    mem_limit: ${NAISHO_PWA_MEM_LIMIT:-128m}
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      NAISHO_PWA_HOST: ${NAISHO_PWA_HOST:?set NAISHO_PWA_HOST to the host name the PWA is reached at}
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - ./naisho-pwa:/srv/naisho:ro
+      - pwa-caddy-data:/data
+      - pwa-caddy-config:/config
+    tmpfs:
+      - /tmp
+
+configs:
+  caddyfile:
+    content: |
+      {
+        admin off
+      }
+      {$$NAISHO_PWA_HOST} {
+        # The same CSP as the page's own, as a header too (a header can also forbid framing).
+        header {
+          Content-Security-Policy "default-src 'self'; connect-src 'self' blob: https: wss:; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          X-Content-Type-Options nosniff
+          Referrer-Policy no-referrer
+          Cross-Origin-Opener-Policy same-origin
+          Strict-Transport-Security "max-age=31536000"
+          -Server
+        }
+        # Hashed files never change; sw.js and the page are checked on every visit.
+        @hashed path /naisho/assets/*
+        header @hashed Cache-Control "public, max-age=31536000, immutable"
+        @fresh path /naisho/ /naisho/index.html /naisho/sw.js /naisho/manifest.webmanifest
+        header @fresh Cache-Control "no-cache"
+        redir / /naisho/ 302
+        root * /srv
+        file_server
+      }
+
+volumes:
+  pwa-caddy-data:
+  pwa-caddy-config:

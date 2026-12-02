@@ -49,7 +49,7 @@ Licence: [AGPL-3.0-or-later](LICENSE). Part of the Tidesson anti-Leviathan line.
 | Your trusted contacts' phones | what you send them, and your display name |
 | The instance server | **never**: not messages, files, file names, names, groups or avatars. It stores no trust relationships, but can observe them at request time ([limits](#known-limits)) |
 | Server logs | never: no bodies, identifiers, routes or IP addresses |
-| Push servers (UnifiedPush) | never: the payload is empty, a wake-up only |
+| Web Push services (Google, Mozilla, Apple) and UnifiedPush distributors | never: they see only that an empty wake-up reached an endpoint, and when. No content, no sender, no chat |
 
 What the server **does** see: random account and device ids, when an account was created, padded sizes of messages and attachments and when they move, per-account storage usage, and network-level metadata (IP addresses at connection time, not stored).
 
@@ -67,14 +67,14 @@ Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 - **Deleted is not yet overwritten.** MongoDB keeps recent writes in its oplog (capped at 990 MB) and does not scrub the space of deleted documents, so a disk copy can show ciphertext and ids of wiped accounts for a while. Full-disk encryption on the server is required, not recommended ([docs/self-hosting.md](docs/self-hosting.md#disk-encryption-is-not-optional)).
 - **A Jericho is visible as a disappearance.** The server learns nothing about why an account vanished, but an admin who notices an account is gone can guess that its owner used the Jericho Option (or was removed). Naisho makes no attempt to disguise it.
 - **Sensitive changes ask for the password again.** Changing a password, setting the Jericho password, removing a device or approving one need a fresh login proof from the same device (a reauth token that lives five minutes). A new password ends every other session.
-- **Push registrations live in the server's memory only**, so the database never links a device to its mailboxes; after a server restart, phones register again when they next connect.
+- **Push links a device to a push endpoint, not to an account.** A device registers its push endpoint under a private key only it knows and shares a derived wake token with its groups; the database holds the endpoint under a hash of that token and nothing else. While a message is sent, the running server sees which session wakes which tokens (the same "won't, not can't" as for mailboxes above).
 - **A removed device keeps what it already had.** Removing a device (Settings → Devices) makes every other device and your contacts refuse it from then on (a signed device list), and rotates your storage key and wipe-signal route, so it learns nothing new. It still holds your identity key, master key and the history it had; with the identity key it could, for example, post a forged "trust revoked" to your contacts. Rotating the identity key is on the roadmap.
 - **What the local database shows without the key.** Everything on the phone is encrypted. In the clear are only a keyed tag per chat (it groups messages but names no chat or person) and the day (UTC) of each message, so someone holding a locked phone's storage can count messages per unnamed chat per day.
 - **The duress setting is visible inside the app.** The server cannot tell whether you have a duress password (both password slots always exist), but anyone using your unlocked app can see in Settings whether one is set, and all your devices know it. Someone who makes you unlock the app may therefore learn that entering a different password would be dangerous.
 - **Document metadata** (PDF and Office author names etc.) is not stripped; the app says so when you attach one.
 - **What Jericho cannot erase.** After Jericho the app looks freshly installed, but Android still remembers that Naisho is installed, whether it was granted the camera permission, and the app's storage size in the system settings. Flash storage may keep deleted blocks until they are overwritten.
-- **Push wake-ups** (UnifiedPush) are supported by the server; the Android client integration follows. Until then the app fetches messages when opened.
-- **iOS** later (APNs without payload).
+- **Push wake-ups** work in the PWA (Web Push: Android browsers, desktop browsers, and iOS 16.4+ once Naisho is on the home screen). The Android app's UnifiedPush integration follows; until then it fetches messages when opened.
+- **The PWA is only as trustworthy as the origin that serves it** (see [The PWA](#the-pwa)), and its secret store is weaker than the Android Keystore.
 
 ## Self-hosting
 
@@ -90,6 +90,17 @@ Behind an existing Traefik (a Komodo stack): `compose.yaml` + `compose.traefik.y
 ## The app
 
 The app is built from this repository by CI (Android APK); it talks to an instance's API only and never loads code from it. Release builds will be reproducible and signed; the signing key's fingerprint will be published here.
+
+## The PWA
+
+The same app runs in the browser and installs to the home screen: **https://scai-ngo.github.io/naisho/** (until a dedicated domain exists). It is published by CI from version tags only, never served by an instance, so a compelled instance operator still cannot ship code to anyone. If app stores ever drop Naisho, the PWA keeps working.
+
+- **Offline shell, updates on your tap.** A service worker keeps the whole release (every file checked against its SHA-256) and answers only for those files; it never sees or caches your instance's traffic. A new release installs in the background and shows "Update available"; it takes over when you tap it (or, as browsers enforce, once every window of the app is closed).
+- **Notifications** (Settings → Notifications): one generic "New message", without sender, chat, content or count. The push carries no payload at all; your browser's push service sees only that something woke the device. On iPhone and iPad, add Naisho to the home screen first (iOS 16.4 or later).
+- **Its integrity rests on its static origin.** Whoever controls the origin can serve different JavaScript to the next visitor, and the browser does not verify releases by itself. Every release publishes the SHA-256 of each file (`pwa-hashes.txt`, an artifact of the PWA workflow), so anyone can compare what the origin serves with a build of the same tag. The Android app does not have this weakness; prefer it where you can.
+- **Its secret store is weaker than the Android Keystore.** The device secret and device key are kept in the browser's IndexedDB, sealed under a non-extractable WebCrypto key in the same storage: no page script, export or sync of plain storage can read them, but a forensic copy of the browser profile holds both the key and what it seals. On a computer others can use, use a separate browser profile, and remember that Jericho can only wipe what this browser keeps.
+
+Build it yourself with `NAISHO_PWA_BASE=/naisho/ pnpm -C client/app build:pwa` (output `client/app/dist-pwa`); `pnpm -C client/app check:pwa` checks the built service worker in Chromium. Serving it yourself is possible ([docs/self-hosting.md](docs/self-hosting.md#serving-the-pwa-yourself)) but puts code delivery and the API into one operator's hands again.
 
 ## Development
 

@@ -82,8 +82,8 @@ needs the server to agree (marked **server**) or the spec to be updated (marked 
 
 ## Not implemented yet
 
-- Push registration (`PUT /devices/self/push`) is in the API client but not in the facade (C6: needs the native
-  plugin first).
+- Push for the Android app: the facade has `enableNotifications` (additions spec A.4, wake tokens; the PWA uses it
+  with Web Push), but the native UnifiedPush plugin that would call it with `kind: 'unifiedpush'` is not written yet.
 - Pending add proposals (votes) are kept in memory; an app restart during a vote drops it (the inviter can retry).
 - Upload resume across app restarts (within a session, chunks are retried with backoff).
 - Identity-key and MK rotation after a device is removed (the SSK and signal key are rotated and the device list

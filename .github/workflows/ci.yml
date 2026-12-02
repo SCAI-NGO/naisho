@@ -69,6 +69,8 @@ jobs:
       - run: pnpm -C crypto/naisho-mls build
       - run: pnpm -r test
       - run: pnpm -C client/app build
+      # The PWA builds on every pull request too; only version tags publish it (pwa.yml).
+      - run: pnpm -C client/app build:pwa
       # The OPAQUE interop test: our server role against the client library the app uses.
       - run: |
           cargo build --release --locked --manifest-path crypto/naisho-opaque/Cargo.toml
