@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+using MongoDB.Driver;
+
+namespace Naisho.Server;
+
+/// <summary>Configuration under <c>Naisho</c> (environment: <c>Naisho__*</c>).</summary>
+public sealed class NaishoOptions
+{
+    public MongoOptions Mongo { get; set; } = new();
+
+    /// <summary>Where blob files live (<c>{DataPath}/blobs/{aa}/{blobId}</c>). The image sets <c>/data</c>.</summary>
+    public string DataPath { get; set; } = "/data";
+
+    /// <summary>Where the app reaches this instance, e.g. <c>https://naisho.example.org</c>; invite codes carry it.</summary>
+    public string? PublicUrl { get; set; }
+
+    public ProxyOptions Proxy { get; set; } = new();
+
+    public CorsOptions Cors { get; set; } = new();
+
+    public string EffectivePublicUrl => string.IsNullOrWhiteSpace(PublicUrl) ? "http://localhost:8080" : PublicUrl.TrimEnd('/');
+}
+
+public sealed class MongoOptions
+{
+    public string ConnectionString { get; set; } = "mongodb://localhost:27017/?directConnection=true";
+
+    public string Database { get; set; } = "naisho";
+
+    /// <summary>OPAQUE records and server setup, MK and SSK wraps. Backups leave it out (docs/self-hosting.md).</summary>
+    public string KeysDatabase { get; set; } = "naisho-keys";
+
+    /// <summary>With <see cref="Password"/>: the user to sign in as, against the <c>admin</c> database.</summary>
+    public string User { get; set; } = "naisho";
+
+    public string? Password { get; set; }
+
+    /// <summary>In place of <see cref="Password"/>: a file holding it (a Docker secret). A final line break is not part of it.</summary>
+    public string? PasswordFile { get; set; }
+
+    public string? EffectivePassword() =>
+        !string.IsNullOrEmpty(Password) ? Password
+        : string.IsNullOrEmpty(PasswordFile) ? null
+        : File.ReadAllText(PasswordFile).TrimEnd('\r', '\n') is { Length: > 0 } password ? password : null;
+
+    public MongoClientSettings ClientSettings()
+    {
+        var settings = MongoClientSettings.FromConnectionString(ConnectionString);
+        if (EffectivePassword() is { } password) settings.Credential = MongoCredential.CreateCredential("admin", User, password);
+        return settings;
+    }
+}
+
+public sealed class ProxyOptions
+{
+    /// <summary>Behind a reverse proxy that is the only way in: rate limits use the last <c>X-Forwarded-For</c>
+    /// entry. Otherwise a client could pick the address its attempts count against.</summary>
+    public bool Trusted { get; set; }
+}
+
+public sealed class CorsOptions
+{
+    /// <summary>Origins allowed besides the app's own (<c>capacitor://localhost</c>, <c>https://localhost</c>,
+    /// <c>http://localhost</c>), e.g. a Vite dev server.</summary>
+    public string[] Origins { get; set; } = [];
+}

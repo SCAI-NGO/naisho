@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- HttpClient calls throughout; the tests have their own timeouts. -->
+    <NoWarn>$(NoWarn);xUnit1051</NoWarn>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../../'))</RepoRoot>
+    <OpaqueCrate>$(RepoRoot)crypto/naisho-opaque/</OpaqueCrate>
+    <!-- The test build of the OPAQUE library: the server role plus client functions (cargo feature `test-client`),
+         in a target directory of its own so it never replaces the production build. -->
+    <OpaqueTestTarget>$(OpaqueCrate)target/test-client/</OpaqueTestTarget>
+    <OpaqueTestLib>$(OpaqueTestTarget)release/libnaisho_opaque.so</OpaqueTestLib>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit.v3" Version="4.0.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.15" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+    <Using Include="Microsoft.AspNetCore.Builder" />
+    <Using Include="Microsoft.AspNetCore.Hosting" />
+    <Using Include="Microsoft.AspNetCore.Http" />
+    <Using Include="Microsoft.Extensions.DependencyInjection" />
+    <Using Include="Microsoft.Extensions.Logging" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Naisho.Server/Naisho.Server.csproj" />
+  </ItemGroup>
+
+  <!-- Builds the test library with cargo (skipped with NAISHO_SKIP_CARGO=true, e.g. when NAISHO_OPAQUE_TEST_LIB
+       points at a prebuilt one) and copies it next to the tests: as libnaisho_opaque_test.so for the test client,
+       and as libnaisho_opaque.so for the server unless NAISHO_OPAQUE_LIB names another. -->
+  <Target Name="BuildOpaqueTestLibrary" BeforeTargets="Build" Condition="'$(NAISHO_SKIP_CARGO)' != 'true'">
+    <Exec Command="cargo build --release --locked --features test-client --target-dir &quot;$(OpaqueTestTarget)&quot; --manifest-path &quot;$(OpaqueCrate)Cargo.toml&quot;" />
+  </Target>
+  <Target Name="CopyOpaqueTestLibrary" AfterTargets="Build" Condition="Exists('$(OpaqueTestLib)')">
+    <Copy SourceFiles="$(OpaqueTestLib)" DestinationFiles="$(OutDir)libnaisho_opaque_test.so" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(OpaqueTestLib)" DestinationFiles="$(OutDir)libnaisho_opaque.so" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>
