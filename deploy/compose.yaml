@@ -8,13 +8,22 @@
 
 services:
   mongo:
-    image: ${NAISHO_MONGO_IMAGE:-mongo:8}
+    # Pinned by digest (audit L7): a moved tag cannot swap the database under the instance. Update deliberately:
+    #   docker pull mongo:8 && docker image inspect --format '{{index .RepoDigests 0}}' mongo:8
+    image: ${NAISHO_MONGO_IMAGE:-mongo:8.3.17@sha256:a387ca714af4a646dc05ae2006998315875726f93be45fe83be5f7076b636afa}
+    restart: unless-stopped
     # A single-node replica set: MongoDB has transactions only on a replica set.
+    # The oplog is capped at its minimum, 990 MB (audit M6): it holds a copy of every write, wiped accounts'
+    # included, until newer writes push it out, so the smaller it is, the sooner a deletion is gone from it too.
+    # (The health check shrinks a larger oplog of an older instance.)
     # Optional authentication: with NAISHO_MONGO_PASSWORD set (or NAISHO_MONGO_PASSWORD_FILE naming a Docker secret
     # inside the container, see the README), MongoDB requires a login. A replica set with
     # authentication needs a key file (its members authenticate each other with it, even a single one); it is
-    # generated once, here, inside the data volume, never in the repository. The root user `naisho` is created by
-    # the health check below through MongoDB's localhost exception, which holds only while no user exists.
+    # generated once, here, inside the data volume, never in the repository, as is the password of the `root`
+    # administrator, which only the health check below uses. The server signs in as `naisho`, which may read, write
+    # and index its two databases and nothing else (audit L7). Both users are created by the health check through
+    # MongoDB's localhost exception, which holds only while no user exists; an older instance whose `naisho` was
+    # root is narrowed the same way.
     entrypoint:
       - /bin/sh
       - -c
@@ -22,12 +31,14 @@ services:
         set -e
         pwd="$$NAISHO_MONGO_PASSWORD"
         if [ -z "$$pwd" ] && [ -n "$$NAISHO_MONGO_PASSWORD_FILE" ]; then pwd="$$(cat "$$NAISHO_MONGO_PASSWORD_FILE")"; fi
-        if [ -z "$$pwd" ]; then exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all; fi
+        if [ -z "$$pwd" ]; then exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --oplogSize 990; fi
         key=/data/db/naisho.keyfile
         if [ ! -s "$$key" ]; then (umask 077; tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 756 > "$$key"); fi
+        root=/data/db/naisho.root
+        if [ ! -s "$$root" ]; then (umask 077; tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 48 > "$$root"); fi
         chown mongodb:mongodb "$$key"
         chmod 400 "$$key"
-        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile "$$key"
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --oplogSize 990 --keyFile "$$key"
     environment:
       NAISHO_MONGO_PASSWORD: ${NAISHO_MONGO_PASSWORD:-}
     # The replica set config stores the member's host; the default hostname (the container id)
@@ -38,24 +49,47 @@ services:
       - db
     volumes:
       - mongo-data:/data/db
+    mem_limit: ${NAISHO_MONGO_MEM_LIMIT:-2g}
+    pids_limit: 512
+    # The image's entrypoint drops from root to `mongodb` itself, so capabilities stay, but nothing may regain any.
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       # Initiates the set on the first start (idempotent), then reports whether this node is the
-      # writable primary, which takes a few seconds after every start. With a password, it signs in first;
-      # while no user exists yet, it initiates the set and creates the root user once the node is primary.
+      # writable primary, which takes a few seconds after every start. With a password, it signs in as `root`
+      # (or, on an older instance, as `naisho`); while no user exists yet, it initiates the set and creates the
+      # users once the node is primary.
       test:
         - CMD
         - mongosh
         - --quiet
         - --eval
         - |
+          const fs = require('fs');
           const file = process.env.NAISHO_MONGO_PASSWORD_FILE;
-          const pwd = process.env.NAISHO_MONGO_PASSWORD || (file ? require('fs').readFileSync(file, 'utf8').replace(/[\r\n]+$$/, '') : '');
+          const pwd = process.env.NAISHO_MONGO_PASSWORD || (file ? fs.readFileSync(file, 'utf8').replace(/[\r\n]+$$/, '') : '');
+          const rootPwd = pwd ? fs.readFileSync('/data/db/naisho.root', 'utf8').trim() : '';
           const admin = db.getSiblingDB('admin');
           let signedIn = !pwd;
-          if (pwd) { try { admin.auth('naisho', pwd); signedIn = true; } catch (e) {} }
+          let asRoot = false;
+          if (pwd) { try { admin.auth('root', rootPwd); signedIn = asRoot = true; } catch (e) {} }
+          if (pwd && !signedIn) { try { admin.auth('naisho', pwd); signedIn = true; } catch (e) {} }
           try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] }) }
           if (!db.hello().isWritablePrimary) quit(1);
-          if (!signedIn) { admin.createUser({ user: 'naisho', pwd, roles: ['root'] }); admin.auth('naisho', pwd); }
+          if (pwd && !asRoot) {
+            admin.createUser({ user: 'root', pwd: rootPwd, roles: ['root'] });
+            if (!signedIn) admin.auth('root', rootPwd);
+          }
+          // --oplogSize applies only to a new oplog; an older instance's is shrunk here (audit M6).
+          if (db.getSiblingDB('local').oplog.rs.stats().maxSize > 990 * 1024 * 1024) admin.runCommand({ replSetResizeOplog: 1, size: 990 });
+          if (pwd) {
+            // readWrite for the data, dbAdmin for indexes and their TTLs (collMod); nothing outside the two databases.
+            const roles = ['naisho', 'naisho-keys'].flatMap(d => [{ role: 'readWrite', db: d }, { role: 'dbAdmin', db: d }]);
+            const key = rs => rs.map(r => r.role + '@' + r.db).sort().join(',');
+            const user = admin.getUser('naisho');
+            if (!user) admin.createUser({ user: 'naisho', pwd, roles });
+            else if (key(user.roles) !== key(roles)) admin.updateUser('naisho', { roles });
+          }
           quit(0);
       interval: 5s
       timeout: 10s

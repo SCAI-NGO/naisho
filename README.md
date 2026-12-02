@@ -63,6 +63,10 @@ Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 - **No offline history.** Opening the app and reading history needs the server: that is what makes revoking trust and the Jericho Option work.
 - **Session ↔ mailbox correlation in RAM** (above). Unlinkable access tokens (RFC 9474 blind signatures) are planned.
 - **A password alone opens a link session.** Someone who knows your password can start linking a device. That device stays pending (it cannot read your messages or keys) until one of your existing devices approves it after you compare a confirmation code; it disappears after an hour. Its session can only reach mailboxes whose ids it already knows.
+- **Deleted is not yet overwritten.** MongoDB keeps recent writes in its oplog (capped at 990 MB) and does not scrub the space of deleted documents, so a disk copy can show ciphertext and ids of wiped accounts for a while. Full-disk encryption on the server is required, not recommended ([docs/self-hosting.md](docs/self-hosting.md#disk-encryption-is-not-optional)).
+- **A Jericho is visible as a disappearance.** The server learns nothing about why an account vanished, but an admin who notices an account is gone can guess that its owner used the Jericho Option (or was removed). Naisho makes no attempt to disguise it.
+- **Sensitive changes ask for the password again.** Changing a password, setting the Jericho password, removing a device or approving one need a fresh login proof from the same device (a reauth token that lives five minutes). A new password ends every other session.
+- **Push registrations live in the server's memory only**, so the database never links a device to its mailboxes; after a server restart, phones register again when they next connect.
 - **Document metadata** (PDF and Office author names etc.) is not stripped; the app says so when you attach one.
 - **Push wake-ups** (UnifiedPush) are supported by the server; the Android client integration follows. Until then the app fetches messages when opened.
 - **iOS** later (APNs without payload).
@@ -76,7 +80,7 @@ docker compose -f compose.yaml -f compose.caddy.yaml up -d
 docker compose logs naisho      # the one-time setup code for the admin account
 ```
 
-Behind an existing Traefik (a Komodo stack): `compose.yaml` + `compose.traefik.yaml`. Read [docs/self-hosting.md](docs/self-hosting.md) before you invite anyone: **never back up the `naisho-keys` database**, use disk encryption, keep access logs off.
+Behind an existing Traefik (a Komodo stack): `compose.yaml` + `compose.traefik.yaml`. Read [docs/self-hosting.md](docs/self-hosting.md) before you invite anyone: **never back up the `naisho-keys` database**, use disk encryption, set a database password, keep the key-encryption key apart from the data, keep access logs off.
 
 ## The app
 

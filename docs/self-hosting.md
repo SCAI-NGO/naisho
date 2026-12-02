@@ -52,9 +52,41 @@ head -c 32 /dev/urandom | base64 > naisho-kek   # once; keep it like a password,
 
 and give the server `Naisho__Keys__KekFile=/run/secrets/naisho-kek` (or the value itself in `Naisho__Keys__Kek`, which is weaker: environment variables show up in `docker inspect`). To move an instance that used `/data/kek`, copy that file's content into the secret. With a wrong or lost KEK the server refuses to start; there is no recovery, as with a lost `naisho-keys`.
 
-### Disk encryption
+### Disk encryption is not optional
 
 Use full-disk encryption on the server (LUKS) so a seized or decommissioned disk reveals nothing, not even the ciphertext and its timing.
+
+It matters more than it seems, because MongoDB does not forget at once what Naisho deletes (audit M6):
+
+- **The oplog.** A replica set (which Naisho needs for transactions) keeps a log of recent writes, deletions of wiped accounts' records included, until newer writes push them out. `compose.yaml` caps it at MongoDB's minimum, 990 MB, and the health check shrinks a larger one of an older instance; on a quiet instance that can still be weeks of history.
+- **Free space in the data files.** WiredTiger reuses the space of deleted documents but does not overwrite it; old bytes stay on the disk until something new lands there. MongoDB has no "scrub" command, and `compact` does not promise one either.
+
+What is left there is what the server held anyway: ciphertext, random ids, wrapped keys. A Jericho stays sound, since the wrapped keys are useless without the device secret the phone wipes, but who existed and when is readable from these remnants by anyone who gets the disk. Disk encryption, and destroying the disk (or its LUKS header) when you decommission the server, is the answer.
+
+### The database password and the images
+
+Set `NAISHO_MONGO_PASSWORD` before the first start (audit L7). MongoDB then requires a login, and two users exist: `root`, whose random password the mongo container keeps in its data volume and only its health check uses, and `naisho`, the server's, which may read, write and index the `naisho` and `naisho-keys` databases and nothing else. An instance set up before this release had `naisho` as an administrator; the health check narrows it at the next start.
+
+Better than the variable, which `docker inspect` shows, is a Docker secret: an override file such as
+
+```yaml
+services:
+  mongo:
+    environment:
+      NAISHO_MONGO_PASSWORD: ""
+      NAISHO_MONGO_PASSWORD_FILE: /run/secrets/naisho-mongo
+    secrets: [naisho-mongo]
+  naisho:
+    environment:
+      Naisho__Mongo__Password: ""
+      Naisho__Mongo__PasswordFile: /run/secrets/naisho-mongo
+    secrets: [naisho-mongo]
+secrets:
+  naisho-mongo:
+    file: ./naisho-mongo.secret
+```
+
+The MongoDB and Caddy images are pinned by digest, so a moved tag upstream cannot change what runs. Raise them deliberately when you update (`NAISHO_MONGO_IMAGE`, `NAISHO_CADDY_IMAGE`, or the defaults in the compose files). Both run with `no-new-privileges` and a memory limit (`NAISHO_MONGO_MEM_LIMIT`, `NAISHO_CADDY_MEM_LIMIT`).
 
 ### Logging
 
