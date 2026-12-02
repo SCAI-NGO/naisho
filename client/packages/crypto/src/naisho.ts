@@ -181,7 +181,7 @@ class NaishoClient implements Naisho {
   private ctx: Ctx | undefined;
   private pendingLink: PendingLink | undefined;
 
-  constructor(private readonly options: NaishoOptions) {
+  constructor(options: NaishoOptions) {
     const base = options.instanceUrl.replace(/\/+$/, '');
     const u = new URL(base);
     if (u.protocol !== 'https:' && u.hostname !== 'localhost' && u.hostname !== '127.0.0.1') fail('instance-must-use-https');

@@ -32,3 +32,6 @@ deploy/.env
 .claude/worktrees/
 
 .DS_Store
+
+# Generated OpenMLS WASM (built by CI and the app build)
+client/packages/crypto/wasm/
