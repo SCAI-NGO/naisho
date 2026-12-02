@@ -8,5 +8,9 @@
     <!-- packages.lock.json per project: CI and the Dockerfile restore in locked mode, so a build gets exactly the
          packages (and transitive versions) that were reviewed. -->
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- The repository uses SHA-256 object ids, which SourceLink rejects as commit hashes; the image records the
+         commit itself (SourceRevisionId, /app/VERSION). -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 </Project>

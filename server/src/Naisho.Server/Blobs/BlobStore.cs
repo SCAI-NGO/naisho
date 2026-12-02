@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+using Microsoft.Extensions.Options;
+using MongoDB.Bson;
+using MongoDB.Driver;
+using Naisho.Server.Data;
+
+namespace Naisho.Server.Blobs;
+
+/// <summary>Attachment ciphertext on disk (spec §10.1) and the byte quota (spec §10.2).
+///
+/// Usage is the sum of the sizes of an account's blob records, not a counter: a record that the retention TTL
+/// removes frees its bytes at once, and nothing can drift.</summary>
+public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoOptions> options, TimeProvider time)
+{
+    public const int IdLength = 32;
+    public const int MaxChunkSize = 1 << 20;
+    public const int MinChunkSize = 1 << 10;
+
+    // One process serves an instance; reservations are checked and made under this lock, so two uploads cannot
+    // both fit into the last free bytes.
+    private readonly SemaphoreSlim reserve = new(1, 1);
+
+    public string Root => Path.Combine(options.Value.DataPath, "blobs");
+
+    public string PathOf(byte[] blobId)
+    {
+        var hex = Convert.ToHexStringLower(blobId);
+        return Path.Combine(Root, hex[..2], hex);
+    }
+
+    public async Task<long> UsageAsync(byte[] accountId, CancellationToken ct) => await SumAsync(Builders<BlobDoc>.Filter.Eq(b => b.Owner, accountId), ct);
+
+    private async Task<long> SumAsync(FilterDefinition<BlobDoc> filter, CancellationToken ct)
+    {
+        var result = await db.Blobs.Aggregate().Match(filter)
+            .Group(new BsonDocument { { "_id", BsonNull.Value }, { "total", new BsonDocument("$sum", "$size") } })
+            .FirstOrDefaultAsync(ct);
+        return result is null ? 0 : result["total"].ToInt64();
+    }
+
+    public async Task<long> QuotaAsync(byte[] accountId, CancellationToken ct)
+    {
+        var account = await db.Accounts.Find(a => a.Id == accountId).Project(a => a.QuotaBytes).FirstOrDefaultAsync(ct);
+        return account ?? settings.Current.DefaultQuotaBytes;
+    }
+
+    /// <summary>Creates a blob record, charging its size once. Error codes: <c>too-large</c>, <c>quota</c>,
+    /// <c>instance-full</c>.</summary>
+    public async Task<(byte[]? BlobId, string? Error)> CreateAsync(byte[] owner, long size, int chunkSize, CancellationToken ct)
+    {
+        var s = settings.Current;
+        if (size > s.MaxFileBytes) return (null, "too-large");
+        await reserve.WaitAsync(ct);
+        try
+        {
+            if (await UsageAsync(owner, ct) + size > await QuotaAsync(owner, ct)) return (null, "quota");
+            if (await SumAsync(Builders<BlobDoc>.Filter.Empty, ct) + size > s.InstanceCapBytes) return (null, "instance-full");
+            var blob = new BlobDoc
+            {
+                Id = Hashing.Random(IdLength),
+                Owner = owner,
+                Size = size,
+                ChunkSize = chunkSize,
+                ChunkCount = checked((int)((size + chunkSize - 1) / chunkSize)),
+                CreatedAt = time.GetUtcNow().UtcDateTime,
+            };
+            await db.Blobs.InsertOneAsync(blob, cancellationToken: ct);
+            return (blob.Id, null);
+        }
+        finally { reserve.Release(); }
+    }
+
+    public async Task WriteChunkAsync(BlobDoc blob, int index, byte[] data, CancellationToken ct)
+    {
+        var path = PathOf(blob.Id);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using (var handle = File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
+        {
+            await RandomAccess.WriteAsync(handle, data, (long)index * blob.ChunkSize, ct);
+        }
+        await db.Blobs.UpdateOneAsync(b => b.Id == blob.Id, Builders<BlobDoc>.Update.AddToSet(b => b.Received, index), cancellationToken: ct);
+    }
+
+    public async Task<byte[]> ReadChunkAsync(BlobDoc blob, int index, CancellationToken ct)
+    {
+        var length = ChunkLength(blob, index);
+        var buffer = new byte[length];
+        using var handle = File.OpenHandle(PathOf(blob.Id), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var read = 0;
+        while (read < length)
+        {
+            var n = await RandomAccess.ReadAsync(handle, buffer.AsMemory(read), (long)index * blob.ChunkSize + read, ct);
+            if (n == 0) throw new IOException("blob file shorter than its record");
+            read += n;
+        }
+        return buffer;
+    }
+
+    public static int ChunkLength(BlobDoc blob, int index) =>
+        index == blob.ChunkCount - 1 ? (int)(blob.Size - (long)index * blob.ChunkSize) : blob.ChunkSize;
+
+    public void DeleteFile(byte[] blobId)
+    {
+        try { File.Delete(PathOf(blobId)); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>The sweeper's pass (spec §12): blob records older than the attachment retention (the TTL monitor
+    /// may lag, and a lowered retention must purge at once), then files without a record.</summary>
+    public async Task SweepAsync(CancellationToken ct)
+    {
+        var cutoff = time.GetUtcNow().UtcDateTime - TimeSpan.FromDays(settings.Current.AttachmentRetentionDays);
+        await db.Blobs.DeleteManyAsync(b => b.CreatedAt < cutoff, ct);
+        if (!Directory.Exists(Root)) return;
+        // A file written in the last minutes may belong to a record being created: leave it for the next pass.
+        var graceCutoff = time.GetUtcNow().UtcDateTime - TimeSpan.FromMinutes(10);
+        foreach (var file in Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories))
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(file);
+            byte[] id;
+            try { id = Convert.FromHexString(name); }
+            catch (FormatException) { continue; }
+            if (id.Length != IdLength) continue;
+            if (File.GetLastWriteTimeUtc(file) > graceCutoff) continue;
+            if (!await db.Blobs.Find(b => b.Id == id).AnyAsync(ct)) DeleteFile(id);
+        }
+    }
+}
+
+/// <summary>Runs <see cref="BlobStore.SweepAsync"/> every hour.</summary>
+public sealed class BlobSweeper(BlobStore blobs, ILogger<BlobSweeper> log) : BackgroundService
+{
+    public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(Interval);
+        do
+        {
+            try { await blobs.SweepAsync(stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+            catch (Exception e) { log.LogWarning("Blob sweep failed ({Type})", e.GetType().Name); }
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+}

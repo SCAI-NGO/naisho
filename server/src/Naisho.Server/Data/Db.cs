@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+using MongoDB.Bson;
+using MongoDB.Bson.Serialization.Conventions;
+using MongoDB.Driver;
+
+namespace Naisho.Server.Data;
+
+/// <summary>The two databases (spec §14): <c>naisho</c> and <c>naisho-keys</c>.</summary>
+public sealed class Db
+{
+    static Db()
+    {
+        var pack = new ConventionPack { new CamelCaseElementNameConvention() };
+        ConventionRegistry.Register("naisho", pack, t => t.Namespace == typeof(Db).Namespace);
+    }
+
+    public Db(IMongoClient client, string database, string keysDatabase)
+    {
+        Client = client;
+        Main = client.GetDatabase(database);
+        Keys = client.GetDatabase(keysDatabase);
+        Accounts = Main.GetCollection<AccountDoc>("accounts");
+        Devices = Main.GetCollection<DeviceDoc>("devices");
+        Sessions = Main.GetCollection<SessionDoc>("sessions");
+        Invites = Main.GetCollection<InviteDoc>("invites");
+        Registrations = Main.GetCollection<RegistrationDoc>("registrations");
+        Logins = Main.GetCollection<LoginDoc>("logins");
+        RouteHeads = Main.GetCollection<RouteHeadDoc>("routeHeads");
+        Messages = Main.GetCollection<MessageDoc>("messages");
+        Pools = Main.GetCollection<PoolDoc>("pools");
+        KeyPackages = Main.GetCollection<KeyPackageDoc>("keyPackages");
+        Blobs = Main.GetCollection<BlobDoc>("blobs");
+        Push = Main.GetCollection<PushDoc>("push");
+        Settings = Main.GetCollection<SettingsDoc>("settings");
+        ServerKeys = Keys.GetCollection<ServerKeysDoc>("server");
+        OpaqueRecords = Keys.GetCollection<OpaqueRecordDoc>("opaqueRecords");
+        Wraps = Keys.GetCollection<WrapDoc>("wraps");
+        SskWraps = Keys.GetCollection<SskWrapDoc>("sskWraps");
+    }
+
+    public IMongoClient Client { get; }
+    public IMongoDatabase Main { get; }
+    public IMongoDatabase Keys { get; }
+
+    public IMongoCollection<AccountDoc> Accounts { get; }
+    public IMongoCollection<DeviceDoc> Devices { get; }
+    public IMongoCollection<SessionDoc> Sessions { get; }
+    public IMongoCollection<InviteDoc> Invites { get; }
+    public IMongoCollection<RegistrationDoc> Registrations { get; }
+    public IMongoCollection<LoginDoc> Logins { get; }
+    public IMongoCollection<RouteHeadDoc> RouteHeads { get; }
+    public IMongoCollection<MessageDoc> Messages { get; }
+    public IMongoCollection<PoolDoc> Pools { get; }
+    public IMongoCollection<KeyPackageDoc> KeyPackages { get; }
+    public IMongoCollection<BlobDoc> Blobs { get; }
+    public IMongoCollection<PushDoc> Push { get; }
+    public IMongoCollection<SettingsDoc> Settings { get; }
+    public IMongoCollection<ServerKeysDoc> ServerKeys { get; }
+    public IMongoCollection<OpaqueRecordDoc> OpaqueRecords { get; }
+    public IMongoCollection<WrapDoc> Wraps { get; }
+    public IMongoCollection<SskWrapDoc> SskWraps { get; }
+
+    /// <summary>The indexes that do not depend on settings (the retention TTLs are <see cref="Retention"/>'s).</summary>
+    public async Task CreateIndexesAsync(CancellationToken ct)
+    {
+        static CreateIndexModel<T> Asc<T>(string field, bool unique = false) =>
+            new(Builders<T>.IndexKeys.Ascending(field), new CreateIndexOptions { Unique = unique });
+        static CreateIndexModel<T> Ttl<T>(string field) =>
+            new(Builders<T>.IndexKeys.Ascending(field), new CreateIndexOptions { ExpireAfter = TimeSpan.Zero });
+
+        await Accounts.Indexes.CreateManyAsync([Asc<AccountDoc>("loginHash", unique: true), Asc<AccountDoc>("isAdmin")], ct);
+        await Devices.Indexes.CreateManyAsync([Asc<DeviceDoc>("accountId"), Ttl<DeviceDoc>("pendingExpiresAt")], ct);
+        await Sessions.Indexes.CreateManyAsync([Asc<SessionDoc>("accountId"), Asc<SessionDoc>("deviceId"), Ttl<SessionDoc>("expiresAt")], ct);
+        await Invites.Indexes.CreateManyAsync(
+            [Asc<InviteDoc>("secretHash", unique: true), Asc<InviteDoc>("createdBy"), Ttl<InviteDoc>("expiresAt")], ct);
+        await Registrations.Indexes.CreateManyAsync([Ttl<RegistrationDoc>("expiresAt")], ct);
+        await Logins.Indexes.CreateManyAsync([Asc<LoginDoc>("accountId"), Ttl<LoginDoc>("expiresAt")], ct);
+        await Messages.Indexes.CreateOneAsync(new CreateIndexModel<MessageDoc>(
+            Builders<MessageDoc>.IndexKeys.Ascending(m => m.Route).Ascending(m => m.Seq), new CreateIndexOptions { Unique = true }), cancellationToken: ct);
+        await Pools.Indexes.CreateManyAsync([Asc<PoolDoc>("owner")], ct);
+        await KeyPackages.Indexes.CreateManyAsync([
+            new CreateIndexModel<KeyPackageDoc>(Builders<KeyPackageDoc>.IndexKeys
+                .Ascending(k => k.PoolId).Ascending(k => k.DeviceId).Ascending(k => k.LastResort).Ascending(k => k.CreatedAt)),
+            Asc<KeyPackageDoc>("deviceId"),
+        ], ct);
+        await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner")], ct);
+        await Push.Indexes.CreateManyAsync([Asc<PushDoc>("accountId"), Asc<PushDoc>("routeTags"), Ttl<PushDoc>("expiresAt")], ct);
+        await OpaqueRecords.Indexes.CreateManyAsync([Asc<OpaqueRecordDoc>("accountId")], ct);
+        await Wraps.Indexes.CreateManyAsync([Asc<WrapDoc>("accountId"), Ttl<WrapDoc>("pendingExpiresAt")], ct);
+        await SskWraps.Indexes.CreateManyAsync([Asc<SskWrapDoc>("owner")], ct);
+    }
+
+    /// <summary>The server's secrets, created once: the first writer wins, so concurrent starts agree.</summary>
+    public async Task<ServerKeysDoc> LoadOrCreateServerKeysAsync(CancellationToken ct)
+    {
+        var existing = await ServerKeys.Find(k => k.Id == ServerKeysDoc.ServerId).FirstOrDefaultAsync(ct);
+        if (existing is not null) return existing;
+        var keys = new ServerKeysDoc
+        {
+            OpaqueSetup = Crypto.Opaque.CreateSetup(),
+            LoginSalt = Hashing.Random(32),
+            HmacKey = Hashing.Random(32),
+        };
+        try { await ServerKeys.InsertOneAsync(keys, cancellationToken: ct); }
+        catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { }
+        return await ServerKeys.Find(k => k.Id == ServerKeysDoc.ServerId).FirstAsync(ct);
+    }
+
+    /// <summary>Runs <paramref name="work"/> in a transaction across both databases (one replica set).</summary>
+    public async Task<T> InTransactionAsync<T>(Func<IClientSessionHandle, CancellationToken, Task<T>> work, CancellationToken ct)
+    {
+        using var session = await Client.StartSessionAsync(cancellationToken: ct);
+        return await session.WithTransactionAsync((s, c) => work(s, c), cancellationToken: ct);
+    }
+
+    public static bool IsDuplicateKey(MongoException e) => e switch
+    {
+        MongoWriteException w => w.WriteError.Category == ServerErrorCategory.DuplicateKey,
+        MongoCommandException c => c.Code == 11000,
+        MongoBulkWriteException b => b.WriteErrors.Any(x => x.Category == ServerErrorCategory.DuplicateKey),
+        _ => false,
+    };
+
+    /// <summary>All collection names of both databases, for tests and the Jericho check.</summary>
+    public async Task<IReadOnlyList<(IMongoDatabase Db, string Name)>> AllCollectionsAsync(CancellationToken ct)
+    {
+        var list = new List<(IMongoDatabase, string)>();
+        foreach (var db in new[] { Main, Keys })
+        {
+            foreach (var name in await (await db.ListCollectionNamesAsync(cancellationToken: ct)).ToListAsync(ct))
+                list.Add((db, name));
+        }
+        return list;
+    }
+
+    public static BsonBinaryData Bin(byte[] bytes) => new(bytes, BsonBinarySubType.Binary);
+}

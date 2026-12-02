@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+using MongoDB.Bson;
+using MongoDB.Bson.Serialization.Attributes;
+
+namespace Naisho.Server.Data;
+
+// Documents of the `naisho` database. Identifiers are raw bytes (BinData); nothing here holds a login name,
+// a display name or any content in plaintext (spec §1 C2, C5).
+
+public sealed class AccountDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    /// <summary>SHA-256("naisho/v1/login" ‖ instanceSalt ‖ lowercase(loginName)); never the name itself.</summary>
+    public byte[] LoginHash { get; set; } = [];
+    public DateTime CreatedAt { get; set; }
+    public bool IsAdmin { get; set; }
+    public bool Disabled { get; set; }
+    /// <summary>Null: the instance default.</summary>
+    public long? QuotaBytes { get; set; }
+}
+
+public sealed class DeviceDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] AccountId { get; set; } = [];
+    /// <summary>The device auth key (Ed25519).</summary>
+    public byte[] PublicKey { get; set; } = [];
+    public bool Active { get; set; }
+    public DateTime CreatedAt { get; set; }
+    /// <summary>Set while pending: a TTL index removes a device that was never approved.</summary>
+    [BsonIgnoreIfNull] public DateTime? PendingExpiresAt { get; set; }
+}
+
+public static class Scopes
+{
+    public const string Full = "full";
+    public const string PendingDevice = "pending-device";
+}
+
+public sealed class SessionDoc
+{
+    /// <summary>SHA-256 of the bearer token.</summary>
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] AccountId { get; set; } = [];
+    public byte[] DeviceId { get; set; } = [];
+    public string Scope { get; set; } = Scopes.Full;
+    public DateTime ExpiresAt { get; set; }
+}
+
+public sealed class InviteDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] SecretHash { get; set; } = [];
+    public byte[] CreatedBy { get; set; } = [];
+    public DateTime CreatedAt { get; set; }
+    public DateTime ExpiresAt { get; set; }
+}
+
+public sealed class RegistrationDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] AccountId { get; set; } = [];
+    public byte[] LoginHash { get; set; } = [];
+    [BsonIgnoreIfNull] public byte[]? InviteId { get; set; }
+    public bool Setup { get; set; }
+    public DateTime ExpiresAt { get; set; }
+}
+
+public sealed class LoginDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    /// <summary>Null for an unknown login name; the client cannot tell (spec §4.2).</summary>
+    public byte[]? AccountId { get; set; }
+    public byte[][] States { get; set; } = [];
+    public DateTime ExpiresAt { get; set; }
+}
+
+public sealed class RouteHeadDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public long Seq { get; set; }
+    /// <summary>The route took its one commit (spec §5): no further app message or commit.</summary>
+    public bool Committed { get; set; }
+    /// <summary>The route carried a welcome or a signal: it takes no commit.</summary>
+    public bool Plain { get; set; }
+    public DateTime UpdatedAt { get; set; }
+}
+
+public sealed class MessageDoc
+{
+    [BsonId] public ObjectId Id { get; set; }
+    public byte[] Route { get; set; } = [];
+    public long Seq { get; set; }
+    public string Kind { get; set; } = "";
+    public byte[] Body { get; set; } = [];
+    public DateTime CreatedAt { get; set; }
+}
+
+public sealed class PoolDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] Owner { get; set; } = [];
+    public DateTime CreatedAt { get; set; }
+}
+
+public sealed class KeyPackageDoc
+{
+    [BsonId] public ObjectId Id { get; set; }
+    public byte[] PoolId { get; set; } = [];
+    public byte[] DeviceId { get; set; } = [];
+    public byte[] WelcomeRoute { get; set; } = [];
+    public byte[] Data { get; set; } = [];
+    public bool LastResort { get; set; }
+    public DateTime CreatedAt { get; set; }
+}
+
+public sealed class BlobDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] Owner { get; set; } = [];
+    public long Size { get; set; }
+    public int ChunkSize { get; set; }
+    public int ChunkCount { get; set; }
+    public List<int> Received { get; set; } = [];
+    public bool Complete { get; set; }
+    public DateTime CreatedAt { get; set; }
+}
+
+public sealed class PushDoc
+{
+    /// <summary>The device.</summary>
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] AccountId { get; set; } = [];
+    public string Endpoint { get; set; } = "";
+    /// <summary>HMAC(keys.hmacKey, route): the routes to wake for, unreadable without the keys database.</summary>
+    public List<byte[]> RouteTags { get; set; } = [];
+    public DateTime ExpiresAt { get; set; }
+}
+
+public sealed class SettingsDoc
+{
+    public const string InstanceId = "instance";
+
+    [BsonId] public string Id { get; set; } = InstanceId;
+    public int MessageRetentionDays { get; set; } = 30;
+    public int AttachmentRetentionDays { get; set; } = 30;
+    public long DefaultQuotaBytes { get; set; } = 1L << 30;
+    public long InstanceCapBytes { get; set; } = 50L << 30;
+    public long MaxFileBytes { get; set; } = 100L << 20;
+    public int MaxAccounts { get; set; } = 500;
+    public int MaxGroupMembers { get; set; } = 64;
+}
+
+// Documents of the `naisho-keys` database.
+
+public sealed class ServerKeysDoc
+{
+    public const string ServerId = "server";
+
+    [BsonId] public string Id { get; set; } = ServerId;
+    public byte[] OpaqueSetup { get; set; } = [];
+    /// <summary>The instance salt of login name hashes (spec §1 C2).</summary>
+    public byte[] LoginSalt { get; set; } = [];
+    /// <summary>Keys the fake OPAQUE identifier of unknown login names and the push route tags.</summary>
+    public byte[] HmacKey { get; set; } = [];
+}
+
+public sealed class OpaqueRecordDoc
+{
+    /// <summary>accountId ‖ slot.</summary>
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] AccountId { get; set; } = [];
+    public int Slot { get; set; }
+    /// <summary>The serenity-kit registration record (base64url text, as the client sent it).</summary>
+    public string Record { get; set; } = "";
+}
+
+public sealed class WrapDoc
+{
+    /// <summary>The device.</summary>
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] AccountId { get; set; } = [];
+    public byte[] WrappedMk { get; set; } = [];
+    [BsonIgnoreIfNull] public DateTime? PendingExpiresAt { get; set; }
+}
+
+public sealed class SskWrapDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public byte[] Owner { get; set; } = [];
+    public byte[] Wrap { get; set; } = [];
+    public DateTime UpdatedAt { get; set; }
+}
