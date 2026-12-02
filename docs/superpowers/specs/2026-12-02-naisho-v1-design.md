@@ -186,7 +186,7 @@ Server → client:
 
 HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
 
-A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way.
+A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way. A commit whose ack was lost keeps its pending state: the client reads the route over HTTP and merges if the stored commit is byte-identical to its own, retries if the route has no commit, and otherwise processes the other commit. A device that still cannot follow a group (after `epoch-closed`, catching up leaves it on the same route) drops its copy and posts `resync { groupId, deviceId }` on the account signal route (at most every 10 minutes per group); the own device with the lowest leaf in that group removes the stuck leaf and re-adds the device from a fresh KeyPackage (listed devices only, §6.5), and the stuck device accepts that Welcome for the group it already knew (audit M7).
 
 ### 5.1.1 Errors and identifiers
 

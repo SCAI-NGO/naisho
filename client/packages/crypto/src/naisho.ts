@@ -51,6 +51,7 @@ export const timing = { sskSpreadMs: 8_000, autoChatMs: 30_000, claimGapMs: 1_50
 const VOTE_BUDGET = 5;
 const VOTE_WINDOW_MS = 10 * 60_000;
 const PROPOSAL_TIMEOUT_MS = 2 * 60_000;
+const RESYNC_INTERVAL_MS = 10 * 60_000;
 const TRANSPORT_CHUNK = 1 << 20;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
@@ -103,6 +104,8 @@ interface GroupRec {
   cursor: number;
   awaitingTrust?: boolean;
   compromised?: boolean;
+  resyncing?: boolean; // stuck on an old epoch; waiting for a fresh Welcome from an own device (audit M7)
+  resyncAt?: number;
 }
 
 interface ChatMeta {
@@ -512,7 +515,7 @@ class NaishoClient implements Naisho {
       c.timers.push(t as unknown as ReturnType<typeof setInterval>);
     }
     for (const ct of c.contacts.values()) if (ct.state === 'trusted' && ct.wrapPending) await this.putWrapFor(c, ct);
-    for (const g of c.groups.values()) if (!g.awaitingTrust && !g.compromised) this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
+    for (const g of c.groups.values()) if (!g.awaitingTrust && !g.compromised && !g.resyncing) this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
 
     await this.run(async () => {
       const kps = c.mls.keyPackages(KEY_PACKAGES_PER_LOGIN, true) as Bytes[];
@@ -751,7 +754,7 @@ class NaishoClient implements Naisho {
   }
 
   private sendable(c: Ctx, g: GroupRec): boolean {
-    if (g.compromised || g.awaitingTrust || !c.groups.has(hex(g.groupId))) return false;
+    if (g.compromised || g.awaitingTrust || g.resyncing || !c.groups.has(hex(g.groupId))) return false;
     if (g.kind === 'direct' && c.contacts.get(g.peer ?? '')?.state !== 'trusted') return false;
     return true;
   }
@@ -766,7 +769,7 @@ class NaishoClient implements Naisho {
         return;
       } catch (e) {
         if (!(e instanceof PublishError) || attempt >= 4) throw e;
-        if (e.code === 'epoch-closed') await this.catchUp(c, g);
+        if (e.code === 'epoch-closed') await this.catchUpOrResync(c, g);
         // The connection dropped before the ack: send again (a fresh ciphertext; receivers drop the duplicate by
         // its payload id). Commits are never resent this way (see groupCommit).
         else if (e.code === 'disconnected' || e.code === 'offline') await sleep(250 * (attempt + 1));
@@ -793,13 +796,25 @@ class NaishoClient implements Naisho {
       try {
         await this.publish(c, g.route, 'commit', out.commit);
       } catch (e) {
-        c.mls.clearPending(g.groupId);
-        if (e instanceof PublishError && e.code === 'epoch-closed') {
-          await this.catchUp(c, g);
-          if (retry && attempt < 4) continue;
-          return false;
+        if (e instanceof PublishError && (e.code === 'disconnected' || e.code === 'offline')) {
+          // The ack was lost: whether the server stored our commit decides between merging and retrying, else
+          // this device would be stuck on an old epoch (audit M7). Ask over HTTP.
+          const fate = await this.commitFate(c, g, out.commit);
+          if (fate !== 'ours') {
+            c.mls.clearPending(g.groupId);
+            if (fate === 'theirs') await this.catchUpOrResync(c, g);
+            if (attempt < 4 && (fate === 'none' || retry)) continue;
+            return false;
+          }
+        } else {
+          c.mls.clearPending(g.groupId);
+          if (e instanceof PublishError && e.code === 'epoch-closed') {
+            await this.catchUpOrResync(c, g);
+            if (retry && attempt < 4) continue;
+            return false;
+          }
+          throw e;
         }
-        throw e;
       }
       c.mls.mergePending(g.groupId);
       this.advanceEpoch(c, g);
@@ -811,6 +826,85 @@ class NaishoClient implements Naisho {
       this.emit({ type: 'chats-changed' });
       return true;
     }
+  }
+
+  /**
+   * After a lost ack: is the commit on the group's route ours ('ours'), someone else's ('theirs'), or is there
+   * none ('none')? App messages stored before it are processed on the way (they belong to the current epoch).
+   */
+  private async commitFate(c: Ctx, g: GroupRec, commit: Bytes): Promise<'ours' | 'theirs' | 'none'> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        let after = g.cursor;
+        for (;;) {
+          const page = await this.api.getRoute(g.route, after);
+          if (!page.length) return 'none';
+          for (const m of page) {
+            after = m.s;
+            if (m.k === 'commit') return equal(m.b, commit) ? 'ours' : 'theirs';
+            if (m.k === 'app' && m.s > g.cursor) {
+              await this.handleGroupMessage(c, g, m.k, m.b);
+              g.cursor = m.s;
+            }
+          }
+        }
+      } catch (e) {
+        if (attempt >= 5 || c.closed) throw e;
+        await sleep(500 * 2 ** attempt);
+      }
+    }
+  }
+
+  /**
+   * Catches up after `epoch-closed`. If the route stays the same, this device cannot process the commit that closed
+   * it (it missed or lost one): it is stuck. Then it drops its copy of the group and asks its own devices to remove
+   * and re-add it (a `resync` on the account signal route); the fresh Welcome restores it.
+   */
+  private async catchUpOrResync(c: Ctx, g: GroupRec): Promise<void> {
+    const before = g.route;
+    await this.catchUp(c, g);
+    if (!equal(before, g.route) || g.compromised || !c.groups.has(hex(g.groupId))) return;
+    await this.requestResync(c, g);
+    fail('group-resyncing');
+  }
+
+  private async requestResync(c: Ctx, g: GroupRec): Promise<void> {
+    const now = Date.now();
+    if (g.resyncAt && now - g.resyncAt < RESYNC_INTERVAL_MS) return;
+    g.resyncAt = now;
+    g.resyncing = true;
+    this.unwatch(c, g.route);
+    try {
+      c.mls.deleteGroup(g.groupId);
+    } catch {
+      // already gone
+    }
+    await this.save(c);
+    await this.publish(c, c.account.signalRoute, 'signal', seal(c.account.signalKey, encode({ t: 'resync', groupId: g.groupId, deviceId: c.deviceId }), c.account.signalRoute)).catch(() => undefined);
+    this.emit({ type: 'chats-changed' });
+  }
+
+  /** Another own device is stuck in a group: the own device with the lowest leaf removes and re-adds it. */
+  private async handleResync(c: Ctx, groupId: Bytes, deviceId: string): Promise<void> {
+    const g = c.groups.get(hex(groupId));
+    if (!g || g.compromised || g.resyncing || deviceId === c.deviceId) return;
+    const own = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => {
+      const id = this.memberIdentity(m);
+      return id && equal(id, c.account.identity.pk);
+    });
+    const stuck = own.filter((m) => verifyCredential(m.credential, m.sigKey)?.deviceId === deviceId);
+    const helpers = own.filter((m) => !stuck.includes(m)).map((m) => m.index);
+    if (!stuck.length || Math.min(...helpers) !== c.mls.ownIndex(g.groupId)) return;
+    const list = cachedList(c.account.deviceList, c.account.identity.pk);
+    if (!list?.devices.some((d) => d.deviceId === deviceId)) return;
+    const { kps, routes } = await this.claimFor(c, c.account.poolId, c.account.poolSecret, c.account.identity.pk);
+    const i = kps.findIndex((kp) => {
+      const info = c.mls.keyPackageInfo(kp) as MemberInfo;
+      return verifyCredential(info.credential, info.sigKey)?.deviceId === deviceId;
+    });
+    if (i < 0) return;
+    if (!(await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(stuck.map((m) => m.index))) as CommitOut).catch(() => false))) return;
+    await this.groupCommit(c, g, () => c.mls.addMembers(g.groupId, [kps[i]!]) as CommitOut, [routes[i]!]).catch(() => false);
   }
 
   private async handleGroupMessage(c: Ctx, g: GroupRec, kind: string, body: Bytes): Promise<void> {
@@ -1065,7 +1159,8 @@ class NaishoClient implements Naisho {
       return;
     }
     const gid = info.groupId;
-    if (c.groups.has(hex(gid)) || info.members.some((m) => this.memberIdentity(m) === null)) {
+    const resyncing = c.groups.get(hex(gid))?.resyncing ? c.groups.get(hex(gid)) : undefined;
+    if ((c.groups.has(hex(gid)) && !resyncing) || info.members.some((m) => this.memberIdentity(m) === null)) {
       c.mls.rejectWelcome(gid);
       return;
     }
@@ -1095,11 +1190,16 @@ class NaishoClient implements Naisho {
     const others = accounts.filter((a) => a !== hex(c.account.identity.pk));
     // Only the pinned self group may be a self group, and only once; never a group someone else created as "self".
     const isPinned = equal(gid, c.account.selfGroupId);
-    if (meta.kind === 'self' ? !isPinned || others.length > 0 || c.groups.has(hex(gid)) : isPinned) {
+    if (meta.kind === 'self' ? !isPinned || others.length > 0 || (c.groups.has(hex(gid)) && !resyncing) : isPinned) {
+      this.forgetMlsGroup(c, gid);
+      return;
+    }
+    if (resyncing && resyncing.kind !== meta.kind) {
       this.forgetMlsGroup(c, gid);
       return;
     }
     const g: GroupRec = { groupId: gid, kind: meta.kind, name: meta.name, route: this.routeOf(c, gid), cursor: 0 };
+    if (resyncing) c.groups.delete(hex(gid));
     if (g.kind === 'direct') {
       g.peer = others[0];
       if (others.length !== 1) g.compromised = true; // a "1:1" chat with a third person (or nobody) is not one
@@ -1138,7 +1238,7 @@ class NaishoClient implements Naisho {
 
   /** Drops an MLS group this device just joined but refuses to use. */
   private forgetMlsGroup(c: Ctx, gid: Bytes): void {
-    if (c.groups.has(hex(gid))) return; // never touch a group we already use
+    if (c.groups.has(hex(gid)) && !c.groups.get(hex(gid))!.resyncing) return; // never touch a group we already use
     try {
       c.mls.deleteGroup(gid);
     } catch {
@@ -1353,7 +1453,7 @@ class NaishoClient implements Naisho {
     if (notify) await this.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'revoke' })).catch(() => undefined);
     ct.state = 'revoked';
     for (const g of [...c.groups.values()]) {
-      if (g.kind !== 'direct' || g.peer !== ct.id || g.compromised) continue;
+      if (g.kind !== 'direct' || g.peer !== ct.id || g.compromised || g.resyncing) continue;
       const leaves = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => {
         const id = this.memberIdentity(m);
         return id && equal(id, ct.identityKey);
@@ -1400,7 +1500,7 @@ class NaishoClient implements Naisho {
     // A clean group first; a compromised one only so the chat still shows (flagged, not sendable).
     const gs = [...c.groups.values()].filter((g) => g.kind === 'direct' && g.peer === contactId);
     gs.sort((a, b) => compare(a.groupId, b.groupId));
-    return gs.find((g) => !g.compromised && !g.awaitingTrust) ?? gs.find((g) => !g.compromised) ?? gs[0];
+    return gs.find((g) => !g.compromised && !g.awaitingTrust && !g.resyncing) ?? gs.find((g) => !g.compromised) ?? gs[0];
   }
 
   private groupOfChat(c: Ctx, chatId: string): GroupRec {
@@ -1416,18 +1516,14 @@ class NaishoClient implements Naisho {
       const id = this.chatIdOf(g);
       if (!id || out.has(id)) continue;
       const meta = c.chats.get(id) ?? { unread: 0 };
-      const members = new Set<string>();
-      for (const m of c.mls.members(g.groupId) as MemberInfo[]) {
-        const idk = this.memberIdentity(m);
-        if (idk && !equal(idk, c.account.identity.pk)) members.add(hex(idk));
-      }
+      const members = g.resyncing ? new Set<string>(g.peer ? [g.peer] : []) : this.memberAccounts(c, g);
       const g2 = g.kind === 'direct' ? (this.directGroup(c, g.peer!) ?? g) : g;
       const title = g.kind === 'direct' ? c.contacts.get(g.peer!)?.displayName ?? '' : g.name;
       out.set(id, {
         id,
         kind: g.kind === 'direct' ? 'direct' : 'group',
         title,
-        memberIds: [...(g2 === g ? members : this.memberAccounts(c, g2))],
+        memberIds: [...(g2 === g || g2.resyncing ? members : this.memberAccounts(c, g2))],
         lastMessage: meta.last && { preview: await this.previewOf(c, meta.last.messageId), at: meta.last.at, fromSelf: meta.last.fromSelf },
         unread: meta.unread,
         compromised: g2.compromised || undefined,
@@ -1583,14 +1679,14 @@ class NaishoClient implements Naisho {
     const c = this.c;
     await this.run(async () => {
       const g = this.groupOfChat(c, chatId);
-      const ownOthers = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => {
+      const ownOthers = (g.resyncing ? [] : (c.mls.members(g.groupId) as MemberInfo[])).filter((m) => {
         const id = this.memberIdentity(m);
         return id && equal(id, c.account.identity.pk) && m.index !== c.mls.ownIndex(g.groupId);
       });
       if (!g.compromised && ownOthers.length) {
         await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(ownOthers.map((m) => m.index))) as CommitOut).catch(() => false);
       }
-      if (!g.compromised && c.groups.has(hex(g.groupId))) {
+      if (!g.compromised && !g.resyncing && c.groups.has(hex(g.groupId))) {
         await this.publish(c, g.route, 'app', c.mls.leaveProposal(g.groupId)).catch(() => undefined);
       }
       await this.dropGroup(c, g);
@@ -1771,13 +1867,13 @@ class NaishoClient implements Naisho {
           return cred?.deviceId === deviceId && equal(cred.identityKey, c.account.identity.pk);
         });
       for (const g of [...c.groups.values()]) {
-        if (g.compromised) continue;
+        if (g.compromised || g.resyncing) continue;
         const leaves = leavesOf(g);
         if (leaves.length) await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(leaves.map((l) => l.index))) as CommitOut).catch(() => false);
       }
       // 3. Rotate what it knew and what can be rotated without the identity key: the SSK (a new generation, its salt
       //    sent over MLS only) and the account signal route and key. Only into groups it has really left.
-      const clean = [...c.groups.values()].filter((g) => !g.compromised && !leavesOf(g).length);
+      const clean = [...c.groups.values()].filter((g) => !g.compromised && !g.resyncing && !leavesOf(g).length);
       const self = this.selfGroup(c);
       if (!self || !clean.includes(self)) fail('device-removal-incomplete');
       const ssk = randomBytes(32);
@@ -1887,7 +1983,7 @@ class NaishoClient implements Naisho {
               contacts: [...c.contacts.values()].map((x) => ({ ...x, myConfirmed: undefined, theirConfirmed: undefined })),
               chats: [...c.chats.entries()],
               history: (await c.store.allMessages()) as MessageRecord[],
-              groupCount: [...c.groups.values()].filter((g) => !g.compromised).length,
+              groupCount: [...c.groups.values()].filter((g) => !g.compromised && !g.resyncing).length,
             };
             return encode(t, { ignoreUndefined: true });
           });
@@ -1935,7 +2031,7 @@ class NaishoClient implements Naisho {
           await self.run(async () => {
             await self.publishOwnList(c, devices);
             await self.publish(c, k.route, 'signal', seal(ch, encode({ t: 'approved', deviceList: c.account.deviceList }), utf8('naisho/v1/link/approved')));
-            const groups = [...c.groups.values()].filter((g) => !g.compromised).sort((a) => (a.kind === 'self' ? -1 : 1));
+            const groups = [...c.groups.values()].filter((g) => !g.compromised && !g.resyncing).sort((a) => (a.kind === 'self' ? -1 : 1));
             for (const g of groups) {
               const kp = kps.shift();
               if (!kp) break;
@@ -2195,12 +2291,17 @@ class NaishoClient implements Naisho {
   }
 
   private async handleSignal(c: Ctx, body: Bytes): Promise<void> {
+    let m: { t?: string; groupId?: unknown; deviceId?: unknown };
     try {
-      const m = decode(open(c.account.signalKey, body, c.account.signalRoute)) as { t?: string };
-      if (m.t !== 'wipe') return;
+      m = decode(open(c.account.signalKey, body, c.account.signalRoute)) as typeof m;
     } catch {
       return;
     }
+    if (m.t === 'resync') {
+      if (m.groupId instanceof Uint8Array && typeof m.deviceId === 'string') await this.handleResync(c, m.groupId, m.deviceId);
+      return;
+    }
+    if (m.t !== 'wipe') return;
     await this.wipeLocal();
     this.emit({ type: 'wiped' });
   }

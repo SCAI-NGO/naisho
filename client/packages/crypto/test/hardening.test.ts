@@ -437,3 +437,65 @@ describe('M6: previews go with the SSK', () => {
     expect((await a.n.chats()).find((x) => x.id === aChat)!.lastMessage!.preview).toBe('');
   });
 });
+
+describe('M7: a lost commit ack does not strand a device', () => {
+  it('merges its commit when the server stored it but the ack was lost', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const c = await registered(server, 'carol');
+    const ab = await trust(a, b);
+    const ac = await trust(a, c);
+    await trust(b, c);
+    const chatId = await a.n.createGroup('g', [ab.bId]);
+    await until(() => a.events.find((e) => e.type === 'group-add-result' && e.ok), 'bob added');
+    await until(async () => (await b.n.chats()).find((x) => x.id === chatId), 'bob joins');
+    server.dropNextAck = 'commit';
+    await a.n.addToGroup(chatId, ac.bId);
+    await until(() => a.events.find((e) => e.type === 'group-add-result' && e.contactId === ac.bId), 'carol add result');
+    expect(a.events.find((e) => e.type === 'group-add-result' && e.contactId === ac.bId)).toMatchObject({ ok: true });
+    await until(async () => (await c.n.chats()).find((x) => x.id === chatId), 'carol joins');
+    const m = await a.n.sendText(chatId, 'still in sync');
+    expect(m.state).toBe('sent');
+    await until(async () => (await c.n.messages(chatId)).find((x) => x.id === m.id), 'carol reads it');
+    await until(async () => (await b.n.messages(chatId)).find((x) => x.id === m.id), 'bob reads it');
+  });
+
+  it('gets a stuck device re-added by another own device', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const c = await registered(server, 'carol');
+    const ab = await trust(a, b);
+    const ac = await trust(a, c);
+    await trust(b, c);
+    const a2 = await linkDevice(server, a, 'alice');
+    const chatId = await a.n.createGroup('g', [ab.bId]);
+    await until(() => a.events.find((e) => e.type === 'group-add-result' && e.ok), 'bob added');
+    await until(async () => (await a2.n.chats()).find((x) => x.id === chatId), 'a2 joins');
+    // a2 misses the next commit of this group (as if it had been lost): it is now stuck on the old epoch.
+    const A2 = a2.n as Any;
+    const orig = A2.handleGroupMessage.bind(A2);
+    let skipped = false;
+    A2.handleGroupMessage = async (ctx: Any, g: Any, kind: string, body: Uint8Array) => {
+      if (!skipped && kind === 'commit' && hex(g.groupId) === chatId.slice(2)) {
+        skipped = true;
+        return;
+      }
+      return orig(ctx, g, kind, body);
+    };
+    await a.n.addToGroup(chatId, ac.bId);
+    await until(() => skipped, 'a2 skipped the commit');
+    expect((await a2.n.sendText(chatId, 'hello?')).state).toBe('failed');
+    // Alice's first device re-adds a2; a2 can send again and everyone reads it.
+    await until(async () => {
+      try {
+        return (await a2.n.sendText(chatId, 'back in sync')).state === 'sent';
+      } catch {
+        await sleep(200);
+        return false;
+      }
+    }, 'a2 sends again', 20_000);
+    await until(async () => (await c.n.messages(chatId)).find((x) => x.text === 'back in sync'), 'carol reads a2');
+  });
+});

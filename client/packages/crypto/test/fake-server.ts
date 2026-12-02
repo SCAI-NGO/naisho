@@ -87,6 +87,8 @@ export class FakeServer {
   readonly ssk = new Map<string, { owner: string; wrap: string }>();
   readonly blobs = new Map<string, { owner: string; size: number; chunkSize: number; chunks: Map<number, Uint8Array>; complete: boolean }>();
   readonly sockets = new Set<FakeSocket>();
+  /** The next publish of this kind is stored, but its ack is lost with the connection. */
+  dropNextAck: string | undefined;
   /** Messages per `GET /routes` page (tests lower it to exercise paging). */
   routePageMessages = 500;
   /** Every request body, for canary checks. */
@@ -588,7 +590,14 @@ export class FakeServer {
         break;
       case 'pub':
         try {
-          sock.deliver({ t: 'ack', id: f.id, s: this.post(b64url(f.r as Uint8Array), f.k as string, f.b as Uint8Array) });
+          const seq = this.post(b64url(f.r as Uint8Array), f.k as string, f.b as Uint8Array);
+          if (this.dropNextAck === f.k) {
+            // Malicious or unlucky: stored, but the connection dies before the ack.
+            this.dropNextAck = undefined;
+            sock.serverClose();
+            break;
+          }
+          sock.deliver({ t: 'ack', id: f.id, s: seq });
         } catch (e) {
           sock.deliver({ t: 'nack', id: f.id, e: e instanceof HttpError ? e.code : 'bad-request' });
         }
