@@ -130,6 +130,13 @@ function seed(): State {
       id: 'm6', chatId: 'chat-ines', senderId: 'self', at: now - 2 * HOUR, state: 'delivered',
       attachment: { blobId: 'b2', name: 'minutes-2026-11.pdf', mime: 'application/pdf', size: 88_204, isImage: false, expired: true },
     },
+    {
+      id: 'm6v', chatId: 'chat-ines', senderId: 'c-ines', at: now - 90 * 60_000, state: 'delivered',
+      attachment: {
+        blobId: 'b3', name: 'Voice message', mime: 'audio/webm', size: 41_200, isImage: false,
+        voice: { durationMs: 9_400, waveform: Uint8Array.from({ length: 64 }, (_, i) => Math.round(60 + 180 * Math.abs(Math.sin(i / 4)))) },
+      },
+    },
     { id: 'm7', chatId: 'chat-ines', senderId: 'self', at: now - 40 * 60_000, text: 'See you at the usual place.', state: 'sent' },
   ];
   const group: ChatMessage[] = [
@@ -463,6 +470,20 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
         attachment: { blobId: 'b-' + digits(8), name, mime: file.type || 'application/octet-stream', size: file.size, isImage, thumbnail },
       };
       push(m, isImage ? 'Image' : name);
+      deliver(m);
+      return { ...m };
+    },
+
+    async sendVoice(chatId, audio, durationMs, waveform, onProgress) {
+      if (chat(chatId).compromised) throw new Error('sending disabled');
+      if (!/^audio\/(webm|mp4)/.test(audio.type) || waveform.length !== 64 || durationMs <= 0 || durationMs > 302_000) throw codedError('bad-voice');
+      await progress(onProgress);
+      const mime = audio.type.split(';')[0]!;
+      const m: ChatMessage = {
+        id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), state: 'sending', expiresAt: expiry(chatId),
+        attachment: { blobId: 'b-' + digits(8), name: 'Voice message', mime, size: audio.size, isImage: false, voice: { durationMs, waveform: Uint8Array.from(waveform) } },
+      };
+      push(m, 'Voice message');
       deliver(m);
       return { ...m };
     },

@@ -59,7 +59,7 @@ configs:
       {$$NAISHO_PWA_HOST} {
         # The same CSP as the page's own, as a header too (a header can also forbid framing).
         header {
-          Content-Security-Policy "default-src 'self'; connect-src 'self' blob: https: wss:; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+          Content-Security-Policy "default-src 'self'; connect-src 'self' blob: https: wss:; img-src 'self' blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
           X-Content-Type-Options nosniff
           Referrer-Policy no-referrer
           Cross-Origin-Opener-Policy same-origin

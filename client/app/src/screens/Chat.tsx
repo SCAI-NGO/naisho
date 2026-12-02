@@ -15,6 +15,8 @@ import { DOCUMENT_HINT, imageName, isImageFile, prepareImage } from '../media/im
 import { openableName, openWithOs } from '../platform/native';
 import { CameraCapture } from '../components/Camera';
 import { shortTimer, timerLine, TimerIcon, TimerPicker, formatTimer } from '../components/Disappearing';
+import { RecorderPanel, WavePlayer } from '../components/Voice';
+import { browserEnv, type RecorderState, VoiceRecorder } from '../media/voice';
 
 const MAX_TEXT_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
@@ -194,7 +196,7 @@ function MessageBubble({ message: m, senderName }: { message: ChatMessage; sende
           <p className="text-sm italic text-bone-faint">This message is no longer readable.</p>
         ) : (
           <>
-            {m.attachment && <AttachmentView message={m} />}
+            {m.attachment && (m.attachment.voice ? <VoiceMessage message={m} /> : <AttachmentView message={m} />)}
             {m.text && <Markdown text={m.text} />}
           </>
         )}
@@ -210,6 +212,17 @@ function MessageBubble({ message: m, senderName }: { message: ChatMessage; sende
         </div>
       </div>
     </li>
+  );
+}
+
+function VoiceMessage({ message }: { message: ChatMessage }) {
+  const naisho = useNaisho();
+  const a = message.attachment!;
+  if (a.expired) return <div className="mb-1 rounded-md border border-dashed border-sinew px-3 py-2 text-sm text-bone-faint">Voice message expired</div>;
+  return (
+    <div className="mb-1 w-64 max-w-full">
+      <WavePlayer waveform={a.voice!.waveform} durationMs={a.voice!.durationMs} label="voice message" load={async () => (await naisho.openAttachment(message.id)).url} />
+    </div>
   );
 }
 
@@ -323,6 +336,31 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
   const [camera, setCamera] = useState(false);
   const bytes = useMemo(() => encoder.encode(text).length, [text]);
   const disabled = !!chat.compromised;
+  const [voice, setVoice] = useState<RecorderState>({ kind: 'idle' });
+  const recorder = useRef<VoiceRecorder | null>(null);
+  useEffect(() => () => recorder.current?.discard(), []);
+
+  const record = () => {
+    const env = browserEnv();
+    if (!env) return setVoice({ kind: 'failed', reason: 'unsupported' });
+    recorder.current = new VoiceRecorder(env, setVoice);
+    void recorder.current.start();
+  };
+
+  const sendVoice = async () => {
+    if (voice.kind !== 'review') return;
+    setSending(true);
+    setProgress(0);
+    try {
+      await naisho.sendVoice(chat.id, voice.audio, voice.durationMs, voice.waveform, setProgress);
+      recorder.current?.discard();
+    } catch {
+      onError('The voice message was not sent.');
+    } finally {
+      setSending(false);
+      setProgress(null);
+    }
+  };
 
   const send = async () => {
     const t = text.trim();
@@ -380,6 +418,15 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
     <div className="border-t border-sinew bg-oil-2 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
       {progress !== null && <progress className="mb-2 h-1 w-full accent-verdigris" value={progress} max={1} aria-label="Uploading" />}
       {bytes > MAX_TEXT_BYTES * 0.9 && <p className="mb-1 text-xs text-flesh">{`${Math.round(bytes / 1024)} of 64 KiB`}</p>}
+      {voice.kind !== 'idle' ? (
+        <RecorderPanel
+          state={voice}
+          sending={sending}
+          onStop={() => recorder.current?.stop()}
+          onDiscard={() => (recorder.current ? recorder.current.discard() : setVoice({ kind: 'idle' }))}
+          onSend={() => void sendVoice()}
+        />
+      ) : (
       <div className="flex items-end gap-1.5">
         <IconButton label="Attach file" onClick={() => fileInput.current?.click()} disabled={disabled} d="M16 7l-7.5 7.5a2.5 2.5 0 0 0 3.5 3.5L19.5 10a4.5 4.5 0 0 0-6.4-6.4L5.6 11.1a6.5 6.5 0 0 0 9.2 9.2L20 15" />
         <IconButton label="Take photo" onClick={() => setCamera(true)} disabled={disabled} d="M4 8h3l2-3h6l2 3h3v11H4z M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" />
@@ -397,8 +444,13 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
           className="max-h-40 min-h-11 flex-1 resize-none rounded-md border border-sinew bg-oil-3 px-3 py-2.5 text-[0.95rem] text-bone placeholder:text-bone-faint focus:border-verdigris focus:outline-none"
           style={{ fieldSizing: 'content' } as React.CSSProperties}
         />
-        <IconButton label="Send" onClick={send} disabled={disabled || sending || !text.trim() || bytes > MAX_TEXT_BYTES} primary d="M4 12l16-8-6 16-2.5-6.5z" />
+        {text.trim() ? (
+          <IconButton label="Send" onClick={send} disabled={disabled || sending || bytes > MAX_TEXT_BYTES} primary d="M4 12l16-8-6 16-2.5-6.5z" />
+        ) : (
+          <IconButton label="Record voice message" onClick={record} disabled={disabled} d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z M5 11a7 7 0 0 0 14 0 M12 18v3" />
+        )}
       </div>
+      )}
       <input ref={fileInput} type="file" className="hidden" onChange={(e) => (void picked(e.target.files?.[0]), (e.target.value = ''))} />
       {camera && (
         // In the app, not the system camera: the photo never touches the disk or the gallery.

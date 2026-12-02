@@ -307,6 +307,32 @@ describe('crypto core against the real server', () => {
     expect((await ada.n.usage()).usageBytes).toBeGreaterThan(ATTACHMENT_BYTES);
   });
 
+  it('sends a disappearing voice message whose ciphertext the server keeps only as long as the timer (additions spec C, D)', async () => {
+    await ada.n.setDisappearing(direct.ada, 300);
+    await until(async () => (await bob.n.chats()).find((c) => c.id === direct.bob)?.disappearAfter === 300, 'bob sees the timer', 30_000);
+    const audio = nodeRandom(20_000);
+    const waveform = Uint8Array.from({ length: 64 }, (_, i) => i * 3);
+    const before = new Date();
+    const sent = await ada.n.sendVoice(direct.ada, new Blob([audio], { type: 'audio/webm;codecs=opus' }), 7_000, waveform);
+    const got = await until(async () => (await bob.n.messages(direct.bob)).find((m) => m.id === sent.id), 'bob gets the voice message', 30_000);
+    expect(got.attachment?.voice).toEqual({ durationMs: 7_000, waveform });
+    expect(got.expiresAt).toBeGreaterThan(Date.now() + 290_000);
+    const opened = await bob.n.openAttachment(got.id);
+    expect(opened.mime).toBe('audio/webm');
+    expect(Buffer.compare(Buffer.from(await blobUrlBytes(opened.url)), Buffer.from(audio))).toBe(0);
+    URL.revokeObjectURL(opened.url);
+
+    // The server's copies go after 5 minutes, not after the retention.
+    const db = mongo.db(server.database);
+    const soon = (d: { createdAt: Date; expireAt: Date }) => d.expireAt.getTime() - d.createdAt.getTime() === 300_000;
+    const msgs = await db.collection<{ createdAt: Date; expireAt: Date }>('messages').find({ createdAt: { $gte: new Date(before.getTime() - 1000) } }).toArray();
+    expect(msgs.some(soon)).toBe(true);
+    const blobs = await db.collection<{ createdAt: Date; expireAt: Date }>('blobs').find({ createdAt: { $gte: new Date(before.getTime() - 1000) } }).toArray();
+    expect(blobs.some(soon)).toBe(true);
+    await ada.n.setDisappearing(direct.ada, 0);
+    await until(async () => (await bob.n.chats()).find((c) => c.id === direct.bob)?.disappearAfter === undefined, 'bob sees it off', 30_000);
+  });
+
   it('refuses a group add when one member does not trust the candidate, and allows it once they do', async () => {
     groupChat = await ada.n.createGroup(CANARY.group, [ids.adaBob.bId]);
     await until(async () => ada.events.some((e) => e.type === 'group-add-result' && e.contactId === ids.adaBob.bId && e.ok), 'bob is added');

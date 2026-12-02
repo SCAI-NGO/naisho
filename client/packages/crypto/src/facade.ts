@@ -52,6 +52,8 @@ export interface Attachment {
   thumbnail?: string; // object URL of the decrypted thumbnail, if loaded
   hasThumbnail?: boolean; // a thumbnail exists: openAttachment(id, undefined, 'thumbnail')
   expired?: boolean;
+  /** A voice message (additions spec D): its length and 64 peak levels (0–255); the audio itself via openAttachment. */
+  voice?: { durationMs: number; waveform: Uint8Array };
 }
 
 export interface ChatMessage {
@@ -217,6 +219,11 @@ export interface Naisho {
   sendText(chatId: string, markdown: string): Promise<ChatMessage>;
   /** `thumbnail`: an optional preview the app made (≤ 320 px, metadata already stripped); sent as its own blob. */
   sendFile(chatId: string, file: File | Blob, name: string, onProgress?: (fraction: number) => void, thumbnail?: Blob): Promise<ChatMessage>;
+  /**
+   * A voice message (additions spec D): an `audio/webm` or `audio/mp4` recording of at most 5 minutes and 8 MiB, its
+   * length and 64 peak levels; anything else is refused with `bad-voice`.
+   */
+  sendVoice(chatId: string, audio: Blob, durationMs: number, waveform: Uint8Array, onProgress?: (fraction: number) => void): Promise<ChatMessage>;
   /**
    * Decrypts an attachment (or its thumbnail) into memory and returns an object URL (the app revokes it when done).
    * Only well-known image, audio, video and PDF types keep their MIME type on the object URL; everything else is

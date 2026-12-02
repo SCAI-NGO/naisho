@@ -33,6 +33,7 @@ describe('invite and trust in one', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Create invite' }));
     fireEvent.click((await screen.findAllByRole('link', { name: 'Scan their answer' }))[0]!);
     expect(await screen.findByRole('heading', { name: 'Finish the invitation' })).toBeInTheDocument();
+    await screen.findByLabelText('Code'); // the field comes once the pending exchange is resumed
     type('Code', 'naisho-trust:WRONG-CODE1');
     click('Use their code');
     expect(await screen.findByText(/This is not the answer to your invitation/)).toBeInTheDocument();

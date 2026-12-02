@@ -23,6 +23,7 @@ Licence: [AGPL-3.0-or-later](LICENSE). Part of the Tidesson anti-Leviathan line.
 - **OPAQUE login:** the server never sees your password or anything equivalent to it.
 - **Jericho Option** (optional): a second password that, entered at login, **destroys** your account, on every device and on the server. No decoy, no undo.
 - **Everything expires:** messages and attachments are deleted after the admin's retention period, on the server and on the phones.
+- **Voice messages:** recorded in memory (up to 5 minutes), encrypted on the phone and sent like any attachment; a received one is downloaded only when you play it.
 - **Disappearing messages:** any member of a chat can set a timer (5 minutes to 1 week); new messages are then deleted on every device and on the server when it runs out. A device that is switched off deletes them when it next runs, and someone can still keep a copy, for example with a screenshot.
 
 ## Threat model
@@ -73,7 +74,7 @@ Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 - **What the local database shows without the key.** Everything on the phone is encrypted. In the clear are only a keyed tag per chat (it groups messages but names no chat or person) and the day (UTC) of each message, so someone holding a locked phone's storage can count messages per unnamed chat per day.
 - **The duress setting is visible inside the app.** The server cannot tell whether you have a duress password (both password slots always exist), but anyone using your unlocked app can see in Settings whether one is set, and all your devices know it. Someone who makes you unlock the app may therefore learn that entering a different password would be dangerous.
 - **Document metadata** (PDF and Office author names etc.) is not stripped; the app says so when you attach one.
-- **What Jericho cannot erase.** After Jericho the app looks freshly installed, but Android still remembers that Naisho is installed, whether it was granted the camera permission, and the app's storage size in the system settings. Flash storage may keep deleted blocks until they are overwritten.
+- **What Jericho cannot erase.** After Jericho the app looks freshly installed, but Android still remembers that Naisho is installed, whether it was granted the camera and microphone permissions, and the app's storage size in the system settings. Flash storage may keep deleted blocks until they are overwritten.
 - **Push wake-ups** work in the PWA (Web Push: Android browsers, desktop browsers, and iOS 16.4+ once Naisho is on the home screen). The Android app's UnifiedPush integration follows; until then it fetches messages when opened.
 - **The PWA is only as trustworthy as the origin that serves it** (see [The PWA](#the-pwa)), and its secret store is weaker than the Android Keystore.
 

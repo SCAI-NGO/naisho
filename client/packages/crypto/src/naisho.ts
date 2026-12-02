@@ -39,7 +39,9 @@ import {
   DISAPPEAR_OPTIONS,
   MAX_TEXT,
   MAX_THUMBNAIL,
+  MAX_VOICE_MS,
   type Payload,
+  VOICE_WAVEFORM,
   type SyncedContact,
   decodePayload,
   encodePayload,
@@ -1399,6 +1401,7 @@ class NaishoClient implements Naisho {
       const a = content.attachment;
       const att: Attachment = { blobId: a.blobId, name: a.name, mime: a.mime, size: a.size, isImage: /^image\//.test(a.mime) };
       if (a.thumbnail) att.hasThumbnail = true;
+      if (a.voice) att.voice = { durationMs: a.voice.durationMs, waveform: Uint8Array.from(a.voice.waveform) };
       if (rec.at < Date.now() - c.retention.attachmentsDays * DAY) att.expired = true;
       msg.attachment = att;
     }
@@ -2142,6 +2145,28 @@ class NaishoClient implements Naisho {
     return this.sendContent(chatId, { attachment }, timer);
   }
 
+  async sendVoice(chatId: string, audio: Blob, durationMs: number, waveform: Uint8Array, onProgress?: (fraction: number) => void): Promise<ChatMessage> {
+    const c = this.c;
+    // Only the two formats the recorder makes, without codec parameters, so the player gets a type it may play.
+    const mime = /^audio\/(webm|mp4)(;|$)/.exec(audio.type)?.[0].replace(/;$/, '') ?? fail('bad-voice');
+    if (!Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > MAX_VOICE_MS + 2_000) fail('bad-voice');
+    if (!(waveform instanceof Uint8Array) || waveform.length !== VOICE_WAVEFORM || audio.size <= 0 || audio.size > MAX_VOICE_BYTES) fail('bad-voice');
+    const g = this.groupOfChat(c, chatId);
+    if (!this.sendable(c, g)) fail('chat-not-sendable');
+    const timer = this.timerOf(c, chatId);
+    const main = await this.uploadBlob(c, streamOf(audio), audio.size, onProgress, timer || undefined);
+    const attachment: AttachmentRef = {
+      blobId: main.blobId,
+      key: main.key,
+      name: mime === 'audio/webm' ? 'Voice message.webm' : 'Voice message.m4a',
+      mime,
+      size: audio.size,
+      sha256: main.sha256,
+      voice: { durationMs, waveform: Uint8Array.from(waveform) },
+    };
+    return this.sendContent(chatId, { attachment }, timer);
+  }
+
   private timerOf(c: Ctx, chatId: string): number {
     return c.chats.get(chatId)?.disappearAfter ?? 0;
   }
@@ -2867,6 +2892,7 @@ class NaishoClient implements Naisho {
 
 const voteKey = (trustSecret: Bytes): Promise<Bytes> => hkdf(trustSecret, 'naisho/v1/vote-key');
 
+const MAX_VOICE_BYTES = 8 << 20; // ~32 kbit/s for 5 minutes is about 1.2 MB; room for a recorder that ignores the rate
 const validTimer = (x: unknown): x is number | undefined => x === undefined || x === 0 || (Number.isSafeInteger(x) && (x as number) >= 60 && (x as number) <= 365 * 86_400);
 
 const EMPTY = new Uint8Array(0);
@@ -2927,6 +2953,7 @@ function shuffle<T>(xs: T[]): T[] {
 
 function preview(content: MessageContent): string {
   if (content.text !== undefined) return content.text.replace(/\s+/g, ' ').slice(0, 100);
+  if (content.attachment?.voice) return 'Voice message';
   return content.attachment ? `📎 ${content.attachment.name}`.slice(0, 100) : '';
 }
 

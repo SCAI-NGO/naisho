@@ -25,7 +25,19 @@ export interface AttachmentRef {
   size: number;
   sha256: Bytes;
   thumbnail?: { blobId: string; key: Bytes; size: number }; // size: of the thumbnail's plaintext
+  voice?: VoiceInfo; // a voice message (additions spec D): shown as a player, not as a file
 }
+
+/** A recording's length and 64 peak levels (0–255) for the player's waveform. */
+export interface VoiceInfo {
+  durationMs: number;
+  waveform: Bytes;
+}
+
+export const VOICE_WAVEFORM = 64;
+/** The recorder stops at 5 minutes; a received length is accepted up to an hour (a newer client may allow more). */
+export const MAX_VOICE_MS = 5 * 60_000;
+const MAX_VOICE_MS_RECEIVED = 3_600_000;
 
 /** A contact record as it travels to the account's own devices over the self group. */
 export interface SyncedContact {
@@ -109,6 +121,8 @@ export function decodePayload(bytes: Bytes): Payload | null {
       if (!a || !str(a.blobId, 128) || !bin(a.key, 32) || !str(a.name, 1024) || !str(a.mime, 256) || !Number.isSafeInteger(a.size) || (a.size as number) < 0 || !bin(a.sha256, 32)) return null;
       const t = a.thumbnail as Record<string, unknown> | undefined;
       if (t !== undefined && (!str(t.blobId, 128) || !bin(t.key, 32) || !Number.isSafeInteger(t.size) || (t.size as number) < 0 || (t.size as number) > MAX_THUMBNAIL)) return null;
+      const v = a.voice as Record<string, unknown> | undefined;
+      if (v !== undefined && (!/^audio\//.test(a.mime) || !Number.isSafeInteger(v.durationMs) || (v.durationMs as number) <= 0 || (v.durationMs as number) > MAX_VOICE_MS_RECEIVED || !bin(v.waveform, VOICE_WAVEFORM))) return null;
       return expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
     }
     case 'delivered':

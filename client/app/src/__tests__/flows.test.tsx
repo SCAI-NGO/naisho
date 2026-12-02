@@ -376,7 +376,7 @@ describe('groups and chats', () => {
     await readyAs('mara', '/chat/chat-allotment');
     expect(await screen.findByRole('alert')).toHaveTextContent('Someone you have not trusted was added to this group.');
     expect(screen.getByLabelText('Message')).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Record voice message' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Attach file' })).toBeDisabled();
   });
 });

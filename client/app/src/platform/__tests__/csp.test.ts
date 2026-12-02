@@ -22,6 +22,7 @@ describe('content security policy', () => {
     const html = readFileSync(resolve(__dirname, '../../../index.html'), 'utf8');
     const csp = /content="([^"]*default-src[^"]*)"/.exec(html)![1]!;
     expect(csp).toContain("img-src 'self' blob:;");
+    expect(csp).toContain("media-src 'self' blob:;"); // voice messages play from decrypted object URLs
     expect(csp).not.toContain('data:');
   });
 });

@@ -88,6 +88,13 @@ For inviting someone who is next to you (a partner, a friend), so a non-technica
 - Playback: decrypted into a `blob:` URL in memory, a small player (play/pause, waveform, position); downloads only when played, not on display (no read-receipt-like fetches).
 - Android: `RECORD_AUDIO` permission requested on first use only; the permission rationale says recordings are encrypted on the phone.
 - Disappearing timers (C) and retention apply as for any attachment.
+- As built (Claude's calls, 2026-12-02):
+  - Payload: the attachment reference gains `voice: { durationMs, waveform }` (64 bytes, peaks 0–255); its presence is what marks a voice message, so no separate `kind` field. Reason: one field cannot disagree with another. A receiver drops the message if `voice` comes with a non-`audio/` type, a waveform of another length, or a length that is not a whole number of milliseconds between 1 and one hour (the recorder stops at 5 minutes; a newer client may allow more).
+  - Sender: `sendVoice(chatId, audio, durationMs, waveform)` accepts only `audio/webm` or `audio/mp4` (codec parameters are dropped from the stored type, so the player gets a type `openAttachment` may hand out), at most 5 minutes (plus 2 s for timer slack) and 8 MiB; else `bad-voice`. The name inside the encrypted message is "Voice message.webm" or ".m4a" and is never shown; the chat list says "Voice message".
+  - Recorder: `audio/webm;codecs=opus`, else `audio/mp4`, at 32 kbit/s, mono, echo cancellation and noise suppression. The level meter and waveform come from a Web Audio analyser sampled every 100 ms; without Web Audio the waveform is flat and recording still works. The level meter is hidden for reduced motion. The microphone is released when the recording stops or is discarded.
+  - Composer: the microphone button stands where Send is while the message field is empty.
+  - CSP: `media-src 'self' blob:` in `index.html` and in the PWA's header (`deploy/compose.pwa.yaml`), for playing decrypted object URLs.
+  - Android: `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS` (Capacitor's web view grants an audio capture only with both), asked for on first use by the web view; `android.hardware.microphone` is optional. The rationale is in the app ("Recordings are encrypted on this device before they are sent") while the system asks.
 
 ---
 
