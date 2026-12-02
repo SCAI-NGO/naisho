@@ -110,7 +110,9 @@ Login names are normalised to Unicode NFC and lower-cased (invariant culture) be
    - slot 1 → **Jericho** (§8). → `{ jericho: true }`.
    - wrong/failed → `401` (generic).
    - Each `loginId` takes one finish attempt and lives 2 minutes.
-4. Login attempts are rate-limited per login name hash and per IP (in memory, short TTL; IPs are never stored).
+4. Login attempts are rate-limited per IP (in memory, short TTL; IPs are never stored) and slowed per login name
+   hash: after 10 attempts in an hour each further one must wait twice as long as the last, up to a minute, and a
+   correct password resets the count (audit L2: a fixed window let anyone who knows a login name lock its owner out).
 
 ### 4.3 Sessions
 

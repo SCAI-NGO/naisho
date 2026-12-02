@@ -155,12 +155,12 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> LoginStart(LoginStartRequest body, HttpContext http, Db db, ServerSecrets secrets,
-        RateLimiter limiter, TimeProvider time, CancellationToken ct)
+        LoginBackoff backoff, TimeProvider time, CancellationToken ct)
     {
         if (!AddressAllowed(http, "login", 30, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (secrets.LoginHash(body.LoginName) is not { } loginHash) return Err.Bad("invalid-login-name");
         if (body.StartLoginRequests is not { Length: 2 } requests || requests.Any(r => B64.OpaqueMessage(r) is null)) return Err.Bad();
-        if (!limiter.Allow("login-name", loginHash, 10, TimeSpan.FromMinutes(5))) return Err.RateLimited();
+        if (!backoff.Allow(loginHash)) return Err.RateLimited();
 
         // The same work for every name: one account lookup, one record lookup (under a fake identifier when the
         // name is unknown, which finds nothing), two OPAQUE starts (spec §4.2).
@@ -188,7 +188,7 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> LoginFinish(LoginFinishRequest body, HttpContext http, Db db, Sessions sessions,
-        AccountWiper wiper, ReauthTokens reauthTokens, Hub hub, TimeProvider time)
+        AccountWiper wiper, ReauthTokens reauthTokens, Hub hub, LoginBackoff backoff, TimeProvider time)
     {
         // Not the request's token: once the login state is consumed, a client that hangs up must not be able to stop
         // what follows halfway, least of all a Jericho (audit H1).
@@ -221,6 +221,8 @@ public static class AuthEndpoints
             return Padded.Ok(new JerichoResponse(true));
         }
         if (account.Disabled) return Err.Unauthorised();
+        // The password was right: the name's attempts start over (audit L2).
+        backoff.Reset(account.LoginHash);
 
         if (body.Reauth == true)
         {

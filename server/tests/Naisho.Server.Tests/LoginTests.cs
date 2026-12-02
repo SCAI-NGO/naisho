@@ -185,6 +185,51 @@ public sealed class LoginTests(NaishoFactory factory) : IClassFixture<NaishoFact
         for (var i = 0; i < 11; i++) statuses.Add((await api.LoginStartAsync(user.LoginName, "guess " + i)).Raw.StatusCode);
         Assert.All(statuses.Take(10), s => Assert.Equal(HttpStatusCode.OK, s));
         Assert.Equal(HttpStatusCode.TooManyRequests, statuses[10]);
+        // Audit L2: a wait, not a lockout. After a second the owner gets in, and a success starts the count over.
+        await Task.Delay(1100);
+        var (ok, _) = await api.LoginAsync(user.LoginName, user.Password, user.DeviceId, user.DeviceKey);
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        for (var i = 0; i < 9; i++) Assert.Equal(HttpStatusCode.OK, (await api.LoginStartAsync(user.LoginName, "again " + i)).Raw.StatusCode);
+    }
+
+    [Fact]
+    public void The_login_wait_doubles_up_to_a_minute()
+    {
+        var clock = new ManualClock();
+        var backoff = new Auth.LoginBackoff(clock);
+        var name = TestApi.Random(32);
+        for (var i = 0; i < Auth.LoginBackoff.FreeAttempts; i++) Assert.True(backoff.Allow(name));
+        var waits = new List<double>();
+        for (var i = 0; i < 12; i++)
+        {
+            var waited = 0.0;
+            while (!backoff.Allow(name))
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(250));
+                waited += 0.25;
+            }
+            waits.Add(waited);
+        }
+        Assert.Equal([1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60], waits.Select(Math.Ceiling).ToArray());
+        backoff.Reset(name);
+        Assert.True(backoff.Allow(name));
+    }
+
+    [Fact]
+    public void A_flood_of_keys_evicts_the_oldest_windows_not_all()
+    {
+        var clock = new ManualClock();
+        var limiter = new Auth.RateLimiter(clock);
+        // Old keys first, then a limited client, then the flood that fills the table.
+        for (var i = 0; i < 199_990; i++) limiter.Allow("login", BitConverter.GetBytes(i), 3, TimeSpan.FromMinutes(5));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var limited = TestApi.Random(8);
+        for (var i = 0; i < 3; i++) Assert.True(limiter.Allow("login", limited, 3, TimeSpan.FromMinutes(5)));
+        Assert.False(limiter.Allow("login", limited, 3, TimeSpan.FromMinutes(5)));
+        for (var i = 0; i < 1000; i++) limiter.Allow("login", BitConverter.GetBytes(-i - 1), 3, TimeSpan.FromMinutes(5));
+        // The oldest windows went, not the limited client's: it is still refused.
+        Assert.False(limiter.Allow("login", limited, 3, TimeSpan.FromMinutes(5)));
+        Assert.True(limiter.Count <= 200_001);
     }
 
     [Fact]

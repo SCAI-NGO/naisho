@@ -63,6 +63,7 @@ builder.Services.AddSingleton<ServerSecrets>();
 builder.Services.AddSingleton<Sessions>();
 builder.Services.AddSingleton<ReauthTokens>();
 builder.Services.AddSingleton<RateLimiter>();
+builder.Services.AddSingleton<LoginBackoff>();
 builder.Services.AddSingleton<ClientAddress>();
 builder.Services.AddSingleton<CorsPolicy>();
 builder.Services.AddSingleton<SetupToken>();

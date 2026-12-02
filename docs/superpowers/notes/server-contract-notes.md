@@ -79,9 +79,12 @@ something open, and the places where it deviates. Each wants either a line in th
     and the HMAC key live only in `naisho-keys`, which backups leave out. They are not additionally encrypted at
     rest; that would need a key from outside the database (an env secret) and is a candidate for the audit.
 12. **Rate limits** (memory only, keyed by HMAC of the address or login hash): register 10 per 5 min per address;
-    login 30 per 5 min per address and 10 per 5 min per login name; publish 600 per minute per session; KeyPackage
-    claims 30 per minute per session. IPv6 addresses count per /64. `X-Forwarded-For` (its last entry) only with
-    `Naisho__Proxy__Trusted=true`.
+    login 30 per 5 min per address; publish 600 per minute per session; KeyPackage claims 30 per minute per session.
+    IPv6 addresses count per /64. `X-Forwarded-For` (its last entry) only with `Naisho__Proxy__Trusted=true`.
+    Per login name (audit L2) a back-off instead of a window: 10 `login/start` per hour are free, then each further
+    one waits twice as long as the last (1 s, 2 s, 4 s … at most 60 s); a correct password starts it over. A guesser
+    cannot lock the owner out for more than a minute. When a full table must shed entries, the oldest go, never all
+    of them (clearing it handed every limited client a fresh allowance).
 13. **Logging floor.** The server drops every configured log filter rule and logs at Warning and above only, so
     `Logging__LogLevel__*` cannot lower it to where ASP.NET logs paths (which carry ids). Exceptions are logged by
     type only (a MongoDB duplicate-key message quotes the key).

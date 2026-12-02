@@ -13,6 +13,9 @@
 #   the client address from the X-Forwarded-For entry Traefik appends).
 # - The API joins `traefik-proxy` instead of the default network; MongoDB stays on the internal `db` network and never
 #   sees Traefik.
+# - Every container on `traefik-proxy` can reach the API directly and write its own X-Forwarded-For, i.e. choose the
+#   address the rate limits count (audit L2). Keep that network to Traefik and the services it fronts; on a shared
+#   Traefik, give Naisho a network of its own that only Traefik and Naisho join.
 # - WebSockets (/api/v1/ws) pass without configuration. Keep Traefik's access log off, or keep /api out of it: an
 #   access log is exactly the "who talked when" record Naisho avoids keeping.
 # - Large attachment uploads arrive in 1 MiB chunks, so Traefik's default timeouts are fine.
