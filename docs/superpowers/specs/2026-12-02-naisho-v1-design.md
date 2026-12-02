@@ -219,7 +219,7 @@ Each account has a random 32-byte `poolId` (in account state, shared with contac
 
 ### 6.2 1:1 chats
 
-A 1:1 chat is an MLS group containing all devices of both accounts. After the trust exchange the side with the lexicographically smaller identity key creates it; if both create one anyway, both serve the same chat and sending uses the one with the smaller group id. The Welcome goes to each device's welcome route.
+A 1:1 chat is an MLS group containing all devices of both accounts, and nobody else: a client refuses a commit that adds a leaf of any third account to a direct group and flags a Welcome to a "direct" group with other than exactly one other account (both → "compromised", not sendable); a chat's `memberIds` always come from the MLS member list. Reason: the UI shows a 1:1 chat as two people, so a peer could otherwise hide a listener (audit M1). After the trust exchange the side with the lexicographically smaller identity key creates it; if both create one anyway, both serve the same chat and sending uses the one with the smaller group id. The Welcome goes to each device's welcome route.
 
 A welcome-route body is MessagePack `{ w: <MLS Welcome>, m: AEAD(MLS-Exporter("naisho/v1/group-meta", groupId, 32), { kind, name }, ad = groupId) }`: the group's kind (`self`, `direct`, `group`) and name travel with the Welcome, readable only by members of the new epoch, so a joiner never sees a message before it knows what the group is. There is no separate `group-meta` message.
 

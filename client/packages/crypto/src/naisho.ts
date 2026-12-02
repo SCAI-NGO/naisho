@@ -826,6 +826,8 @@ class NaishoClient implements Naisho {
       const id = this.memberIdentity(m);
       if (this.checkMember(c, m) !== 'ok') ok = false;
       if (g.kind === 'self' && (!id || this.classify(c, id) !== 'self')) ok = false;
+      // A 1:1 chat holds the devices of two accounts, never a third person (whom the UI would not show).
+      if (g.kind === 'direct' && (!id || (this.classify(c, id) !== 'self' && hex(id) !== g.peer))) ok = false;
     }
     for (const m of p.updated) {
       const id = this.memberIdentity(m);
@@ -1053,8 +1055,8 @@ class NaishoClient implements Naisho {
     }
     const g: GroupRec = { groupId: gid, kind: meta.kind, name: meta.name, route: this.routeOf(c, gid), cursor: 0 };
     if (g.kind === 'direct') {
-      if (others.length !== 1) g.kind = 'group';
-      else g.peer = others[0];
+      g.peer = others[0];
+      if (others.length !== 1) g.compromised = true; // a "1:1" chat with a third person (or nobody) is not one
     }
     if (pending) g.awaitingTrust = true;
     c.groups.set(hex(gid), g);
@@ -1326,9 +1328,10 @@ class NaishoClient implements Naisho {
   // ---- chats ----
 
   private directGroup(c: Ctx, contactId: string): GroupRec | undefined {
-    const gs = [...c.groups.values()].filter((g) => g.kind === 'direct' && g.peer === contactId && !g.compromised);
+    // A clean group first; a compromised one only so the chat still shows (flagged, not sendable).
+    const gs = [...c.groups.values()].filter((g) => g.kind === 'direct' && g.peer === contactId);
     gs.sort((a, b) => compare(a.groupId, b.groupId));
-    return gs.find((g) => !g.awaitingTrust) ?? gs[0];
+    return gs.find((g) => !g.compromised && !g.awaitingTrust) ?? gs.find((g) => !g.compromised) ?? gs[0];
   }
 
   private groupOfChat(c: Ctx, chatId: string): GroupRec {
@@ -1349,13 +1352,13 @@ class NaishoClient implements Naisho {
         const idk = this.memberIdentity(m);
         if (idk && !equal(idk, c.account.identity.pk)) members.add(hex(idk));
       }
-      const g2 = g.kind === 'direct' ? this.directGroup(c, g.peer!) ?? g : g;
+      const g2 = g.kind === 'direct' ? (this.directGroup(c, g.peer!) ?? g) : g;
       const title = g.kind === 'direct' ? c.contacts.get(g.peer!)?.displayName ?? '' : g.name;
       out.set(id, {
         id,
         kind: g.kind === 'direct' ? 'direct' : 'group',
         title,
-        memberIds: g.kind === 'direct' ? [g.peer!] : [...members],
+        memberIds: [...(g2 === g ? members : this.memberAccounts(c, g2))],
         lastMessage: meta.last,
         unread: meta.unread,
         compromised: g2.compromised || undefined,
@@ -1411,7 +1414,7 @@ class NaishoClient implements Naisho {
     return this.run(async () => {
       const ct = c.contacts.get(contactId);
       if (ct?.state !== 'trusted') fail('contact-not-trusted');
-      if (this.directGroup(c, contactId)) return `d:${contactId}`;
+      if (!this.directGroup(c, contactId)?.compromised && this.directGroup(c, contactId)) return `d:${contactId}`;
       await this.createMlsGroup(c, 'direct', '', ct);
       this.emit({ type: 'chats-changed' });
       return `d:${contactId}`;
@@ -1456,6 +1459,10 @@ class NaishoClient implements Naisho {
       }
       await this.checkProposal(c, proposalId);
     });
+  }
+
+  private memberAccounts(c: Ctx, g: GroupRec): Set<string> {
+    return new Set(this.otherAccounts(c, g));
   }
 
   private otherAccounts(c: Ctx, g: GroupRec, exclude?: string): string[] {

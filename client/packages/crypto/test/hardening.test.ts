@@ -233,3 +233,40 @@ describe('H2: removing a device revokes it', () => {
     expect(a.events.find((e) => e.type === 'wiped')).toBeUndefined();
   });
 });
+
+describe('M1: a 1:1 chat cannot hide a third person', () => {
+  it('flags a direct group into which the peer adds someone else, and stops sending to it', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const c = await registered(server, 'carol');
+    const ab = await trust(a, b);
+    await trust(a, c);
+    const bc = await trust(b, c);
+    const chat = await a.n.openDirectChat(ab.bId);
+    await until(async () => (await b.n.chats()).find((x) => x.id === `d:${ab.aId}`), 'bob has the chat');
+    // Bob (modified client) adds carol to the A-B direct group without any vote.
+    const B = b.n as Any;
+    await B.run(async () => {
+      const ctx = B.ctx;
+      const g = B.directGroup(ctx, ab.aId);
+      const carol = ctx.contacts.get(bc.bId);
+      const { kps, routes } = await B.claimFor(ctx, carol.poolId, carol.poolSecret, carol.identityKey);
+      expect(await B.groupCommit(ctx, g, () => ctx.mls.addMembers(g.groupId, kps), routes)).toBe(true);
+    });
+    await until(async () => (await a.n.chats()).find((x) => x.id === chat)?.compromised, 'alice flags the chat');
+    await expect(a.n.sendText(chat, 'only for bob')).rejects.toThrow('chat-not-sendable');
+    // Carol's own view: a "1:1" chat with two other accounts is flagged as well.
+    await until(() => [...(c.n as Any).ctx.groups.values()].some((g: Any) => g.kind === 'direct' && g.compromised), 'carol flags the 3-account "1:1"');
+  });
+
+  it('reports the real MLS members of a direct chat', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await a.n.openDirectChat(t.bId);
+    await until(async () => (await b.n.chats()).length === 1, 'bob joins');
+    expect((await a.n.chats()).find((x) => x.id === chat)!.memberIds).toEqual([t.bId]);
+  });
+});
