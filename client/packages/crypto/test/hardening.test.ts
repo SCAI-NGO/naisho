@@ -418,3 +418,22 @@ describe('M5: no burst of trust-revealing requests at login', () => {
     }
   });
 });
+
+describe('M6: previews go with the SSK', () => {
+  it('keeps no plaintext preview after the sender revokes', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await b.n.openDirectChat(t.aId);
+    const m = await b.n.sendText(chat, 'SECRET-PREVIEW-TEXT');
+    const aChat = `d:${t.bId}`;
+    await until(async () => (await a.n.messages(aChat)).find((x) => x.id === m.id), 'alice stores it');
+    expect((await a.n.chats()).find((x) => x.id === aChat)!.lastMessage!.preview).toBe('SECRET-PREVIEW-TEXT');
+    // Nothing outside the SSK-sealed message holds the text.
+    expect(JSON.stringify(await (a.n as Any).ctx.store.get('chats'))).not.toContain('SECRET-PREVIEW-TEXT');
+    await b.n.revokeTrust(t.aId);
+    await until(async () => (await a.n.messages(aChat)).find((x) => x.id === m.id)?.unreadable, 'unreadable');
+    expect((await a.n.chats()).find((x) => x.id === aChat)!.lastMessage!.preview).toBe('');
+  });
+});

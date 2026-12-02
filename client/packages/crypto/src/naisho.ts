@@ -107,7 +107,9 @@ interface GroupRec {
 
 interface ChatMeta {
   unread: number;
-  last?: { preview: string; at: number; fromSelf: boolean };
+  // No preview text here: it is computed from the message (sealed under the sender's SSK) when listed, so a revoked
+  // SSK takes the preview with it (audit M6).
+  last?: { messageId: string; at: number; fromSelf: boolean };
 }
 
 interface MessageContent {
@@ -458,7 +460,7 @@ class NaishoClient implements Naisho {
       device,
       contacts: new Map((await store.get<ContactRec[]>('contacts'))?.map((x) => [x.id, x]) ?? []),
       groups: new Map((await store.get<GroupRec[]>('groups'))?.map((g) => [hex(g.groupId), g]) ?? []),
-      chats: new Map((await store.get<[string, ChatMeta][]>('chats')) ?? []),
+      chats: new Map(((await store.get<[string, ChatMeta][]>('chats')) ?? []).map(([id, m]) => [id, { unread: m.unread, last: m.last?.messageId ? { messageId: m.last.messageId, at: m.last.at, fromSelf: m.last.fromSelf } : undefined }])),
       trustKeys: new Map(),
       ssks: new Map(),
       theirWraps: new Map(),
@@ -907,7 +909,7 @@ class NaishoClient implements Naisho {
         if (!rec) return;
         const meta = c.chats.get(chatId) ?? { unread: 0 };
         if (!fromSelf) meta.unread++;
-        meta.last = { preview: preview(content), at, fromSelf };
+        meta.last = { messageId: payload.id, at, fromSelf };
         c.chats.set(chatId, meta);
         if (!fromSelf) this.queueDelivered(c, g, payload.id);
         this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
@@ -1426,12 +1428,18 @@ class NaishoClient implements Naisho {
         kind: g.kind === 'direct' ? 'direct' : 'group',
         title,
         memberIds: [...(g2 === g ? members : this.memberAccounts(c, g2))],
-        lastMessage: meta.last,
+        lastMessage: meta.last && { preview: await this.previewOf(c, meta.last.messageId), at: meta.last.at, fromSelf: meta.last.fromSelf },
         unread: meta.unread,
         compromised: g2.compromised || undefined,
       });
     }
     return [...out.values()].sort((a, b) => (b.lastMessage?.at ?? 0) - (a.lastMessage?.at ?? 0));
+  }
+
+  private async previewOf(c: Ctx, messageId: string): Promise<string> {
+    const rec = (await c.store.getMessage(messageId)) as MessageRecord | undefined;
+    const content = rec && (await this.contentOf(c, rec));
+    return content ? preview(content) : '';
   }
 
   /** Claims KeyPackages of an account and keeps only those that really belong to it (and not to `skipDevice`). */
@@ -1619,7 +1627,7 @@ class NaishoClient implements Naisho {
       }
       await c.store.putMessages([rec]);
       const meta = c.chats.get(chatId) ?? { unread: 0 };
-      meta.last = { preview: preview(content), at, fromSelf: true };
+      meta.last = { messageId: id, at, fromSelf: true };
       c.chats.set(chatId, meta);
       await this.save(c);
       this.emit({ type: 'message-state', chatId, messageId: id, state: rec.state });
