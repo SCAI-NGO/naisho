@@ -32,6 +32,7 @@ public sealed class Db
         Blobs = Main.GetCollection<BlobDoc>("blobs");
         Settings = Main.GetCollection<SettingsDoc>("settings");
         Wipes = Main.GetCollection<WipeDoc>("wipes");
+        Counters = Main.GetCollection<CounterDoc>("counters");
         ServerKeys = Keys.GetCollection<ServerKeysDoc>("server");
         OpaqueRecords = Keys.GetCollection<OpaqueRecordDoc>("opaqueRecords");
         Wraps = Keys.GetCollection<WrapDoc>("wraps");
@@ -55,6 +56,12 @@ public sealed class Db
     public IMongoCollection<BlobDoc> Blobs { get; }
     public IMongoCollection<SettingsDoc> Settings { get; }
     public IMongoCollection<WipeDoc> Wipes { get; }
+    public IMongoCollection<CounterDoc> Counters { get; }
+
+    /// <summary>Bumps counter <paramref name="id"/> inside <paramref name="tx"/>: two transactions that both do this
+    /// conflict, and the driver retries the loser, which then sees the winner's writes.</summary>
+    public Task BumpAsync(IClientSessionHandle tx, string id, CancellationToken ct) =>
+        Counters.UpdateOneAsync(tx, c => c.Id == id, Builders<CounterDoc>.Update.Inc(c => c.N, 1), new UpdateOptions { IsUpsert = true }, ct);
     public IMongoCollection<ServerKeysDoc> ServerKeys { get; }
     public IMongoCollection<OpaqueRecordDoc> OpaqueRecords { get; }
     public IMongoCollection<WrapDoc> Wraps { get; }

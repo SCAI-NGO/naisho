@@ -109,6 +109,8 @@ public static class AuthEndpoints
             var deviceId = Hashing.Random(IdLength);
             var token = await db.InTransactionAsync(async (tx, c) =>
             {
+                // Serialises registrations, so the account count below holds when the insert happens (audit L3).
+                await db.BumpAsync(tx, "accounts", c);
                 if (registration.Setup)
                 {
                     if (await db.Accounts.Find(tx, a => a.IsAdmin).AnyAsync(c)) throw new Refused(403, "invalid-code");

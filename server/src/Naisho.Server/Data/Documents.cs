@@ -17,6 +17,16 @@ public sealed class AccountDoc
     public bool Disabled { get; set; }
     /// <summary>Null: the instance default.</summary>
     public long? QuotaBytes { get; set; }
+    /// <summary>Bumped inside transactions that count something of the account first (its active devices), so two
+    /// of them conflict instead of both passing the count (audit L3).</summary>
+    public long Rev { get; set; }
+}
+
+/// <summary>A document that transactions bump to serialise a count-then-insert (audit L3), e.g. <c>accounts</c>.</summary>
+public sealed class CounterDoc
+{
+    [BsonId] public string Id { get; set; } = "";
+    public long N { get; set; }
 }
 
 public sealed class DeviceDoc

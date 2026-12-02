@@ -59,6 +59,8 @@ public static class DeviceEndpoints
             {
                 var device = await db.Devices.Find(tx, d => d.Id == id && d.AccountId == accountId && !d.Active).FirstOrDefaultAsync(c);
                 if (device is null) throw new Refused(404, "not-found");
+                // Serialises approvals of one account, so the count below holds when the update happens (audit L3).
+                await db.Accounts.UpdateOneAsync(tx, a => a.Id == accountId, Builders<AccountDoc>.Update.Inc(a => a.Rev, 1), cancellationToken: c);
                 if (!await db.Wraps.Find(tx, w => w.Id == id && w.AccountId == accountId).AnyAsync(c)) throw new Refused(409, "no-wrap");
                 if (await db.Devices.CountDocumentsAsync(tx, d => d.AccountId == accountId && d.Active, cancellationToken: c) >= AccountEndpoints.MaxDevices)
                     throw new Refused(403, "too-many-devices");
