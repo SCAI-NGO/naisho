@@ -4,7 +4,8 @@ using Microsoft.Extensions.Options;
 
 namespace Naisho.Server.Http;
 
-/// <summary>The origins the API answers to (spec §14): the app's WebView origins and configured extras.</summary>
+/// <summary>The origins the API answers to (spec §14, additions A.1): the app's WebView origins, the PWA's and
+/// configured extras.</summary>
 public sealed class CorsPolicy
 {
     public static readonly string[] AppOrigins = ["capacitor://localhost", "https://localhost", "http://localhost"];
@@ -12,8 +13,7 @@ public sealed class CorsPolicy
     private readonly HashSet<string> origins;
 
     public CorsPolicy(IOptions<NaishoOptions> options) =>
-        origins = new HashSet<string>(AppOrigins.Concat(options.Value.Cors.Origins.Select(o => o.Trim().TrimEnd('/')).Where(o => o.Length > 0)),
-            StringComparer.Ordinal);
+        origins = new HashSet<string>(options.Value.Cors.AllowedOrigins(), StringComparer.Ordinal);
 
     public bool Allows(string origin) => origins.Contains(origin);
 

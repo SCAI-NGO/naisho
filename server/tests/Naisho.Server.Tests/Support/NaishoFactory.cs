@@ -28,6 +28,9 @@ public sealed class NaishoFactory : WebApplicationFactory<Program>, IAsyncLifeti
     internal Task<TestAccount>? Admin { get; set; }
     public RecordingPushSender Push { get; } = new();
 
+    /// <summary>Keep the real HTTP sender (tests of the Web Push request) instead of recording.</summary>
+    public bool RealPush { get; set; }
+
     /// <summary>Extra configuration, for tests that need a different setting.</summary>
     public Dictionary<string, string?> Settings { get; } = new();
 
@@ -45,8 +48,11 @@ public sealed class NaishoFactory : WebApplicationFactory<Program>, IAsyncLifeti
         builder.ConfigureLogging(l => l.AddProvider(Logs));
         builder.ConfigureServices(s =>
         {
-            s.RemoveAll<IPushSender>();
-            s.AddSingleton<IPushSender>(Push);
+            if (!RealPush)
+            {
+                s.RemoveAll<IPushSender>();
+                s.AddSingleton<IPushSender>(Push);
+            }
             s.AddSingleton<IStartupFilter, TestAddressFilter>();
         });
     }
@@ -93,12 +99,15 @@ public sealed class TestAddressFilter : IStartupFilter
 
 public sealed class RecordingPushSender : IPushSender
 {
-    public ConcurrentQueue<Uri> Sent { get; } = new();
+    public ConcurrentQueue<PushTarget> Sent { get; } = new();
 
-    public Task SendAsync(Uri endpoint, CancellationToken ct)
+    /// <summary>What the push service answers.</summary>
+    public PushOutcome Outcome { get; set; } = PushOutcome.Sent;
+
+    public Task<PushOutcome> SendAsync(PushTarget target, CancellationToken ct)
     {
-        Sent.Enqueue(endpoint);
-        return Task.CompletedTask;
+        Sent.Enqueue(target);
+        return Task.FromResult(Outcome);
     }
 }
 

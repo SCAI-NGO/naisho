@@ -40,6 +40,13 @@ something open, and the places where it deviates. Each wants either a line in th
   upgraded.
 - **Kinds per route.** `app` and `commit` follow the one-commit rule; `welcome`/`signal` are accepted on any route,
   also after a commit, and never block a commit (spec §5, audit M2).
+- **Per-message and per-blob expiry** (additions spec C): `x` (integer seconds, ≥ 60, clamped to the retention) on
+  the `pub` frame, `POST /routes/{r}` and `POST /blobs`; stored as `expireAt` with a TTL index; `x < 60` or a
+  non-integer → `bad-request`. Lowering a retention clamps stored `expireAt` values (no more `collMod` on
+  `createdAt`); expired content is not served before the TTL monitor removes it.
+- **CORS** (additions spec A.1): the app's origins, `Naisho__Cors__PwaOrigins` (comma-separated, default
+  `https://scai-ngo.github.io`) and `Naisho__Cors__Origins__N`; request headers `Authorization`, `Content-Type`,
+  `X-Naisho-Reauth`; no credentials, nothing exposed.
 - **`GET /api/v1/instance`** → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`.
 - **`GET /api/v1/account`** → `{ usageBytes, quotaBytes }` exactly as specified (no `isAdmin`: the login answer has it).
 - **Blobs.** `chunkSize` 1 KiB–1 MiB; every chunk but the last is exactly `chunkSize` bytes, the last exactly the
@@ -54,12 +61,22 @@ something open, and the places where it deviates. Each wants either a line in th
    change removes pending devices (their wrap would be under the old export key): they link again.
 2. **Pending scope** may use routes (HTTP and WebSocket: the link channel), `PUT /devices/self/wrap` and `logout`;
    nothing else (no blobs, no pools, no SSK).
-3. **Push registrations live in memory only** (audit H3; spec §5.2): no database holds them, so no dump links a
-   device to its routes. The server process can, by design of push. Clients register again after every connect.
-   Push endpoints must be absolute `https` on port 443 without credentials; connections go to public addresses
-   only, checked after DNS, and never to IPv4 hidden in IPv6 (IPv4-mapped or -compatible, NAT64, 6to4, Teredo).
-   Push endpoints must be absolute `https` without credentials; connections go to public addresses only, checked
-   after DNS (no SSRF into the server's network). Only one wake-up per device per minute, `TTL: 86400`, empty body.
+3. **Push: content-free wake tokens** (additions spec A.4, replacing the in-memory route registrations of audit H3).
+   Registrations are addressed by a device-private `pushKey` (`PUT`/`DELETE /api/v1/push/{pushKey}`); the device shares
+   only `wakeToken = SHA-256(pushKey)`, and the database stores `{ _id: SHA-256(wakeToken), kind, endpoint, p256dh?,
+   auth?, expiresAt }` in `naisho.pushRegistrations` (TTL 30 days), never an account, device, session or route. Members
+   who know a token can wake the device but not move or delete its registration. `POST /api/v1/push/wake` answers 204
+   at once and does the lookup in the background (no oracle in content or timing); one wake per token per 30 s, 120
+   tokens per session per minute (excess dropped silently), ≤ 64 per call (more: 400). PUTs: 30 per session and 60
+   per account per hour (429). Web Push: empty POST, VAPID ES256 JWT (`aud` endpoint origin, `exp` 12 h, `sub` from
+   `Naisho__Push__Subject` or the https public URL), `TTL: 3600`, `Urgency: high`, `Topic: naisho`; UnifiedPush: empty
+   POST. 404/410 from the push service deletes the registration. Endpoints: absolute `https` on port 443 without
+   credentials or fragment, ≤ 2 KiB; connections to public addresses only, checked after DNS, never to IPv4 hidden in
+   IPv6 (IPv4-mapped or -compatible, NAT64, 6to4, Teredo); no redirects, no proxy, 5 s connect / 10 s total, bodies
+   never read, 16 concurrent sends, 4096 queued at most. The VAPID key (P-256, PKCS#8) is sealed under the KEK with
+   the other server secrets and added at the first start of an instance that lacks it. Tests reach a fake push service
+   on the loopback only through an internal test hook of the sender (`RedirectForTests`), never through
+   configuration. Removing a device or Jericho no longer touches push: nothing links a registration to them.
 4. **Blob files** are named by the hex form of the blob id: `{DataPath}/blobs/{first two hex chars}/{hex id}`
    (base64url would put `-`/`_` and mixed case into file names).
 5. **Quota usage is the sum of the account's blob records** (over the owner index, bounded by 10 000 blobs per

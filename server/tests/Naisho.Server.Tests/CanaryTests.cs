@@ -99,8 +99,13 @@ public sealed class CanaryTests
         await client.PutAsync($"/api/v1/blobs/{blobId}/chunks/0", new ByteArrayContent(Seed(1025)));
         await client.PostAsync($"/api/v1/blobs/{blobId}/complete", null);
         await client.GetAsync($"/api/v1/blobs/{blobId}/chunks/0");
-        await client.PutAsync("/api/v1/devices/self/push", TestApi.Body(new { endpoint = $"https://push.example.org/{Canary}", routes = new[] { TestApi.B64(route) } }));
-        await client.PutAsync("/api/v1/devices/self/push", TestApi.Body(new { endpoint = $"http://{Canary}.example/", routes = new[] { TestApi.B64(route) } }));
+        var pushKey = Seed(32);
+        await client.PutAsync($"/api/v1/push/{TestApi.B64(pushKey)}", TestApi.Body(new { kind = "webpush", endpoint = $"https://push.example.org/{Canary}", p256dh = TestApi.B64([4, .. Seed(64)]), auth = TestApi.B64(Seed(16)) }));
+        await client.PutAsync($"/api/v1/push/{TestApi.B64(Seed(32))}", TestApi.Body(new { kind = "unifiedpush", endpoint = $"http://{Canary}.example/" }));
+        await client.PutAsync($"/api/v1/push/{Canary}", TestApi.Body(new { kind = Canary, endpoint = Canary }));
+        await client.PostAsync("/api/v1/push/wake", TestApi.Body(new { tokens = new[] { TestApi.B64(Push.PushService.WakeToken(pushKey)), TestApi.B64(Seed(32)), Canary } }));
+        await client.PostAsync("/api/v1/push/wake", TestApi.Body(new { tokens = new[] { TestApi.B64(Push.PushService.WakeToken(pushKey)), TestApi.B64(Seed(32)) } }));
+        await client.DeleteAsync($"/api/v1/push/{TestApi.B64(pushKey)}");
         await client.PostAsync($"/api/v1/routes/{TestApi.B64(route)}", TestApi.Body(new { k = "welcome", b = TestApi.B64(Seed(10)) }));
 
         // Password and duress changes, with seeded wraps.

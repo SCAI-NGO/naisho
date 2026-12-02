@@ -37,6 +37,7 @@ public sealed class Db
         OpaqueRecords = Keys.GetCollection<OpaqueRecordDoc>("opaqueRecords");
         Wraps = Keys.GetCollection<WrapDoc>("wraps");
         SskWraps = Keys.GetCollection<SskWrapDoc>("sskWraps");
+        PushRegistrations = Main.GetCollection<PushRegistrationDoc>("pushRegistrations");
     }
 
     public IMongoClient Client { get; }
@@ -57,6 +58,7 @@ public sealed class Db
     public IMongoCollection<SettingsDoc> Settings { get; }
     public IMongoCollection<WipeDoc> Wipes { get; }
     public IMongoCollection<CounterDoc> Counters { get; }
+    public IMongoCollection<PushRegistrationDoc> PushRegistrations { get; }
 
     /// <summary>Bumps counter <paramref name="id"/> inside <paramref name="tx"/>: two transactions that both do this
     /// conflict, and the driver retries the loser, which then sees the winner's writes.</summary>
@@ -82,17 +84,20 @@ public sealed class Db
             [Asc<InviteDoc>("secretHash", unique: true), Asc<InviteDoc>("createdBy"), Ttl<InviteDoc>("expiresAt")], ct);
         await Registrations.Indexes.CreateManyAsync([Ttl<RegistrationDoc>("expiresAt")], ct);
         await Logins.Indexes.CreateManyAsync([Asc<LoginDoc>("accountId"), Ttl<LoginDoc>("expiresAt")], ct);
-        await Messages.Indexes.CreateOneAsync(new CreateIndexModel<MessageDoc>(
-            Builders<MessageDoc>.IndexKeys.Ascending(m => m.Route).Ascending(m => m.Seq), new CreateIndexOptions { Unique = true }), cancellationToken: ct);
+        await Messages.Indexes.CreateManyAsync([
+            new CreateIndexModel<MessageDoc>(Builders<MessageDoc>.IndexKeys.Ascending(m => m.Route).Ascending(m => m.Seq), new CreateIndexOptions { Unique = true }),
+            Ttl<MessageDoc>("expireAt"),
+        ], ct);
         await EnsureUniqueAsync(Pools, "owner", ct);
         await KeyPackages.Indexes.CreateManyAsync([
             new CreateIndexModel<KeyPackageDoc>(Builders<KeyPackageDoc>.IndexKeys
                 .Ascending(k => k.PoolId).Ascending(k => k.DeviceId).Ascending(k => k.LastResort).Ascending(k => k.CreatedAt)),
             Asc<KeyPackageDoc>("deviceId"),
         ], ct);
-        await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner")], ct);
-        // Push registrations were once stored here; they live in memory only now (audit H3).
+        await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner"), Ttl<BlobDoc>("expireAt")], ct);
+        // Route-based push registrations of an earlier version (spec §5.2 before additions A.4); never used now.
         await Main.DropCollectionAsync("push", ct);
+        await PushRegistrations.Indexes.CreateManyAsync([Ttl<PushRegistrationDoc>("expiresAt")], ct);
         await OpaqueRecords.Indexes.CreateManyAsync([Asc<OpaqueRecordDoc>("accountId")], ct);
         await Wraps.Indexes.CreateManyAsync([Asc<WrapDoc>("accountId"), Ttl<WrapDoc>("pendingExpiresAt")], ct);
         await SskWraps.Indexes.CreateManyAsync([Asc<SskWrapDoc>("owner")], ct);
@@ -116,7 +121,16 @@ public sealed class Db
     public async Task<ServerKeysDoc> LoadOrCreateServerKeysAsync(byte[] kek, CancellationToken ct)
     {
         var existing = await ServerKeys.Find(k => k.Id == ServerKeysDoc.ServerId).FirstOrDefaultAsync(ct);
-        if (existing is { Sealed: { Length: > 0 } stored }) return Auth.Kek.Open(kek, stored);
+        if (existing is { Sealed: { Length: > 0 } stored })
+        {
+            var opened = Auth.Kek.Open(kek, stored);
+            if (opened.VapidKey.Length > 0) return opened;
+            // Sealed by a version without Web Push: add the VAPID key; the first writer wins.
+            opened.VapidKey = Push.Vapid.CreateKey();
+            await ServerKeys.ReplaceOneAsync(k => k.Id == ServerKeysDoc.ServerId && k.Sealed == stored,
+                new ServerKeysDoc { Sealed = Auth.Kek.Seal(kek, opened) }, cancellationToken: ct);
+            return await LoadOrCreateServerKeysAsync(kek, ct);
+        }
         if (existing is not null)
         {
             var sealedDoc = new ServerKeysDoc { Sealed = Auth.Kek.Seal(kek, existing) };
@@ -128,6 +142,7 @@ public sealed class Db
             OpaqueSetup = Crypto.Opaque.CreateSetup(),
             LoginSalt = Hashing.Random(32),
             HmacKey = Hashing.Random(32),
+            VapidKey = Push.Vapid.CreateKey(),
         };
         try { await ServerKeys.InsertOneAsync(new ServerKeysDoc { Sealed = Auth.Kek.Seal(kek, keys) }, cancellationToken: ct); }
         catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { }

@@ -150,7 +150,7 @@ A **route** is a 32-byte identifier (base64url on the wire). Knowing it is the c
 | Device link | `HKDF(linkSecret, "naisho/v1/link-route")` |
 | Account device signals | random, in account state (wipe signal to own devices) |
 
-Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`. The route's head and the message are written in one transaction that the client cannot interrupt.
+Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt, expireAt }`, TTL index on `expireAt` (no delay), where `expireAt = createdAt + min(x, retention)` (additions spec C; without `x`, the retention). `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`. The route's head and the message are written in one transaction that the client cannot interrupt.
 
 **Sequence numbers** are large: a route's first message gets `UnixMillis × 1000 + 1`, later ones count up by one (audit L4: a head that expired with its messages and comes back must never reuse a number a client's cursor has passed). They stay below 2^53. Clients must not assume they start at 1 or are small; `after=0` still means "from the start".
 
@@ -170,7 +170,7 @@ Client → server:
 |---|---|
 | `{ t: "sub", routes: [{ r, after }] }` | subscribe; the server sends backlog after `after` (seq), then live messages |
 | `{ t: "unsub", routes: [r] }` | |
-| `{ t: "pub", id, r, k, b }` | post body `b` of kind `k` to route `r`; `id` is the client's request id |
+| `{ t: "pub", id, r, k, b, x? }` | post body `b` of kind `k` to route `r`; `id` is the client's request id; optional `x` (integer seconds, ≥ 60): the server deletes the message after `min(x, retention)` (additions spec C); `x < 60` → `nack bad-request` |
 | `{ t: "watch", wraps: [w] }` | revocation notices for SSK wrap ids (§9) |
 | `{ t: "ping" }` | |
 
@@ -184,7 +184,7 @@ Server → client:
 | `{ t: "revoked", w }` | SSK wrap `w` was deleted |
 | `{ t: "pong" }` | |
 
-HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
+HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b, x? }` → `{ s }` (`409 epoch-closed`, `413 too-large`, `400 bad-request` for `x < 60` or a non-integer `x`). Messages past their `expireAt` are no longer served, even before the TTL monitor removes them. Routes may be used with a full or a `pending-device` session.
 
 A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way.
 
@@ -196,9 +196,7 @@ The WebSocket must stay able to carry a second, high-frequency binary stream typ
 
 ### 5.2 Push (C6)
 
-`PUT /api/v1/devices/self/push` `{ endpoint, routes: [r] }` registers a UnifiedPush endpoint (https on port 443 only, `400 invalid-endpoint` otherwise) and the routes to wake for (TTL = message retention). On a new message on such a route the server POSTs an empty body to the endpoint (at most once per minute per device). `DELETE` removes it.
-
-Registrations are held **in the server's memory only**, never in a database (audit H3: a stored registration links a device, and so an account, to its routes, which C5 rules out; a route tag under a key from the keys database only moved the link next door). A server restart forgets them: the client registers again after every (re)connect and whenever its route list changes. Device removal and Jericho drop them at once.
+Superseded by the additions spec (`2026-12-02-naisho-v1-additions-design.md`) **A.4: content-free wake tokens**. A device registers its Web Push or UnifiedPush endpoint under a secret push key (`PUT /api/v1/push/{pushKey}`), shares only the derived wake token with its groups inside MLS, and a sender's client asks the server to wake the other devices by token (`POST /api/v1/push/wake`). The stored registration names no account, device, session or route (C5), so it may live in the database (and survive restarts); the server sees which session wakes which tokens only at request time, in memory. The route-based `PUT /api/v1/devices/self/push`, which kept route lists in the server's memory (audit H3), is removed.
 
 ---
 
@@ -252,7 +250,7 @@ A `pending-device` session may use routes (HTTP and WebSocket: the link channel)
 6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve` (with a re-authentication token, §4.5); the server activates the device and upgrades B's session to full scope.
 7. B uploads KeyPackages; A adds B to the self group and to every group of the account.
 
-`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, push registration. Own devices then remove its leaves from all groups.
+`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, KeyPackages. Its push registration is not linked to it (additions A.4): it stops being woken when the groups remove the device and expires after 30 days; a device that can still run deletes its own. Own devices then remove its leaves from all groups.
 
 ---
 
@@ -262,7 +260,7 @@ Triggered by a slot-1 login, also during a re-authentication (or "Destroy my acc
 
 Server, in two steps that the client cannot interrupt (audit H1: the request's cancellation never reaches them):
 
-1. **Durable first step**, one small transaction: write a tombstone (`wipes`, the account id), delete both OPAQUE records, all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), sessions, open logins and the account record; close its sockets and drop its push registrations. Once this is written the account can never be opened again. The response goes out now.
+1. **Durable first step**, one small transaction: write a tombstone (`wipes`, the account id), delete both OPAQUE records, all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), sessions, open logins and the account record; close its sockets (push registrations name no account, additions A.4; the device that survives deletes its own, the rest expire). Once this is written the account can never be opened again. The response goes out now.
 2. **Background second step**: its KeyPackage pools, its blobs (files and index) and quota, devices, invites it created, registrations; then the tombstone. It retries; a tombstone left by a crash is finished at the next start and every ten minutes. Afterwards nothing remains that names the account.
 3. Messages already in routes stay until their TTL (they are unreadable ciphertext, and routes are not linked to the account).
 4. Response `{ jericho: true, pad }` (§4.2). The client wipes: local DB, deviceSecret, device auth key, every cache; then shows the first-run screen.
@@ -324,7 +322,7 @@ The server sees two posts to a random route and two SSK wrap uploads; nothing na
 
 ## 12. Retention (brief §4.8)
 
-Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: TTL indexes on route messages and blob records (+ a sweeper deleting blob files); lowering a value updates the TTL index (`collMod`) and the sweeper purges older blobs. Clients learn the values at login (`ok` frame, `GET /api/v1/instance` → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`) and purge local messages and cached files past them on start and every hour.
+Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: route messages and blob records carry `expireAt = createdAt + min(x, retention)` with a TTL index on it (+ a sweeper deleting expired blob records and files without a record); route heads keep a TTL on `updatedAt` with the message retention (`collMod`). Lowering a value moves every `expireAt` later than `createdAt + new retention` back to that (so older content goes at once) and the sweeper purges the blobs; raising one leaves stored content with the expiry it had (reason: the server cannot tell an `x` from the old retention, and keeping content longer than its sender expected is the worse error). Expired content is not served even before the TTL monitor (once a minute) removes it. Clients learn the values at login (`ok` frame, `GET /api/v1/instance` → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`) and purge local messages and cached files past them on start and every hour.
 
 ---
 
@@ -345,7 +343,7 @@ First start with no admin: the server generates a setup token and prints it to t
 
 - ASP.NET Core minimal API, .NET 10, Kestrel behind Traefik/Caddy. JSON bodies with base64url for binary; strict size limits per endpoint; unknown fields rejected.
 - MongoDB deployment (audit M6, L7): a single-node replica set with the oplog at its minimum (990 MB), so deleted records leave the oplog sooner; deleted documents' space in the data files is not scrubbed, which is why the server's disk must be encrypted (docs/self-hosting.md). With a password, the server signs in as `naisho` with `readWrite` and `dbAdmin` on its two databases only (`dbAdmin` for TTL changes by `collMod`); a separate `root` user serves the health check alone. Images are pinned by digest.
-- MongoDB: database `naisho` (accounts, devices, sessions, invites, registrations, logins, routes, pools, blobs, settings, wipes, counters; push registrations are in memory only) and `naisho-keys` (opaque records, OPAQUE server setup, device wraps, SSK wraps). Backups exclude `naisho-keys` (docs/self-hosting.md). The server's own secrets there (OPAQUE server setup, login-name salt, HMAC key) are stored sealed with AES-256-GCM under a key-encryption key that is not in the database (audit M8): `Naisho__Keys__KekFile` (a Docker secret, preferred) or `Naisho__Keys__Kek` (base64, 32 bytes), else `{DataPath}/kek`, made on first start with mode 0600. A copy of `naisho-keys` alone then cannot compute login-name hashes or run OPAQUE as the server; a wrong KEK stops the start. Secrets stored in the clear by an older version are sealed at the next start.
+- MongoDB: database `naisho` (accounts, devices, sessions, invites, registrations, logins, routes, pools, blobs, settings, wipes, counters, pushRegistrations: endpoints under a hash of a wake token, no owner, additions A.4) and `naisho-keys` (opaque records, OPAQUE server setup, device wraps, SSK wraps). Backups exclude `naisho-keys` (docs/self-hosting.md). The server's own secrets there (OPAQUE server setup, login-name salt, HMAC key, VAPID key) are stored sealed with AES-256-GCM under a key-encryption key that is not in the database (audit M8): `Naisho__Keys__KekFile` (a Docker secret, preferred) or `Naisho__Keys__Kek` (base64, 32 bytes), else `{DataPath}/kek`, made on first start with mode 0600. A copy of `naisho-keys` alone then cannot compute login-name hashes or run OPAQUE as the server; a wrong KEK stops the start. Secrets stored in the clear by an older version are sealed at the next start.
 - Blob files on disk under `/data/blobs/{aa}/{blobId}`.
 - No request logging, no IP logging; ASP.NET logging at Warning, never logs bodies, routes or ids. Rate limits in memory.
 - Security headers on every response; CORS allows only the app's origins (`capacitor://localhost`, `https://localhost`, `http://localhost` for the Android WebView; more through `Naisho__Cors__Origins__0…`, e.g. a dev server). The WebSocket refuses other browser origins too.

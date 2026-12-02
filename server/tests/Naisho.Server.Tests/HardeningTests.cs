@@ -32,6 +32,9 @@ public sealed class HardeningTests(NaishoFactory factory) : IClassFixture<Naisho
     [InlineData("https://localhost", true)]
     [InlineData("http://localhost", true)]
     [InlineData("http://localhost:5173", true)]
+    [InlineData("https://scai-ngo.github.io", true)]
+    [InlineData("https://scai-ngo.github.io.evil.example", false)]
+    [InlineData("https://evil.github.io", false)]
     [InlineData("https://evil.example", false)]
     [InlineData("null", false)]
     public async Task Cors_allows_only_the_app(string origin, bool allowed)
@@ -45,6 +48,42 @@ public sealed class HardeningTests(NaishoFactory factory) : IClassFixture<Naisho
         var header = response.Headers.TryGetValues("Access-Control-Allow-Origin", out var values) ? values.Single() : null;
         Assert.Equal(allowed ? origin : null, header);
         Assert.False(response.Headers.Contains("Access-Control-Allow-Credentials"));
+    }
+
+    /// <summary>Additions A.1: the PWA calls the API from its own origin with a session and a re-auth token; the
+    /// preflight allows exactly those headers and exposes nothing.</summary>
+    [Fact]
+    public async Task Cors_preflight_for_the_pwa_allows_its_headers_and_exposes_nothing()
+    {
+        using var client = api.Client();
+        var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/v1/devices/abc");
+        preflight.Headers.Add("Origin", "https://scai-ngo.github.io");
+        preflight.Headers.Add("Access-Control-Request-Method", "DELETE");
+        preflight.Headers.Add("Access-Control-Request-Headers", "authorization,x-naisho-reauth,content-type");
+        var response = await client.SendAsync(preflight);
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal("https://scai-ngo.github.io", response.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        var headers = string.Join(",", response.Headers.GetValues("Access-Control-Allow-Headers")).ToLowerInvariant();
+        Assert.Contains("authorization", headers);
+        Assert.Contains("x-naisho-reauth", headers);
+        Assert.Contains("DELETE", string.Join(",", response.Headers.GetValues("Access-Control-Allow-Methods")));
+        Assert.False(response.Headers.Contains("Access-Control-Allow-Credentials"));
+        Assert.False(response.Headers.Contains("Access-Control-Expose-Headers"));
+
+        var other = new HttpRequestMessage(HttpMethod.Options, "/api/v1/devices/abc");
+        other.Headers.Add("Origin", "https://scai-ngo.github.io");
+        other.Headers.Add("Access-Control-Request-Method", "DELETE");
+        other.Headers.Add("Access-Control-Request-Headers", "x-something-else");
+        var refused = await client.SendAsync(other);
+        var granted = refused.Headers.TryGetValues("Access-Control-Allow-Headers", out var g) ? string.Join(",", g).ToLowerInvariant() : "";
+        Assert.DoesNotContain("x-something-else", granted);
+
+        // An actual request from the PWA's origin carries the allow-origin header and nothing to expose.
+        var get = new HttpRequestMessage(HttpMethod.Get, "/api/v1/instance");
+        get.Headers.Add("Origin", "https://scai-ngo.github.io");
+        var answer = await client.SendAsync(get);
+        Assert.Equal("https://scai-ngo.github.io", answer.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        Assert.False(answer.Headers.Contains("Access-Control-Expose-Headers"));
     }
 
     [Theory]

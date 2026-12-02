@@ -7,7 +7,7 @@ using Naisho.Server.Http;
 
 namespace Naisho.Server.Api;
 
-public sealed record CreateBlobRequest(long? Size, int? ChunkSize);
+public sealed record CreateBlobRequest(long? Size, int? ChunkSize, long? X = null);
 public sealed record CreateBlobResponse(string BlobId);
 public sealed record BlobStatus(long Size, int ChunkSize, int[] Received, bool Complete);
 
@@ -29,7 +29,8 @@ public static class BlobEndpoints
     {
         if (body.Size is not (> 0 and var size) || body.ChunkSize is not (>= BlobStore.MinChunkSize and <= BlobStore.MaxChunkSize and var chunkSize))
             return Err.Bad();
-        var (blobId, error) = await blobs.CreateAsync(http.Session().AccountId, size, chunkSize, ct);
+        if (!InstanceSettings.ValidExpireAfter(body.X)) return Err.Bad();
+        var (blobId, error) = await blobs.CreateAsync(http.Session().AccountId, size, chunkSize, body.X, ct);
         return error switch
         {
             null => Results.Ok(new CreateBlobResponse(B64.Encode(blobId!))),
@@ -38,14 +39,19 @@ public static class BlobEndpoints
         };
     }
 
-    private static async Task<BlobDoc?> FindAsync(Db db, string blobId, CancellationToken ct) =>
-        B64.Exact(blobId, BlobStore.IdLength) is { } id ? await db.Blobs.Find(b => b.Id == id).FirstOrDefaultAsync(ct) : null;
+    /// <summary>The blob, unless it is unknown or expired (the TTL monitor and the sweeper may lag behind).</summary>
+    private static async Task<BlobDoc?> FindAsync(Db db, TimeProvider time, string blobId, CancellationToken ct)
+    {
+        if (B64.Exact(blobId, BlobStore.IdLength) is not { } id) return null;
+        var now = time.GetUtcNow().UtcDateTime;
+        return await db.Blobs.Find(b => b.Id == id && b.ExpireAt > now).FirstOrDefaultAsync(ct);
+    }
 
     private static bool Owns(HttpContext http, BlobDoc blob) => blob.Owner.AsSpan().SequenceEqual(http.Session().AccountId);
 
-    private static async Task<IResult> PutChunk(string blobId, int index, HttpContext http, Db db, BlobStore blobs, CancellationToken ct)
+    private static async Task<IResult> PutChunk(string blobId, int index, HttpContext http, Db db, BlobStore blobs, TimeProvider time, CancellationToken ct)
     {
-        var blob = await FindAsync(db, blobId, ct);
+        var blob = await FindAsync(db, time, blobId, ct);
         if (blob is null || !Owns(http, blob)) return Err.NotFound();
         if (blob.Complete) return Err.Conflict("complete");
         if (index < 0 || index >= blob.ChunkCount) return Err.Bad();
@@ -66,16 +72,16 @@ public static class BlobEndpoints
         return await blobs.WriteChunkAsync(blob, index, data, ct) ? Results.NoContent() : Err.NotFound();
     }
 
-    private static async Task<IResult> Status(string blobId, HttpContext http, Db db, CancellationToken ct)
+    private static async Task<IResult> Status(string blobId, HttpContext http, Db db, TimeProvider time, CancellationToken ct)
     {
-        var blob = await FindAsync(db, blobId, ct);
+        var blob = await FindAsync(db, time, blobId, ct);
         if (blob is null || !Owns(http, blob)) return Err.NotFound();
         return Results.Ok(new BlobStatus(blob.Size, blob.ChunkSize, [.. blob.Received.Order()], blob.Complete));
     }
 
-    private static async Task<IResult> Complete(string blobId, HttpContext http, Db db, CancellationToken ct)
+    private static async Task<IResult> Complete(string blobId, HttpContext http, Db db, TimeProvider time, CancellationToken ct)
     {
-        var blob = await FindAsync(db, blobId, ct);
+        var blob = await FindAsync(db, time, blobId, ct);
         if (blob is null || !Owns(http, blob)) return Err.NotFound();
         if (blob.Received.Distinct().Count() != blob.ChunkCount) return Err.Conflict("incomplete");
         await db.Blobs.UpdateOneAsync(b => b.Id == blob.Id, Builders<BlobDoc>.Update.Set(b => b.Complete, true), cancellationToken: ct);
@@ -83,9 +89,9 @@ public static class BlobEndpoints
     }
 
     /// <summary>Any full session may download: the blob id (32 random bytes) is the capability, like a route.</summary>
-    private static async Task<IResult> GetChunk(string blobId, int index, Db db, BlobStore blobs, CancellationToken ct)
+    private static async Task<IResult> GetChunk(string blobId, int index, Db db, BlobStore blobs, TimeProvider time, CancellationToken ct)
     {
-        var blob = await FindAsync(db, blobId, ct);
+        var blob = await FindAsync(db, time, blobId, ct);
         if (blob is null || !blob.Complete) return Err.NotFound();
         if (index < 0 || index >= blob.ChunkCount) return Err.Bad();
         byte[] data;
@@ -94,9 +100,9 @@ public static class BlobEndpoints
         return Results.Bytes(data, "application/octet-stream");
     }
 
-    private static async Task<IResult> Delete(string blobId, HttpContext http, Db db, BlobStore blobs, CancellationToken ct)
+    private static async Task<IResult> Delete(string blobId, HttpContext http, Db db, BlobStore blobs, TimeProvider time, CancellationToken ct)
     {
-        var blob = await FindAsync(db, blobId, ct);
+        var blob = await FindAsync(db, time, blobId, ct);
         if (blob is null || !Owns(http, blob)) return Err.NotFound();
         await db.Blobs.DeleteOneAsync(b => b.Id == blob.Id, ct);
         blobs.DeleteFile(blob.Id);

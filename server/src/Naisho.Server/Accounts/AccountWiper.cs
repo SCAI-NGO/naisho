@@ -3,7 +3,6 @@ using System.Collections.Concurrent;
 using MongoDB.Driver;
 using Naisho.Server.Blobs;
 using Naisho.Server.Data;
-using Naisho.Server.Push;
 using Naisho.Server.Realtime;
 
 namespace Naisho.Server.Accounts;
@@ -17,7 +16,7 @@ namespace Naisho.Server.Accounts;
 /// registrations), then the tombstone, in the background; a tombstone left by a crash or a failure is finished by
 /// <see cref="WipeResumer"/> at the next start and every ten minutes. Messages in routes stay until their TTL: routes
 /// are not linked to accounts.</summary>
-public sealed class AccountWiper(Db db, Hub hub, BlobStore blobs, PushService push, TimeProvider time, ILogger<AccountWiper> log)
+public sealed class AccountWiper(Db db, Hub hub, BlobStore blobs, TimeProvider time, ILogger<AccountWiper> log)
 {
     private readonly ConcurrentDictionary<Task, byte> running = new();
 
@@ -40,7 +39,6 @@ public sealed class AccountWiper(Db db, Hub hub, BlobStore blobs, PushService pu
 
         foreach (var id in sskWrapIds) hub.Revoked(id);
         hub.CloseAccount(accountId);
-        push.RemoveAccount(accountId);
         Track(FinishWithRetriesAsync(accountId));
     }
 

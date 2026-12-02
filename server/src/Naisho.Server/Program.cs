@@ -42,12 +42,13 @@ builder.WebHost.ConfigureKestrel(k =>
 builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = false);
 builder.Services.ConfigureHttpJsonOptions(o => Json.Configure(o.SerializerOptions));
 
-var corsOrigins = CorsPolicy.AppOrigins
-    .Concat(builder.Configuration.GetSection("Naisho:Cors:Origins").Get<string[]>() ?? [])
-    .Select(o => o.Trim().TrimEnd('/')).Where(o => o.Length > 0).Distinct().ToArray();
+var corsOptions = builder.Configuration.GetSection("Naisho:Cors").Get<CorsOptions>() ?? new CorsOptions();
+var corsOrigins = corsOptions.AllowedOrigins();
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
     .WithOrigins(corsOrigins)
     .WithMethods("GET", "POST", "PUT", "PATCH", "DELETE")
+    // Exactly the request headers the clients send (the PWA calls cross-origin with a session and a re-auth
+    // token); no response header is exposed beyond the CORS-safelisted ones.
     .WithHeaders("Authorization", "Content-Type", ReauthTokens.Header)
     .SetPreflightMaxAge(TimeSpan.FromMinutes(10))));
 
@@ -69,8 +70,10 @@ builder.Services.AddSingleton<CorsPolicy>();
 builder.Services.AddSingleton<SetupToken>();
 builder.Services.AddSingleton<Hub>();
 builder.Services.AddSingleton<SocketLimits>();
+builder.Services.AddSingleton<Vapid>();
 builder.Services.AddSingleton<IPushSender, HttpPushSender>();
 builder.Services.AddSingleton<PushService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PushService>());
 builder.Services.AddSingleton<RouteStore>();
 builder.Services.AddSingleton<BlobStore>();
 builder.Services.AddSingleton<AccountWiper>();
@@ -114,6 +117,7 @@ RouteEndpoints.Map(api);
 PoolEndpoints.Map(api);
 SskEndpoints.Map(api);
 BlobEndpoints.Map(api);
+PushEndpoints.Map(api);
 AdminEndpoints.Map(api);
 WebSocketEndpoint.Map(api);
 

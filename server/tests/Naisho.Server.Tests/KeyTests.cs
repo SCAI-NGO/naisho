@@ -31,8 +31,10 @@ public sealed class KeyTests
         Assert.Empty(stored.HmacKey);
         Assert.NotNull(stored.Sealed);
         var raw = (await factory.Db.Keys.GetCollection<BsonDocument>("server").Find(FilterDefinition<BsonDocument>.Empty).FirstAsync()).ToBson();
-        foreach (var secret in new[] { secrets.OpaqueSetup, secrets.LoginSalt, secrets.HmacKey })
+        Assert.NotEmpty(secrets.VapidKey);
+        foreach (var secret in new[] { secrets.OpaqueSetup, secrets.LoginSalt, secrets.HmacKey, secrets.VapidKey })
             Assert.True(raw.AsSpan().IndexOf(secret) < 0);
+        var vapidPublic = factory.Get<Push.Vapid>().PublicKey;
 
         // The same KEK opens them again: the account still logs in.
         await using (var again = SharingDatabases(factory, kek))
@@ -40,6 +42,8 @@ public sealed class KeyTests
             await again.InitializeAsync();
             var (login, _) = await new TestApi(again).LoginAsync(user.LoginName, user.Password, user.DeviceId, user.DeviceKey);
             Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            // The VAPID key is made once: browsers' subscriptions stay valid across restarts.
+            Assert.Equal(vapidPublic, again.Get<Push.Vapid>().PublicKey);
         }
 
         // Another KEK does not: the server refuses to start.
@@ -65,6 +69,9 @@ public sealed class KeyTests
         var stored = await factory.Db.ServerKeys.Find(FilterDefinition<ServerKeysDoc>.Empty).FirstAsync();
         Assert.Empty(stored.LoginSalt);
         Assert.NotNull(stored.Sealed);
+        // A VAPID key was added on the way and sealed with the rest.
+        Assert.NotEmpty(secrets.VapidKey);
+        Assert.Equal(secrets.VapidKey, Kek.Open(Convert.FromBase64String(kek), stored.Sealed!).VapidKey);
     }
 
     [Fact]

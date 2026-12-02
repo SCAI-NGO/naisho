@@ -3,28 +3,22 @@ using MongoDB.Driver;
 using Naisho.Server.Auth;
 using Naisho.Server.Data;
 using Naisho.Server.Http;
-using Naisho.Server.Push;
 using Naisho.Server.Realtime;
 
 namespace Naisho.Server.Api;
 
 public sealed record DeviceInfo(string DeviceId, string PublicKey, string State, DateTime CreatedAt);
 public sealed record WrapRequest(string? WrappedMk);
-public sealed record PushRequest(string? Endpoint, string[]? Routes);
 
-/// <summary>Devices of the account and their linking (spec §7), push registration (spec §5.2).</summary>
+/// <summary>Devices of the account and their linking (spec §7).</summary>
 public static class DeviceEndpoints
 {
-    public const int MaxPushRoutes = 2000;
-
     public static void Map(RouteGroupBuilder api)
     {
         var full = api.MapGroup("/devices").RequireSession(Access.Full);
         full.MapGet("", List);
         full.MapPost("/{deviceId}/approve", Approve).RequireReauth();
         full.MapDelete("/{deviceId}", Delete).RequireReauth();
-        full.MapPut("/self/push", PutPush).WithBodyLimit(MaxPushRoutes * 48 + 4096);
-        full.MapDelete("/self/push", DeletePush);
         api.MapGroup("/devices").RequireSession(Access.Pending).MapPut("/self/wrap", PutWrap).WithSmallBody();
     }
 
@@ -76,8 +70,9 @@ public static class DeviceEndpoints
         return Results.NoContent();
     }
 
-    /// <summary>Removes a device: its wrap, sessions, push registration and KeyPackages (spec §7).</summary>
-    private static async Task<IResult> Delete(string deviceId, HttpContext http, Db db, Hub hub, PushService push, CancellationToken ct)
+    /// <summary>Removes a device: its wrap, sessions and KeyPackages (spec §7). Its push registration is not linked to
+    /// it and expires by itself; the groups stop waking it when they remove the device.</summary>
+    private static async Task<IResult> Delete(string deviceId, HttpContext http, Db db, Hub hub, CancellationToken ct)
     {
         if (B64.Exact(deviceId, AuthEndpoints.IdLength) is not { } id) return Err.NotFound();
         var accountId = http.Session().AccountId;
@@ -91,30 +86,7 @@ public static class DeviceEndpoints
             return true;
         }, ct);
         if (!found) return Err.NotFound();
-        push.Remove(id);
         hub.CloseDevice(id);
-        return Results.NoContent();
-    }
-
-    /// <summary>Registers the device's UnifiedPush endpoint and routes, in memory only (audit H3).</summary>
-    private static IResult PutPush(PushRequest body, HttpContext http, PushService push, InstanceSettings settings)
-    {
-        if (PushService.ValidEndpoint(body.Endpoint) is not { } endpoint) return Err.Bad("invalid-endpoint");
-        if (body.Routes is not { } routes || routes.Length > MaxPushRoutes) return Err.Bad();
-        var parsed = new List<byte[]>(routes.Length);
-        foreach (var r in routes)
-        {
-            if (B64.Exact(r, Realtime.Frames.RouteLength) is not { } route) return Err.Bad();
-            parsed.Add(route);
-        }
-        var session = http.Session();
-        push.Register(session.AccountId, session.DeviceId, endpoint, parsed, TimeSpan.FromDays(settings.Current.MessageRetentionDays));
-        return Results.NoContent();
-    }
-
-    private static IResult DeletePush(HttpContext http, PushService push)
-    {
-        push.Remove(http.Session().DeviceId);
         return Results.NoContent();
     }
 }

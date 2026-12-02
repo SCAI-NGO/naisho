@@ -107,6 +107,8 @@ public sealed class MessageDoc
     public string Kind { get; set; } = "";
     public byte[] Body { get; set; } = [];
     public DateTime CreatedAt { get; set; }
+    /// <summary>When the TTL index removes it: <c>createdAt + min(x, retention)</c> (additions spec C).</summary>
+    public DateTime ExpireAt { get; set; }
 }
 
 public sealed class PoolDoc
@@ -143,6 +145,8 @@ public sealed class BlobDoc
     public List<int> Received { get; set; } = [];
     public bool Complete { get; set; }
     public DateTime CreatedAt { get; set; }
+    /// <summary>When the TTL index removes the record (and the sweeper the file): <c>createdAt + min(x, retention)</c>.</summary>
+    public DateTime ExpireAt { get; set; }
 }
 
 /// <summary>An account whose wipe has begun (its keys are gone) but whose remaining records are not yet deleted
@@ -167,6 +171,21 @@ public sealed class SettingsDoc
     public int MaxGroupMembers { get; set; } = 64;
 }
 
+/// <summary>A push registration (additions spec A.4): where to send the wake-ups of one wake token. Holds no
+/// account, device, session or route: nothing here says whose it is.</summary>
+public sealed class PushRegistrationDoc
+{
+    /// <summary>SHA-256 of the wake token (the "wakeTokenId").</summary>
+    [BsonId] public byte[] Id { get; set; } = [];
+    /// <summary><c>webpush</c> or <c>unifiedpush</c>.</summary>
+    public string Kind { get; set; } = "";
+    public string Endpoint { get; set; } = "";
+    [BsonIgnoreIfNull] public byte[]? P256dh { get; set; }
+    [BsonIgnoreIfNull] public byte[]? Auth { get; set; }
+    /// <summary>30 days after the last registration; a TTL index removes it then.</summary>
+    public DateTime ExpiresAt { get; set; }
+}
+
 // Documents of the `naisho-keys` database.
 
 public sealed class ServerKeysDoc
@@ -179,7 +198,10 @@ public sealed class ServerKeysDoc
     public byte[] LoginSalt { get; set; } = [];
     /// <summary>Keys the fake OPAQUE identifier of unknown login names.</summary>
     public byte[] HmacKey { get; set; } = [];
-    /// <summary>The three secrets above, sealed with the KEK (audit M8); the stored document holds only this, and the
+    /// <summary>The VAPID signing key of Web Push (additions spec A.4): P-256, PKCS#8. Empty in documents sealed by
+    /// versions before it; made and sealed in at the next start.</summary>
+    public byte[] VapidKey { get; set; } = [];
+    /// <summary>The secrets above, sealed with the KEK (audit M8); the stored document holds only this, and the
     /// fields above stay empty there.</summary>
     [BsonIgnoreIfNull] public byte[]? Sealed { get; set; }
 }
