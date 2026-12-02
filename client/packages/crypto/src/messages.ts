@@ -56,6 +56,23 @@ export type Body =
 
 export type Payload = { v: 1; id: string; at: number } & Body;
 
+/**
+ * A received file name, made safe to show and to save (audit L5): no path separators, control characters or
+ * bidirectional overrides (which can disguise "exe.pdf" as "fdp.exe"), no leading dots, at most 255 bytes of UTF-8.
+ */
+export function sanitiseFileName(name: string): string {
+  let n = name
+    .normalize('NFC')
+    .replace(/[\/\\:]/g, '_')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+    .replace(/^\.+/, '');
+  const enc = new TextEncoder();
+  while (enc.encode(n).length > 255) n = Array.from(n).slice(0, -1).join('');
+  return n || 'file';
+}
+
 export function encodePayload(p: Payload): Bytes {
   return padBucket(encode(p, { ignoreUndefined: true }));
 }

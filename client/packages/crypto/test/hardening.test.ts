@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { seal } from '../src/aead.js';
 import { b64url, equal as equalBytes, fromB64url, hex, utf8 } from '../src/bytes.js';
 import { decodeLinkCode, linkCommitment, linkKeys } from '../src/link.js';
-import { decodePayload, encodePayload } from '../src/messages.js';
+import { decodePayload, encodePayload, sanitiseFileName } from '../src/messages.js';
 import { openPoolEntry, sealPoolEntry } from '../src/pool.js';
 import { timing } from '../src/naisho.js';
 import { sskWrapId } from '../src/ssk.js';
@@ -634,5 +634,31 @@ describe('L4: a duress login looks like a normal one on the network', () => {
     expect(normal).toEqual(['POST /api/v1/pools/:/keypackages', 'WS /api/v1/ws']);
     expect(duress).toEqual(normal);
     expect(new Set([...sizes, ...server.loginFinishSizes])).toEqual(new Set([1024]));
+  });
+});
+
+describe('L5: received file names are sanitised', () => {
+  it('strips paths, control and bidi characters and leading dots, and caps the length', () => {
+    expect(sanitiseFileName('../../etc/passwd')).toBe('_.._etc_passwd');
+    expect(sanitiseFileName('C:\\\\Windows\\\\x.dll')).toBe('C___Windows__x.dll');
+    expect(sanitiseFileName('invoice\u202Efdp.exe')).toBe('invoicefdp.exe');
+    expect(sanitiseFileName('a\u0000b\nc')).toBe('abc');
+    expect(sanitiseFileName('...hidden')).toBe('hidden');
+    expect(sanitiseFileName('')).toBe('file');
+    expect(new TextEncoder().encode(sanitiseFileName('ä'.repeat(300))).length).toBeLessThanOrEqual(255);
+  });
+
+  it('sanitises the name of an attachment from a modified client', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await b.n.openDirectChat(t.aId);
+    await until(async () => (await a.n.chats()).length === 1, 'alice joins');
+    const B = b.n as Any;
+    const attachment = { blobId: 'x'.repeat(22), key: randomBytes(32), name: '../.ssh/authorized_keys\u202Etxt.sh', mime: 'text/plain', size: 1, sha256: randomBytes(32) };
+    await B.run(() => B.groupSend(B.ctx, B.groupOfChat(B.ctx, chat), { v: 1, id: 'evil-file', at: Date.now(), type: 'attachment', attachment }));
+    const got = await until(async () => (await a.n.messages(`d:${t.bId}`)).find((x) => x.id === 'evil-file'), 'alice gets it');
+    expect(got.attachment!.name).toBe('_.ssh_authorized_keystxt.sh');
   });
 });

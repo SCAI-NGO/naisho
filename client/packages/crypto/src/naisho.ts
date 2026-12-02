@@ -32,7 +32,7 @@ import type {
 import { type DeviceEntry, type DeviceList, listed, openDeviceList, signDeviceList } from './devicelist.js';
 import { hkdf } from './kdf.js';
 import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChannel, linkCommitment, linkKeys } from './link.js';
-import { type AttachmentRef, MAX_TEXT, MAX_THUMBNAIL, type Payload, type SyncedContact, decodePayload, encodePayload } from './messages.js';
+import { type AttachmentRef, MAX_TEXT, MAX_THUMBNAIL, type Payload, type SyncedContact, decodePayload, encodePayload, sanitiseFileName } from './messages.js';
 import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
 import { opaqueLogin, opaqueReady, opaqueRegister } from './opaque.js';
 import { openPoolEntry, sealPoolEntry } from './pool.js';
@@ -1082,7 +1082,7 @@ class NaishoClient implements Naisho {
         const chatId = this.chatIdOf(g);
         if (!chatId) return;
         if (await c.store.getMessage(payload.id)) return;
-        const content: MessageContent = payload.type === 'text' ? { text: payload.text } : { attachment: payload.attachment };
+        const content: MessageContent = payload.type === 'text' ? { text: payload.text } : { attachment: { ...payload.attachment, name: sanitiseFileName(payload.attachment.name) } };
         const at = Math.min(payload.at, Date.now());
         const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', content);
         if (!rec) return;
@@ -1857,7 +1857,7 @@ class NaishoClient implements Naisho {
     const attachment: AttachmentRef = {
       blobId: main.blobId,
       key: main.key,
-      name: name.slice(0, 1024),
+      name: sanitiseFileName(name),
       mime: (file.type || 'application/octet-stream').slice(0, 256),
       size: file.size,
       sha256: main.sha256,
