@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from './ui';
 
 export function Dialog({ title, children, onClose, tone = 'normal' }: { title: string; children: ReactNode; onClose: () => void; tone?: 'normal' | 'danger' }) {
   const id = useId();
   const box = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
     box.current?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close.current();
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return (
+  }, []);
+  // A portal: dialogs are opened from inside message text (links), where a <div> may not appear.
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-oil/80 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:items-center" onClick={onClose}>
       <div
         ref={box}
@@ -28,7 +32,8 @@ export function Dialog({ title, children, onClose, tone = 'normal' }: { title: s
         </h2>
         <div className="mt-3 text-[0.95rem] leading-relaxed">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

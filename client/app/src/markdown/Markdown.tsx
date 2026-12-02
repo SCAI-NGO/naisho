@@ -3,14 +3,14 @@
 // Message rendering. No raw HTML, nothing fetched: images resolve only to in-app blobs, links open only after the
 // user confirmed the full URL, math and highlighting are bounded. See schema.ts and plugins.ts.
 
-import { createContext, memo, useContext, useEffect, useState, type ReactNode } from 'react';
+import { Component, createContext, memo, useContext, useEffect, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import rehypeSanitize from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import { ConfirmDialog } from '../components/Dialog';
 import { openExternal } from '../platform/native';
-import { MAX_INPUT_CHARS } from './limits';
+import { isPathological, MAX_INPUT_CHARS } from './limits';
 import { rehypeBoundedMath, rehypeLocalHighlight } from './plugins';
 import { outputSchema, userSchema } from './schema';
 
@@ -79,22 +79,51 @@ const components: Components = {
   img: ({ src, alt }) => <BlobImage src={typeof src === 'string' ? src : undefined} alt={alt} />,
 };
 
+// Two distinct plugin functions: unified merges repeated uses of the *same* plugin into one, which would silently
+// drop the first sanitising pass.
+const sanitizeUserContent = () => rehypeSanitize(userSchema);
+const sanitizeRendered = () => rehypeSanitize(outputSchema);
+
 export function truncate(text: string): string {
   return text.length > MAX_INPUT_CHARS ? text.slice(0, MAX_INPUT_CHARS) + '\n\n… (message cut at 64 KiB)' : text;
 }
 
+function PlainText({ text }: { text: string }) {
+  return <p className="md-plain whitespace-pre-wrap">{text}</p>;
+}
+
+/** If rendering fails anyway (e.g. a stack overflow we did not foresee), the message is shown as plain text. */
+class PlainOnError extends Component<{ text: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? <PlainText text={this.props.text} /> : this.props.children;
+  }
+}
+
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const input = truncate(text);
+  if (isPathological(input))
+    return (
+      <div className="md">
+        <PlainText text={input} />
+      </div>
+    );
   return (
     <div className="md">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[[rehypeSanitize, userSchema], rehypeBoundedMath, rehypeLocalHighlight, [rehypeSanitize, outputSchema]]}
-        skipHtml
-        urlTransform={safeUrl}
-        components={components}
-      >
-        {truncate(text)}
-      </ReactMarkdown>
+      <PlainOnError text={input}>
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm, remarkMath]}
+          rehypePlugins={[sanitizeUserContent, rehypeBoundedMath, rehypeLocalHighlight, sanitizeRendered]}
+          skipHtml
+          urlTransform={safeUrl}
+          components={components}
+        >
+          {input}
+        </ReactMarkdown>
+      </PlainOnError>
     </div>
   );
 });

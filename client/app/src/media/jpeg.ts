@@ -24,6 +24,7 @@ export function headerSegments(bytes: Uint8Array): Segment[] {
   if (!isJpeg(bytes)) throw new Error('not a JPEG');
   const out: Segment[] = [];
   let i = 2;
+  let complete = false;
   while (i + 4 <= bytes.length) {
     if (bytes[i] !== 0xff) throw new Error('malformed JPEG');
     const marker = bytes[i + 1]!;
@@ -31,7 +32,10 @@ export function headerSegments(bytes: Uint8Array): Segment[] {
       i++; // fill byte
       continue;
     }
-    if (marker === SOS || marker === EOI) break;
+    if (marker === SOS || marker === EOI) {
+      complete = true;
+      break;
+    }
     if (marker >= 0xd0 && marker <= 0xd7) {
       i += 2;
       continue;
@@ -43,6 +47,7 @@ export function headerSegments(bytes: Uint8Array): Segment[] {
     out.push({ marker, offset: i, length: len + 2, label });
     i += 2 + len;
   }
+  if (!complete) throw new Error('malformed JPEG'); // never reached the image data: refuse rather than guess
   return out;
 }
 

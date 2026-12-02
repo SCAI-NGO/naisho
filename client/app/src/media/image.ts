@@ -55,8 +55,18 @@ export const browserCodec: ImageCodec = {
   },
 };
 
+export function readBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') return blob.arrayBuffer().then((b) => new Uint8Array(b));
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(new Uint8Array(r.result as ArrayBuffer));
+    r.onerror = () => reject(r.error);
+    r.readAsArrayBuffer(blob);
+  });
+}
+
 async function clean(blob: Blob): Promise<Blob> {
-  const bytes = stripJpegMetadata(new Uint8Array(await blob.arrayBuffer()));
+  const bytes = stripJpegMetadata(await readBytes(blob));
   if (hasMetadata(bytes)) throw new Error('metadata survived re-encoding');
   return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: OUTPUT_TYPE });
 }
