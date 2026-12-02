@@ -251,7 +251,7 @@ describe('crypto core against the real server', () => {
     const join = bob2.n.joinDeviceLink();
     const [a, b] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
     expect(a.confirmationCode).toBe(b.confirmationCode);
-    const [, session] = await Promise.all([offer.approve(bob.password), join.complete()]);
+    const [, session] = await Promise.all([offer.approve(bob.password, b.confirmationCode), join.complete()]);
     expect(session.accountId).toBe(bob.accountId);
     const devices = await bob.n.devices();
     expect(devices).toHaveLength(2);

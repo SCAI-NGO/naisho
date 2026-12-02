@@ -5,7 +5,8 @@
 import { encode } from '@msgpack/msgpack';
 import { describe, expect, it } from 'vitest';
 import { seal } from '../src/aead.js';
-import { b64url, equal as equalBytes, hex } from '../src/bytes.js';
+import { b64url, equal as equalBytes, hex, utf8 } from '../src/bytes.js';
+import { decodeLinkCode, linkCommitment, linkKeys } from '../src/link.js';
 import { encodePayload } from '../src/messages.js';
 import { openPoolEntry, sealPoolEntry } from '../src/pool.js';
 import { sskWrapId } from '../src/ssk.js';
@@ -268,5 +269,41 @@ describe('M1: a 1:1 chat cannot hide a third person', () => {
     const chat = await a.n.openDirectChat(t.bId);
     await until(async () => (await b.n.chats()).length === 1, 'bob joins');
     expect((await a.n.chats()).find((x) => x.id === chat)!.memberIds).toEqual([t.bId]);
+  });
+});
+
+describe('M2: device link codes cannot be ground', () => {
+  it('needs the code shown on the new device to approve', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const a2 = device(server);
+    await a2.n.login('login-alice', 'pw-alice');
+    const offer = a.n.startDeviceLink();
+    const join = a2.n.joinDeviceLink();
+    const [shownA] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
+    const wrong = String((Number(shownA.confirmationCode) + 1) % 1_000_000).padStart(6, '0');
+    await expect(offer.approve('pw-alice', wrong)).rejects.toThrow('link-code-mismatch');
+    expect([...server.devices.values()].filter((d) => d.pending)).toHaveLength(1);
+    join.cancel();
+  });
+
+  it('refuses a reveal that does not match the commitment (a man in the middle who knows the link secret)', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const offer = a.n.startDeviceLink();
+    const waiting = offer.waitForDevice();
+    // The attacker knows the link secret (e.g. a compelled server that saw the pasted code).
+    const secret = decodeLinkCode(offer.code.text);
+    const k = await linkKeys(secret);
+    const M = (await registered(server, 'mallory')).n as Any;
+    const committed = na().crypto_box_keypair();
+    const nonce = randomBytes(32);
+    const hello = seal(k.key, encode({ pendingDeviceId: 'x'.repeat(22), devicePublicKey: randomBytes(32), commit: await linkCommitment(committed.publicKey, nonce) }), utf8('naisho/v1/link/hello'));
+    await M.api.postRoute(k.route, 'signal', hello);
+    await until(() => (server.routes.get(b64url(k.route))?.msgs.length ?? 0) >= 2, "alice's answer");
+    // Having seen alice's key, the attacker would like to pick its own key to steer the code: the commitment forbids it.
+    const other = na().crypto_box_keypair();
+    await M.api.postRoute(k.route, 'signal', seal(k.key, encode({ eph: other.publicKey, nonce }), utf8('naisho/v1/link/reveal')));
+    await expect(waiting).rejects.toThrow('link-commit-mismatch');
   });
 });

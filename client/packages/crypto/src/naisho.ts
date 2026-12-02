@@ -31,7 +31,7 @@ import type {
 } from './facade.js';
 import { type DeviceEntry, type DeviceList, listed, openDeviceList, signDeviceList } from './devicelist.js';
 import { hkdf } from './kdf.js';
-import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChannel, linkKeys } from './link.js';
+import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChannel, linkCommitment, linkKeys } from './link.js';
 import { type AttachmentRef, MAX_TEXT, MAX_THUMBNAIL, type Payload, type SyncedContact, decodePayload, encodePayload } from './messages.js';
 import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
 import { opaqueLogin, opaqueReady, opaqueRegister } from './opaque.js';
@@ -1729,6 +1729,7 @@ class NaishoClient implements Naisho {
     let route: Bytes | undefined;
     let channel: Bytes | undefined;
     let device: { pendingDeviceId: string; devicePublicKey: Bytes } | undefined;
+    let code: string | undefined;
     let cancelled = false;
     const self = this;
 
@@ -1750,22 +1751,40 @@ class NaishoClient implements Naisho {
         const helloCt = await inbox.next((b) => {
           try {
             const h = decode(open(k.key, b, utf8('naisho/v1/link/hello'))) as Record<string, unknown>;
-            return typeof h.pendingDeviceId === 'string' && h.devicePublicKey instanceof Uint8Array && h.eph instanceof Uint8Array;
+            return typeof h.pendingDeviceId === 'string' && h.devicePublicKey instanceof Uint8Array && h.commit instanceof Uint8Array && h.commit.length === 32;
           } catch {
             return false;
           }
         }, expiresAt - Date.now());
-        const h = decode(open(k.key, helloCt, utf8('naisho/v1/link/hello'))) as { pendingDeviceId: string; devicePublicKey: Bytes; eph: Bytes };
-        device = { pendingDeviceId: h.pendingDeviceId, devicePublicKey: h.devicePublicKey };
+        const h = decode(open(k.key, helloCt, utf8('naisho/v1/link/hello'))) as { pendingDeviceId: string; devicePublicKey: Bytes; commit: Bytes };
+        // Commit-then-reveal (spec §7): the new device committed to its key before seeing ours, and we answer before
+        // it reveals, so someone who knows the link secret gets one guess at the 6 digits, not a search.
         const eph = na().crypto_box_keypair();
-        channel = await linkChannel(secret, eph.privateKey, h.eph);
-        wipe(eph.privateKey);
         const answer = seal(k.key, encode({ eph: eph.publicKey }), utf8('naisho/v1/link/answer'));
         await self.publish(c, k.route, 'signal', answer);
-        return { confirmationCode: await confirmationCode(channel, helloCt, answer) };
+        const revealCt = await inbox.next((b) => {
+          try {
+            const r = decode(open(k.key, b, utf8('naisho/v1/link/reveal'))) as Record<string, unknown>;
+            return r.eph instanceof Uint8Array && r.eph.length === 32 && r.nonce instanceof Uint8Array && r.nonce.length === 32;
+          } catch {
+            return false;
+          }
+        }, expiresAt - Date.now());
+        const r = decode(open(k.key, revealCt, utf8('naisho/v1/link/reveal'))) as { eph: Bytes; nonce: Bytes };
+        if (!equal(await linkCommitment(r.eph, r.nonce), h.commit)) {
+          wipe(eph.privateKey);
+          fail('link-commit-mismatch');
+        }
+        device = { pendingDeviceId: h.pendingDeviceId, devicePublicKey: h.devicePublicKey };
+        channel = await linkChannel(secret, eph.privateKey, r.eph);
+        wipe(eph.privateKey);
+        code = await confirmationCode(channel, helloCt, answer, revealCt);
+        return { confirmationCode: code };
       },
-      async approve(password, onProgress) {
-        if (cancelled || !channel || !device) fail('link-not-ready');
+      async approve(password, typedCode, onProgress) {
+        if (cancelled || !channel || !device || !code) fail('link-not-ready');
+        // The user types the code the new device shows: a mere "OK" tap cannot approve a different device.
+        if (typeof typedCode !== 'string' || typedCode.replace(/\s/g, '') !== code) fail('link-code-mismatch');
         const k = await started;
         const ch = channel!;
         const dev = device!;
@@ -1876,8 +1895,10 @@ class NaishoClient implements Naisho {
         });
         socket.subscribe([route]);
         const eph = na().crypto_box_keypair();
+        const nonce = randomBytes(32);
         const authPk = (await self.secure.get('device-auth-pk')) ?? fail('device-key-missing');
-        const hello = seal(keys.key, encode({ pendingDeviceId: pending!.pendingDeviceId, devicePublicKey: authPk, eph: eph.publicKey }), utf8('naisho/v1/link/hello'));
+        const commit = await linkCommitment(eph.publicKey, nonce);
+        const hello = seal(keys.key, encode({ pendingDeviceId: pending!.pendingDeviceId, devicePublicKey: authPk, commit }), utf8('naisho/v1/link/hello'));
         await socket.publish(route, 'signal', hello);
         const k = keys;
         const answer = await inbox.next((b) => {
@@ -1888,10 +1909,12 @@ class NaishoClient implements Naisho {
           }
         }, LINK_TTL_MS);
         const a = decode(open(keys.key, answer, utf8('naisho/v1/link/answer'))) as { eph: Bytes };
+        const reveal = seal(keys.key, encode({ eph: eph.publicKey, nonce }), utf8('naisho/v1/link/reveal'));
+        await socket.publish(route, 'signal', reveal);
         channel = await linkChannel(secret, eph.privateKey, a.eph);
         wipe(eph.privateKey);
         wipe(secret);
-        return { confirmationCode: await confirmationCode(channel, hello, answer) };
+        return { confirmationCode: await confirmationCode(channel, hello, answer, reveal) };
       },
       async complete(onProgress) {
         if (!channel || !keys || !socket) fail('link-not-ready');

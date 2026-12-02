@@ -123,8 +123,11 @@ export interface DeviceLinkOffer {
   code: ShareCode;
   /** Resolves when the new device has connected, with a 6-digit code to compare on both screens. */
   waitForDevice(): Promise<{ confirmationCode: string }>;
-  /** The user confirmed the codes match and entered the account password: transfer and approve. */
-  approve(password: string, onProgress?: (fraction: number) => void): Promise<void>;
+  /**
+   * The user typed the 6-digit code shown on the new device (`confirmationCode`, must equal the one
+   * `waitForDevice` returned, else `link-code-mismatch`) and the account password: transfer and approve.
+   */
+  approve(password: string, confirmationCode: string, onProgress?: (fraction: number) => void): Promise<void>;
   cancel(): void;
 }
 

@@ -255,7 +255,7 @@ describe('device linking', () => {
     const [offerCode, joinCode] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
     expect(offerCode.confirmationCode).toMatch(/^\d{6}$/);
     expect(joinCode.confirmationCode).toBe(offerCode.confirmationCode);
-    const [, session] = await Promise.all([offer.approve('pw-alice'), join.complete()]);
+    const [, session] = await Promise.all([offer.approve('pw-alice', joinCode.confirmationCode), join.complete()]);
     expect(session.accountId).toBe((await a.n.devices()).find((d) => d.current) && session.accountId);
 
     expect((await a2.n.contacts())[0]).toMatchObject({ id: t.bId, state: 'trusted', displayName: 'bob' });
@@ -284,8 +284,8 @@ describe('device linking', () => {
     await a2.n.login('login-alice', 'pw-alice');
     const offer = a.n.startDeviceLink();
     const join = a2.n.joinDeviceLink();
-    await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
-    await Promise.all([offer.approve('pw-alice'), join.complete()]);
+    const [, shown] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
+    await Promise.all([offer.approve('pw-alice', shown.confirmationCode), join.complete()]);
     // Both devices listen on the account signal route before the destruction (the signal is best effort).
     const signalRoute = b64url((a2.n as unknown as { ctx: { account: { signalRoute: Uint8Array } } }).ctx.account.signalRoute);
     await until(() => [...server.sockets].filter((s) => s.routes.has(signalRoute)).length === 2, 'both devices subscribed');

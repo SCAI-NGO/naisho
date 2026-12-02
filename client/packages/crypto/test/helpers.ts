@@ -71,8 +71,8 @@ export async function linkDevice(server: FakeServer, a: TestDevice, name: string
   await a2.n.login(`login-${name}`, `pw-${name}`);
   const offer = a.n.startDeviceLink();
   const join = a2.n.joinDeviceLink();
-  await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
-  await Promise.all([offer.approve(`pw-${name}`), join.complete()]);
+  const [, shown] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
+  await Promise.all([offer.approve(`pw-${name}`, shown.confirmationCode), join.complete()]);
   return a2;
 }
 
