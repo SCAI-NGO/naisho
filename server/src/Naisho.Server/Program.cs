@@ -35,6 +35,9 @@ builder.WebHost.ConfigureKestrel(k =>
     // The default for endpoints that declare nothing; larger bodies are allowed per endpoint (UseBodyLimits).
     k.Limits.MaxRequestBodySize = Hardening.DefaultBodyLimit;
     k.Limits.MaxRequestHeadersTotalSize = 16 * 1024;
+    // A ceiling on what any number of clients can hold open (audit H4); far above what 500 accounts need.
+    k.Limits.MaxConcurrentConnections = 8192;
+    k.Limits.MaxConcurrentUpgradedConnections = 4096;
 });
 builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = false);
 builder.Services.ConfigureHttpJsonOptions(o => Json.Configure(o.SerializerOptions));
@@ -64,6 +67,7 @@ builder.Services.AddSingleton<ClientAddress>();
 builder.Services.AddSingleton<CorsPolicy>();
 builder.Services.AddSingleton<SetupToken>();
 builder.Services.AddSingleton<Hub>();
+builder.Services.AddSingleton<SocketLimits>();
 builder.Services.AddSingleton<IPushSender, HttpPushSender>();
 builder.Services.AddSingleton<PushService>();
 builder.Services.AddSingleton<RouteStore>();
@@ -89,7 +93,8 @@ app.UseRouting();
 app.UseCors();
 app.UseBodyLimits();
 app.UseSessions();
-app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
+// A peer that stops answering pings is dropped after the timeout, whatever it left queued (audit H5).
+app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30), KeepAliveTimeout = TimeSpan.FromSeconds(60) });
 
 app.MapGet("/healthz", () => Results.Text("ok"));
 

@@ -31,10 +31,13 @@ something open, and the places where it deviates. Each wants either a line in th
   A `pub`'s `id` may be an integer or a string of ≤ 64 bytes and is echoed unchanged in `ack`/`nack`. A frame
   with an unknown key, a wrong type or a bad size gets `{ t: "nack", e: "bad-request" }` (with `id` when one was
   readable). `routes` in `sub` is an array of `{ r, after }`; in `unsub`, an array of `bin`. Text frames, frames
-  over 256 KiB + 4 KiB, or anything but `auth` as the first frame (within 10 s) close the socket. A `ping` also
-  keeps the session alive (checked and slid every 5 minutes); a socket closes when its session ends (logout,
-  device removal, disabled account, Jericho). At most 5000 subscribed routes and 5000 watched wraps per socket.
-  A client that does not read its frames (1024 queued) is disconnected.
+  over 256 KiB + 4 KiB, or anything but `auth` as the first frame (within 10 s) close the socket. An open socket
+  keeps its session alive (re-checked and slid every 60 s, `Naisho__Realtime__SessionCheckSeconds`); a socket
+  closes when its session or device ends (logout, device removal, disabled account, Jericho, a new password).
+  At most 5000 subscribed routes and 5000 watched wraps per socket. Limits of spec §5.1 (audit H4/H5): 8 waiting
+  unauthenticated sockets per address, 512 in all; 4 sockets per session, 16 per account; an 8 MiB outgoing byte
+  budget per socket; 30 s per frame send; WebSocket keep-alive timeout 60 s. Kestrel: 8192 connections, 4096
+  upgraded.
 - **Kinds per route.** `app` and `commit` follow the one-commit rule. A route that carried a `welcome` or `signal`
   takes no `commit` (→ `bad-request`); `welcome`/`signal` are accepted on any route, also after a commit.
 - **`GET /api/v1/instance`** → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`.

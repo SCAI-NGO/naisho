@@ -18,6 +18,8 @@ public sealed class NaishoOptions
 
     public CorsOptions Cors { get; set; } = new();
 
+    public RealtimeOptions Realtime { get; set; } = new();
+
     public string EffectivePublicUrl => string.IsNullOrWhiteSpace(PublicUrl) ? "http://localhost:8080" : PublicUrl.TrimEnd('/');
 }
 
@@ -56,6 +58,12 @@ public sealed class ProxyOptions
     /// <summary>Behind a reverse proxy that is the only way in: rate limits use the last <c>X-Forwarded-For</c>
     /// entry. Otherwise a client could pick the address its attempts count against.</summary>
     public bool Trusted { get; set; }
+}
+
+public sealed class RealtimeOptions
+{
+    /// <summary>How often an open WebSocket re-checks (and slides) its session; it closes when the session is gone.</summary>
+    public int SessionCheckSeconds { get; set; } = 60;
 }
 
 public sealed class CorsOptions
