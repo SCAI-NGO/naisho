@@ -45,6 +45,9 @@ import { rewrapOuter, unwrapMk, wrapMk } from './wrap.js';
 import { PublishError, RouteSocket, type WebSocketCtor } from './ws.js';
 
 const DAY = 86_400_000;
+const VOTE_BUDGET = 5;
+const VOTE_WINDOW_MS = 10 * 60_000;
+const PROPOSAL_TIMEOUT_MS = 2 * 60_000;
 const TRANSPORT_CHUNK = 1 << 20;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
@@ -149,6 +152,7 @@ interface Ctx {
   retention: { messagesDays: number; attachmentsDays: number };
   timers: ReturnType<typeof setInterval>[];
   proposals: Map<string, Proposal>;
+  voteLog: Map<string, number[]>; // proposer -> times of our automatic votes (rate limit)
   delivered: Map<string, Set<string>>;
   deliveredTimer?: ReturnType<typeof setTimeout>;
   trustWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void }>;
@@ -461,6 +465,7 @@ class NaishoClient implements Naisho {
       retention: { messagesDays: 30, attachmentsDays: 30 },
       timers: [],
       proposals: new Map(),
+      voteLog: new Map(),
       delivered: new Map(),
       trustWaiters: new Map(),
       closed: false,
@@ -913,14 +918,28 @@ class NaishoClient implements Naisho {
       }
       case 'add-proposal': {
         if (fromSelf || g.kind !== 'group') return;
+        // Votes go to the proposer only (sealed under our trust secret with them), so other members never learn
+        // whom we trust; answers are rate-limited per proposer, so nobody can probe our contact list (spec §6.3).
+        const proposer = c.contacts.get(senderId);
+        if (!proposer || proposer.state !== 'trusted' || !this.voteBudget(c, senderId)) return;
         const trust = this.classify(c, payload.candidateIdentityKey) === 'trusted';
-        await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'add-vote', proposalId: payload.proposalId, trust });
+        const sealed = seal(await voteKey(proposer.trustSecret), encode({ proposalId: payload.proposalId, trust }), utf8(`naisho/v1/vote/${payload.proposalId}`));
+        await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'add-vote', proposalId: payload.proposalId, sealed });
         return;
       }
       case 'add-vote': {
         const pr = c.proposals.get(payload.proposalId);
-        if (!pr || fromSelf || pr.gid !== hex(g.groupId)) return;
-        pr.votes.set(senderId, (pr.votes.get(senderId) ?? true) && payload.trust);
+        const voter = c.contacts.get(senderId);
+        if (!pr || fromSelf || pr.gid !== hex(g.groupId) || voter?.state !== 'trusted') return;
+        let trust: boolean;
+        try {
+          const v = decode(open(await voteKey(voter.trustSecret), payload.sealed, utf8(`naisho/v1/vote/${payload.proposalId}`))) as { proposalId?: unknown; trust?: unknown };
+          if (v.proposalId !== payload.proposalId || typeof v.trust !== 'boolean') return;
+          trust = v.trust;
+        } catch {
+          return; // not addressed to us
+        }
+        pr.votes.set(senderId, (pr.votes.get(senderId) ?? true) && trust);
         await this.checkProposal(c, payload.proposalId);
         return;
       }
@@ -949,6 +968,19 @@ class NaishoClient implements Naisho {
         return;
       }
     }
+  }
+
+  /** At most VOTE_BUDGET automatic answers per proposer account in VOTE_WINDOW_MS. */
+  private voteBudget(c: Ctx, proposer: string): boolean {
+    const now = Date.now();
+    const recent = (c.voteLog.get(proposer) ?? []).filter((t) => t > now - VOTE_WINDOW_MS);
+    if (recent.length >= VOTE_BUDGET) {
+      c.voteLog.set(proposer, recent);
+      return false;
+    }
+    recent.push(now);
+    c.voteLog.set(proposer, recent);
+    return true;
   }
 
   private queueDelivered(c: Ctx, g: GroupRec, id: string): void {
@@ -1479,6 +1511,14 @@ class NaishoClient implements Naisho {
       if (ct?.state !== 'trusted') fail('contact-not-trusted');
       const proposalId = newId();
       c.proposals.set(proposalId, { gid: hex(g.groupId), candidate: contactId, votes: new Map() });
+      // Members who do not trust us, or whose rate limit we hit, stay silent: the proposal fails after a while.
+      const timer = setTimeout(() => {
+        const pr = c.proposals.get(proposalId);
+        if (!pr || c.closed) return;
+        c.proposals.delete(proposalId);
+        this.emit({ type: 'group-add-result', chatId: `g:${pr.gid}`, contactId: pr.candidate, ok: false });
+      }, PROPOSAL_TIMEOUT_MS);
+      c.timers.push(timer as unknown as ReturnType<typeof setInterval>);
       if (this.otherAccounts(c, g, contactId).length) {
         await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'add-proposal', candidateIdentityKey: ct!.identityKey, proposalId });
       }
@@ -2181,6 +2221,8 @@ class NaishoClient implements Naisho {
 }
 
 // ---- small helpers ----
+
+const voteKey = (trustSecret: Bytes): Promise<Bytes> => hkdf(trustSecret, 'naisho/v1/vote-key');
 
 const EMPTY = new Uint8Array(0);
 

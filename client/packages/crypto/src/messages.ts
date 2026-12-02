@@ -39,7 +39,7 @@ export type Body =
   | { type: 'attachment'; attachment: AttachmentRef }
   | { type: 'delivered'; ids: string[] }
   | { type: 'add-proposal'; candidateIdentityKey: Bytes; proposalId: string }
-  | { type: 'add-vote'; proposalId: string; trust: boolean }
+  | { type: 'add-vote'; proposalId: string; sealed: Bytes } // AEAD under HKDF(trustSecret with the proposer, "naisho/v1/vote-key")
   | { type: 'group-meta'; kind: 'self' | 'direct' | 'group'; name?: string }
   | { type: 'profile'; displayName: string }
   | { type: 'device-list'; list: Bytes }
@@ -87,7 +87,7 @@ export function decodePayload(bytes: Bytes): Payload | null {
     case 'add-proposal':
       return bin(p.candidateIdentityKey, 32) && str(p.proposalId, 64) ? (p as Payload) : null;
     case 'add-vote':
-      return str(p.proposalId, 64) && typeof p.trust === 'boolean' ? (p as Payload) : null;
+      return str(p.proposalId, 64) && bin(p.sealed) && p.sealed.length <= 256 ? (p as Payload) : null;
     case 'group-meta':
       return (p.kind === 'self' || p.kind === 'direct' || p.kind === 'group') && (p.name === undefined || str(p.name, 200)) ? (p as Payload) : null;
     case 'profile':

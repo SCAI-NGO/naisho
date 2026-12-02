@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { seal } from '../src/aead.js';
 import { b64url, equal as equalBytes, hex, utf8 } from '../src/bytes.js';
 import { decodeLinkCode, linkCommitment, linkKeys } from '../src/link.js';
-import { encodePayload } from '../src/messages.js';
+import { decodePayload, encodePayload } from '../src/messages.js';
 import { openPoolEntry, sealPoolEntry } from '../src/pool.js';
 import { sskWrapId } from '../src/ssk.js';
 import { na, randomBytes } from '../src/sodium.js';
@@ -336,5 +336,62 @@ describe('M3: trust is settled before anything is shared', () => {
     expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected']);
     expect((await a.n.contacts()).find((x) => x.id === ra.contactId)!.state).toBe('pending');
     expect(server.ssk.size).toBe(0);
+  });
+});
+
+describe('M4: votes stay between voter and proposer', () => {
+  async function trio() {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const c = await registered(server, 'carol');
+    const d = await registered(server, 'dave');
+    const ab = await trust(a, b);
+    const ac = await trust(a, c);
+    await trust(b, c);
+    const ad = await trust(a, d);
+    const chatId = await a.n.createGroup('g', [ab.bId, ac.bId]);
+    await until(() => a.events.filter((e) => e.type === 'group-add-result' && e.ok).length === 2, 'b and c added');
+    await until(async () => (await c.n.chats()).find((x) => x.id === chatId && x.memberIds.length === 2), 'carol sees everyone');
+    await until(async () => (await b.n.chats()).find((x) => x.id === chatId && x.memberIds.length === 2), 'bob sees everyone');
+    return { server, a, b, c, d, chatId, ids: { b: ab.bId, c: ac.bId, d: ad.bId } };
+  }
+
+  /** Records every application payload a device decrypts. */
+  function tap(x: { n: unknown }): Any[] {
+    const seen: Any[] = [];
+    const X = x.n as Any;
+    const orig = X.handleApp.bind(X);
+    X.handleApp = async (ctx: Any, g: Any, p: Any) => {
+      if (p.plaintext) seen.push(decodePayload(p.plaintext));
+      return orig(ctx, g, p);
+    };
+    return seen;
+  }
+
+  it('never shows a vote to the other members', async () => {
+    const { a, b, chatId, ids } = await trio();
+    const seenByBob = tap(b);
+    await a.n.addToGroup(chatId, ids.d); // carol does not trust dave
+    await until(() => a.events.find((e) => e.type === 'group-add-result' && e.contactId === ids.d), 'vote result');
+    expect(a.events.find((e) => e.type === 'group-add-result' && e.contactId === ids.d)).toMatchObject({ ok: false });
+    const votes = seenByBob.filter((p) => p?.type === 'add-vote');
+    expect(votes.length).toBeGreaterThan(0); // carol's vote went through the group…
+    for (const v of votes) expect(v).not.toHaveProperty('trust'); // …but bob cannot read it
+  });
+
+  it('rate-limits automatic answers per proposer', async () => {
+    const { a, chatId } = await trio();
+    const A = a.n as Any;
+    const seenByAlice = tap(a);
+    await A.run(async () => {
+      const g = A.ctx.groups.get(chatId.slice(2));
+      for (let i = 0; i < 12; i++) {
+        await A.groupSend(A.ctx, g, { v: 1, id: `p${i}`, at: Date.now(), type: 'add-proposal', candidateIdentityKey: na().crypto_sign_keypair().publicKey, proposalId: `probe-${i}` });
+      }
+    });
+    await sleep(1500);
+    const fromCarol = seenByAlice.filter((p) => p?.type === 'add-vote' && p.proposalId.startsWith('probe-'));
+    expect(fromCarol.length).toBeLessThanOrEqual(2 * 5); // bob and carol, five answers each at most
   });
 });

@@ -226,7 +226,7 @@ A welcome-route body is MessagePack `{ w: <MLS Welcome>, m: AEAD(MLS-Exporter("n
 ### 6.3 Groups with the unanimity rule (brief §4.5)
 
 1. Inviter sends app message `add-proposal { candidateIdentityKey, proposalId }`.
-2. Every member device answers automatically with `add-vote { proposalId, trust: bool }` (one vote per account counts; any device of the account may answer).
+2. Every member device answers automatically with `add-vote { proposalId, sealed }`, `sealed = AEAD(HKDF(trustSecret with the proposer, "naisho/v1/vote-key"), { proposalId, trust: bool }, ad = "naisho/v1/vote/" ‖ proposalId)` (one vote per account counts; any device of the account may answer). Only the proposer can open it, so other members see that someone voted, never how: a `false` names no one to anyone but the proposer. A device answers only proposers it trusts, and at most 5 automatic answers per proposer account in 10 minutes, so a member cannot probe its contact list with made-up candidates; the proposer treats silence as a failed vote after 2 minutes. (The voter cannot check that the proposer trusts the candidate; the rate limit bounds what a probing proposer learns.) Reason: plain votes told every member who trusts whom (audit M4).
 3. On unanimous `true` the inviter claims the candidate's pool (pool id known from the inviter's own trust exchange) and commits the Add of all candidate devices. Any `false` → proposal fails; the UI tells the inviter "not everyone in this group trusts this person", without naming anyone. The candidate learns nothing.
 4. Every member validates the commit (§6 rule) regardless of votes — a malicious inviter cannot skip the vote.
 
