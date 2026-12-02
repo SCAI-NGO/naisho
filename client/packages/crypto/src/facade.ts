@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// The surface the app uses. The crypto core implements it (`createNaisho`); the app depends on nothing else from
+// this package. Everything here is plaintext only inside the device: what crosses the network is encrypted below.
+
+export type Bytes = Uint8Array;
+
+export interface InstanceInfo {
+  version: string;
+  retention: { messagesDays: number; attachmentsDays: number };
+  limits: { maxFileBytes: number; maxGroupMembers: number };
+}
+
+export interface Session {
+  accountId: string;
+  deviceId: string;
+  isAdmin: boolean;
+}
+
+/** Result of a login: a normal session, a device that still has to be linked, or (after a duress password) nothing. */
+export type LoginResult =
+  | { kind: 'ok'; session: Session }
+  | { kind: 'link-required' } // password correct, but this device is not linked yet (spec §7)
+  | { kind: 'fresh' }; // duress: the device is wiped; the app shows the first-run screen as after an install
+
+export interface Contact {
+  id: string; // stable local id (hex of the identity key)
+  displayName: string;
+  safetyCode: string; // "12345 67890 …" (6 groups of 5 digits)
+  trustedAt: number;
+  state: 'pending' | 'trusted' | 'revoked';
+}
+
+export interface ChatSummary {
+  id: string;
+  kind: 'direct' | 'group';
+  title: string; // contact name for direct chats, group name for groups
+  memberIds: string[]; // contact ids (self excluded)
+  lastMessage?: { preview: string; at: number; fromSelf: boolean };
+  unread: number;
+  compromised?: boolean; // someone untrusted was added: the app shows a warning and disables sending (spec §6)
+}
+
+export interface Attachment {
+  blobId: string;
+  name: string;
+  mime: string;
+  size: number;
+  isImage: boolean;
+  thumbnail?: string; // object URL of the decrypted thumbnail, if loaded
+  expired?: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  chatId: string;
+  senderId: string | 'self';
+  at: number;
+  text?: string; // Markdown source
+  attachment?: Attachment;
+  state: 'sending' | 'sent' | 'delivered' | 'failed';
+  unreadable?: boolean; // the sender's SSK was revoked: content is gone
+}
+
+export interface DeviceInfo {
+  deviceId: string;
+  createdAt: number;
+  current: boolean;
+  pending: boolean;
+}
+
+export interface UsageInfo {
+  usageBytes: number;
+  quotaBytes: number;
+}
+
+export interface AdminSettings {
+  messageRetentionDays: number;
+  attachmentRetentionDays: number;
+  defaultQuotaBytes: number;
+  instanceCapBytes: number;
+  maxFileBytes: number;
+  maxAccounts: number;
+  maxGroupMembers: number;
+}
+
+export interface AdminAccount {
+  accountId: string;
+  createdAt: number;
+  usageBytes: number;
+  quotaBytes: number;
+  disabled: boolean;
+  isAdmin: boolean;
+  devices: number;
+}
+
+export interface AdminInvite {
+  inviteId: string;
+  code: string; // naisho-invite:… (only returned right after creation; listed invites carry an empty string)
+  expiresAt: number;
+  used: boolean;
+}
+
+/** A code shown as QR and as copy/paste text (decision 11). */
+export interface ShareCode {
+  text: string; // e.g. "naisho-trust:ABCDE-FGHIJ-…"
+  expiresAt?: number;
+}
+
+/** In-person trust exchange (spec §11). */
+export interface TrustExchange {
+  myCode: ShareCode;
+  /** Feed the other person's scanned or pasted code. Resolves with the safety code to compare. */
+  acceptTheirCode(text: string): Promise<{ safetyCode: string; contactId: string }>;
+  /** Both people compared the safety code: confirm and finish (resolves when both sides confirmed). */
+  confirm(displayNameForThem?: string): Promise<Contact>;
+  cancel(): void;
+}
+
+/** Linking a new device, seen from the existing device (spec §7). */
+export interface DeviceLinkOffer {
+  code: ShareCode;
+  /** Resolves when the new device has connected, with a 6-digit code to compare on both screens. */
+  waitForDevice(): Promise<{ confirmationCode: string }>;
+  /** The user confirmed the codes match: transfer and approve. */
+  approve(onProgress?: (fraction: number) => void): Promise<void>;
+  cancel(): void;
+}
+
+/** Linking, seen from the new device (after a login that returned `link-required`). */
+export interface DeviceLinkJoin {
+  /** Feed the scanned or pasted code; resolves with the 6-digit code to compare. */
+  useCode(text: string): Promise<{ confirmationCode: string }>;
+  /** Resolves with a session once the existing device approved and the transfer finished. */
+  complete(onProgress?: (fraction: number) => void): Promise<Session>;
+  cancel(): void;
+}
+
+export type NaishoEvent =
+  | { type: 'message'; message: ChatMessage }
+  | { type: 'message-state'; chatId: string; messageId: string; state: ChatMessage['state'] }
+  | { type: 'chats-changed' }
+  | { type: 'contacts-changed' }
+  | { type: 'group-add-result'; chatId: string; contactId: string; ok: boolean } // ok=false: not everyone trusts them
+  | { type: 'connection'; online: boolean }
+  | { type: 'wiped' }; // the account was destroyed elsewhere (Jericho on another device)
+
+export interface Naisho {
+  instance(): Promise<InstanceInfo>;
+
+  // Onboarding and sessions
+  register(inviteCode: string, loginName: string, password: string, displayName: string): Promise<Session>;
+  login(loginName: string, password: string): Promise<LoginResult>;
+  logout(): Promise<void>;
+  /** The remembered login name and instance on this device, if any (the password is never stored). */
+  rememberedLogin(): Promise<{ instanceUrl: string; loginName: string } | null>;
+  startDeviceLink(): DeviceLinkOffer;
+  joinDeviceLink(): DeviceLinkJoin;
+
+  // Profile and contacts
+  profile(): Promise<{ displayName: string }>;
+  setDisplayName(name: string): Promise<void>;
+  contacts(): Promise<Contact[]>;
+  startTrustExchange(): Promise<TrustExchange>;
+  revokeTrust(contactId: string): Promise<void>;
+
+  // Chats
+  chats(): Promise<ChatSummary[]>;
+  openDirectChat(contactId: string): Promise<string>; // chat id (creates the MLS group if needed)
+  createGroup(name: string, contactIds: string[]): Promise<string>; // each add goes through the unanimity vote
+  addToGroup(chatId: string, contactId: string): Promise<void>; // result arrives as a 'group-add-result' event
+  leaveGroup(chatId: string): Promise<void>;
+  messages(chatId: string, before?: number, limit?: number): Promise<ChatMessage[]>;
+  sendText(chatId: string, markdown: string): Promise<ChatMessage>;
+  sendFile(chatId: string, file: File | Blob, name: string, onProgress?: (fraction: number) => void): Promise<ChatMessage>;
+  /** Decrypts an attachment into memory and returns an object URL (the app revokes it when done). */
+  openAttachment(messageId: string, onProgress?: (fraction: number) => void): Promise<{ url: string; name: string; mime: string }>;
+  markRead(chatId: string): Promise<void>;
+
+  // Devices, security, storage
+  devices(): Promise<DeviceInfo[]>;
+  removeDevice(deviceId: string): Promise<void>;
+  changePassword(oldPassword: string, newPassword: string): Promise<void>;
+  hasDuressPassword(): Promise<boolean>;
+  setDuressPassword(currentPassword: string, duressPassword: string): Promise<void>;
+  removeDuressPassword(): Promise<void>;
+  /** "Destroy my account now": the same as a duress login (spec §8). */
+  destroyAccount(): Promise<void>;
+  usage(): Promise<UsageInfo>;
+
+  // Admin (only for admins)
+  admin: {
+    createInvite(expiresHours?: number): Promise<AdminInvite>;
+    invites(): Promise<AdminInvite[]>;
+    revokeInvite(inviteId: string): Promise<void>;
+    accounts(): Promise<AdminAccount[]>;
+    updateAccount(accountId: string, change: { disabled?: boolean; quotaBytes?: number }): Promise<void>;
+    deleteAccount(accountId: string): Promise<void>;
+    settings(): Promise<AdminSettings>;
+    updateSettings(settings: AdminSettings): Promise<void>;
+  };
+
+  on(listener: (event: NaishoEvent) => void): () => void;
+}
+
+export interface NaishoOptions {
+  /** e.g. https://naisho.example.org; from the invite code on first run, remembered afterwards. */
+  instanceUrl: string;
+  /** Secure storage for the device secret and device auth key (Capacitor secure storage on Android). */
+  secureStore: SecureStore;
+}
+
+export interface SecureStore {
+  get(key: string): Promise<Bytes | null>;
+  set(key: string, value: Bytes): Promise<void>;
+  remove(key: string): Promise<void>;
+  clear(): Promise<void>;
+}
