@@ -8,9 +8,6 @@ project(':aparajita-capacitor-secure-storage').projectDir = new File('../../../n
 include ':capacitor-app'
 project(':capacitor-app').projectDir = new File('../../../node_modules/.pnpm/@capacitor+app@7.1.2_@capacitor+core@7.6.11/node_modules/@capacitor/app/android')
 
-include ':capacitor-camera'
-project(':capacitor-camera').projectDir = new File('../../../node_modules/.pnpm/@capacitor+camera@7.0.5_@capacitor+core@7.6.11/node_modules/@capacitor/camera/android')
-
 include ':capacitor-filesystem'
 project(':capacitor-filesystem').projectDir = new File('../../../node_modules/.pnpm/@capacitor+filesystem@7.1.9_@capacitor+core@7.6.11/node_modules/@capacitor/filesystem/android')
 

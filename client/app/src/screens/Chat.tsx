@@ -11,7 +11,8 @@ import { EmptyState } from '../components/Ornaments';
 import { Button, formatBytes, formatTime, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
 import { DOCUMENT_HINT, imageName, isImageFile, prepareImage } from '../media/image';
-import { isNative, openWithOs, takePhoto } from '../platform/native';
+import { openWithOs } from '../platform/native';
+import { CameraCapture } from '../components/Camera';
 
 const MAX_TEXT_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
@@ -256,7 +257,7 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
   const [progress, setProgress] = useState<number | null>(null);
   const [pendingDoc, setPendingDoc] = useState<File | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const cameraInput = useRef<HTMLInputElement>(null);
+  const [camera, setCamera] = useState(false);
   const bytes = useMemo(() => encoder.encode(text).length, [text]);
   const disabled = !!chat.compromised;
 
@@ -311,15 +312,6 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
     else setPendingDoc(file);
   };
 
-  const camera = async () => {
-    if (!isNative()) return cameraInput.current?.click();
-    try {
-      const photo = await takePhoto();
-      if (photo) await sendImage(photo);
-    } catch {
-      // Cancelled or no camera.
-    }
-  };
 
   return (
     <div className="border-t border-sinew bg-oil-2 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
@@ -327,7 +319,7 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
       {bytes > MAX_TEXT_BYTES * 0.9 && <p className="mb-1 text-xs text-flesh">{`${Math.round(bytes / 1024)} of 64 KiB`}</p>}
       <div className="flex items-end gap-1.5">
         <IconButton label="Attach file" onClick={() => fileInput.current?.click()} disabled={disabled} d="M16 7l-7.5 7.5a2.5 2.5 0 0 0 3.5 3.5L19.5 10a4.5 4.5 0 0 0-6.4-6.4L5.6 11.1a6.5 6.5 0 0 0 9.2 9.2L20 15" />
-        <IconButton label="Take photo" onClick={camera} disabled={disabled} d="M4 8h3l2-3h6l2 3h3v11H4z M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" />
+        <IconButton label="Take photo" onClick={() => setCamera(true)} disabled={disabled} d="M4 8h3l2-3h6l2 3h3v11H4z M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" />
         <label className="sr-only" htmlFor="composer">
           Message
         </label>
@@ -344,7 +336,16 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
         <IconButton label="Send" onClick={send} disabled={disabled || sending || !text.trim() || bytes > MAX_TEXT_BYTES} primary d="M4 12l16-8-6 16-2.5-6.5z" />
       </div>
       <input ref={fileInput} type="file" className="hidden" onChange={(e) => (void picked(e.target.files?.[0]), (e.target.value = ''))} />
-      <input ref={cameraInput} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => (void picked(e.target.files?.[0]), (e.target.value = ''))} />
+      {camera && (
+        // In the app, not the system camera: the photo never touches the disk or the gallery.
+        <CameraCapture
+          onClose={() => setCamera(false)}
+          onPhoto={(photo) => {
+            setCamera(false);
+            void sendImage(photo);
+          }}
+        />
+      )}
       {pendingDoc && (
         <ConfirmDialog
           title="Send this file?"

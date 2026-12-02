@@ -8,23 +8,6 @@ import { Capacitor } from '@capacitor/core';
 export const isNative = (): boolean => Capacitor.isNativePlatform();
 
 // ---------------------------------------------------------------------------------------------------------------
-// Camera: a photo straight from the camera, never saved to the gallery.
-
-export async function takePhoto(): Promise<File | null> {
-  const { Camera, CameraResultType, CameraSource } = await import('@capacitor/camera');
-  const photo = await Camera.getPhoto({
-    source: CameraSource.Camera,
-    resultType: CameraResultType.Uri,
-    saveToGallery: false,
-    correctOrientation: true,
-    quality: 90,
-  });
-  if (!photo.webPath) return null;
-  const blob = await (await fetch(photo.webPath)).blob();
-  return new File([blob], `photo.${photo.format || 'jpg'}`, { type: blob.type || 'image/jpeg' });
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Opening decrypted files with another app. The plaintext copy goes to the cache directory and is deleted as soon
 // as the user comes back to Naisho (and at every start).
 

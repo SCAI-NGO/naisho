@@ -19,9 +19,6 @@ importers:
       '@capacitor/app':
         specifier: ^7.1.2
         version: 7.1.2(@capacitor/core@7.6.11)
-      '@capacitor/camera':
-        specifier: ^7.0.5
-        version: 7.0.5(@capacitor/core@7.6.11)
       '@capacitor/core':
         specifier: ^7.6.11
         version: 7.6.11
@@ -287,11 +284,6 @@ packages:
 
   '@capacitor/app@7.1.2':
     resolution: {integrity: sha512-d4I/oF/PRu4megL7/IGKYfe5j7yzSON1FRFgq6kH+m5kH6g7V+wyjHRLauCzGNjdRx4S+nWOumINds0qcRBtKg==}
-    peerDependencies:
-      '@capacitor/core': '>=7.0.0'
-
-  '@capacitor/camera@7.0.5':
-    resolution: {integrity: sha512-+53f1xHq8on7O+ULXbgWp00ooWvn3fUkWxTP3p5zHi1nVriCxLbYnY0zTpZQqn52M96vclFKkoABbTVQ3x755w==}
     peerDependencies:
       '@capacitor/core': '>=7.0.0'
 
@@ -2824,10 +2816,6 @@ snapshots:
       '@capacitor/core': 7.6.11
 
   '@capacitor/app@7.1.2(@capacitor/core@7.6.11)':
-    dependencies:
-      '@capacitor/core': 7.6.11
-
-  '@capacitor/camera@7.0.5(@capacitor/core@7.6.11)':
     dependencies:
       '@capacitor/core': 7.6.11
 

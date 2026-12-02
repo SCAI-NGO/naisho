@@ -260,6 +260,18 @@ describe('groups and chats', () => {
     expect(screen.queryByText('Send this file?')).toBeNull();
   });
 
+  it('takes photos inside the app, never through the system camera or a file', async () => {
+    const { container } = await readyAs('mara', '/chat/chat-ines');
+    await screen.findByText('See you at the usual place.');
+    expect(container.ownerDocument.querySelector('input[capture]')).toBeNull();
+    click('Take photo');
+    expect(await screen.findByLabelText('Camera')).toBeInstanceOf(HTMLVideoElement);
+    expect(await screen.findByText('The camera is not available.')).toBeInTheDocument(); // jsdom has no camera
+    expect(within(screen.getByRole('dialog', { name: 'Take a photo' })).getByRole('button', { name: 'Capture' })).toBeDisabled();
+    click('Cancel');
+    expect(screen.queryByLabelText('Camera')).toBeNull();
+  });
+
   it('warns that documents are sent with their metadata, location data included', async () => {
     const { container } = await readyAs('mara', '/chat/chat-ines');
     await screen.findByText('See you at the usual place.');
