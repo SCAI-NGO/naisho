@@ -165,7 +165,8 @@ export class FakeServer {
         return {
           version: '0.1.0',
           retention: { messagesDays: this.settings.messageRetentionDays, attachmentsDays: this.settings.attachmentRetentionDays },
-          limits: { maxFileBytes: this.settings.maxFileBytes, maxGroupMembers: this.settings.maxGroupMembers },
+          maxFileBytes: this.settings.maxFileBytes,
+          maxGroupMembers: this.settings.maxGroupMembers,
         };
 
       case 'POST /register/start': {
@@ -228,7 +229,7 @@ export class FakeServer {
         }
         const dev = typeof body.deviceId === 'string' ? this.devices.get(body.deviceId) : undefined;
         if (dev && dev.accountId === acc.accountId && !dev.pending && typeof body.deviceSignature === 'string') {
-          const ok = na().crypto_sign_verify_detached(fromB64url(body.deviceSignature), concat(utf8('naisho/v1/login'), utf8(body.loginId as string)), dev.publicKey);
+          const ok = na().crypto_sign_verify_detached(fromB64url(body.deviceSignature), concat(utf8('naisho/v1/login'), fromB64url(body.loginId as string)), dev.publicKey);
           if (ok) {
             const session = this.newSession({ accountId: acc.accountId, deviceId: dev.deviceId, scope: 'full', isAdmin: acc.isAdmin });
             return { session, accountId: acc.accountId, deviceId: dev.deviceId, wrappedMk: b64url(dev.wrap!), isAdmin: acc.isAdmin };
@@ -365,7 +366,7 @@ export class FakeServer {
         const s = this.session(token);
         return [...this.devices.values()]
           .filter((d) => d.accountId === s.accountId)
-          .map((d) => ({ deviceId: d.deviceId, createdAt: d.createdAt, pending: d.pending, devicePublicKey: b64url(d.publicKey) }));
+          .map((d) => ({ deviceId: d.deviceId, publicKey: b64url(d.publicKey), state: d.pending ? 'pending' : 'active', createdAt: new Date(d.createdAt).toISOString() }));
       }
 
       case 'PUT /devices/self/wrap': {
@@ -506,7 +507,7 @@ export class FakeServer {
 
   private deleteSsk(wrapId: string): void {
     this.ssk.delete(wrapId);
-    for (const sock of this.sockets) if (sock.watched.has(wrapId)) sock.deliver({ t: 'revoked', w: wrapId });
+    for (const sock of this.sockets) if (sock.watched.has(wrapId)) sock.deliver({ t: 'revoked', w: fromB64url(wrapId) });
   }
 
   /** Stores a message on a route; throws `epoch-closed` after the route's commit. Returns the seq. */
@@ -519,7 +520,7 @@ export class FakeServer {
     if (k === 'commit') r.committed = true;
     const m = { s: ++r.seq, k, b: b.slice(), at: Date.now() };
     r.msgs.push(m);
-    for (const sock of this.sockets) if (sock.routes.has(route)) sock.deliver({ t: 'msg', r: route, s: m.s, k, b: m.b, at: m.at });
+    for (const sock of this.sockets) if (sock.routes.has(route)) sock.deliver({ t: 'msg', r: fromB64url(route), s: m.s, k, b: m.b, at: m.at });
     return m.s;
   }
 
@@ -534,20 +535,21 @@ export class FakeServer {
     if (!this.sessions.has(sock.session)) return sock.serverClose();
     switch (f.t) {
       case 'sub':
-        for (const { r, after } of f.routes as { r: string; after: number }[]) {
+        for (const { r: rb, after } of f.routes as { r: Uint8Array; after: number }[]) {
+          const r = b64url(rb);
           sock.routes.add(r);
-          for (const m of this.routes.get(r)?.msgs ?? []) if (m.s > after) sock.deliver({ t: 'msg', r, s: m.s, k: m.k, b: m.b, at: m.at });
+          for (const m of this.routes.get(r)?.msgs ?? []) if (m.s > after) sock.deliver({ t: 'msg', r: rb, s: m.s, k: m.k, b: m.b, at: m.at });
         }
         break;
       case 'unsub':
-        for (const r of f.routes as string[]) sock.routes.delete(r);
+        for (const r of f.routes as Uint8Array[]) sock.routes.delete(b64url(r));
         break;
       case 'watch':
-        for (const w of f.wraps as string[]) sock.watched.add(w);
+        for (const w of f.wraps as Uint8Array[]) sock.watched.add(b64url(w));
         break;
       case 'pub':
         try {
-          sock.deliver({ t: 'ack', id: f.id, s: this.post(f.r as string, f.k as string, f.b as Uint8Array) });
+          sock.deliver({ t: 'ack', id: f.id, s: this.post(b64url(f.r as Uint8Array), f.k as string, f.b as Uint8Array) });
         } catch (e) {
           sock.deliver({ t: 'nack', id: f.id, e: e instanceof HttpError ? e.code : 'bad-request' });
         }

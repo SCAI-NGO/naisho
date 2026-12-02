@@ -13,7 +13,7 @@ namespace Naisho.Server.Api;
 public sealed record RegisterStartRequest(string? Code, string? LoginName, string? RegistrationRequest);
 public sealed record RegisterStartResponse(string RegistrationId, string AccountId, string RegistrationResponse);
 public sealed record RegisterFinishRequest(string? RegistrationId, string? RegistrationRecord, string? DevicePublicKey, string? WrappedMk);
-public sealed record RegisterFinishResponse(string AccountId, string DeviceId, string Session);
+public sealed record RegisterFinishResponse(string AccountId, string DeviceId, string Session, bool IsAdmin);
 public sealed record LoginStartRequest(string? LoginName, string[]? StartLoginRequests);
 public sealed record LoginStartResponse(string LoginId, string[] LoginResponses);
 public sealed record LoginFinishRequest(string? LoginId, int? Slot, string? FinishLoginRequest, string? DeviceId, string? DeviceSignature, string? DevicePublicKey);
@@ -131,7 +131,7 @@ public static class AuthEndpoints
                 return await sessions.IssueAsync(registration.AccountId, deviceId, Scopes.Full, c, tx);
             }, ct);
             if (registration.Setup) setup.Consume();
-            return Results.Ok(new RegisterFinishResponse(B64.Encode(registration.AccountId), B64.Encode(deviceId), token));
+            return Results.Ok(new RegisterFinishResponse(B64.Encode(registration.AccountId), B64.Encode(deviceId), token, registration.Setup));
         }
         catch (Refused r) { return r.Result; }
         finally

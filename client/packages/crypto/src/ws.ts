@@ -2,9 +2,11 @@
 //
 // Realtime connection (spec §5.1): binary MessagePack frames, the session as the first frame, reconnect with
 // exponential backoff and jitter, and resubscription from the caller's current cursors after every reconnect.
-// Route ids and SSK wrap ids travel as base64url strings, bodies as binary.
+// Route ids and SSK wrap ids travel as MessagePack binary (32 bytes); this class speaks base64url strings to its
+// callers, the same text as in HTTP paths.
 
 import { decode, encode } from '@msgpack/msgpack';
+import { b64url, fromB64url } from './bytes.js';
 
 export interface WebSocketLike {
   binaryType: string;
@@ -103,18 +105,20 @@ export class RouteSocket {
       case 'ok': {
         this.online = true;
         this.attempt = 0;
-        if (this.routes.size) this.send({ t: 'sub', routes: [...this.routes].map((r) => ({ r, after: this.handlers.cursor(r) })) });
-        if (this.watched.size) this.send({ t: 'watch', wraps: [...this.watched] });
+        if (this.routes.size) this.sendSub([...this.routes]);
+        if (this.watched.size) this.sendWatch([...this.watched]);
         const retention = f.retention as { messagesDays: number; attachmentsDays: number } | undefined;
         this.handlers.onConnection(true, retention);
         for (const w of this.waiters.splice(0)) w();
         break;
       }
-      case 'msg':
-        if (typeof f.r === 'string' && typeof f.s === 'number' && typeof f.k === 'string' && f.b instanceof Uint8Array && this.routes.has(f.r)) {
-          this.handlers.onMessage(f.r, f.s, f.k, f.b, typeof f.at === 'number' ? f.at : Date.now());
+      case 'msg': {
+        const r = f.r instanceof Uint8Array ? b64url(f.r) : undefined;
+        if (r && typeof f.s === 'number' && typeof f.k === 'string' && f.b instanceof Uint8Array && this.routes.has(r)) {
+          this.handlers.onMessage(r, f.s, f.k, f.b, typeof f.at === 'number' ? f.at : Date.now());
         }
         break;
+      }
       case 'ack':
       case 'nack': {
         const p = this.pending.get(f.id as number);
@@ -125,7 +129,7 @@ export class RouteSocket {
         break;
       }
       case 'revoked':
-        if (typeof f.w === 'string') this.handlers.onRevoked(f.w);
+        if (f.w instanceof Uint8Array) this.handlers.onRevoked(b64url(f.w));
         break;
     }
   }
@@ -133,18 +137,29 @@ export class RouteSocket {
   subscribe(routes: string[]): void {
     const fresh = routes.filter((r) => !this.routes.has(r));
     for (const r of fresh) this.routes.add(r);
-    if (this.online && fresh.length) this.send({ t: 'sub', routes: fresh.map((r) => ({ r, after: this.handlers.cursor(r) })) });
+    if (this.online && fresh.length) this.sendSub(fresh);
+  }
+
+  private sendSub(routes: string[]): void {
+    // The server takes at most 1000 entries per frame.
+    for (let i = 0; i < routes.length; i += 500) {
+      this.send({ t: 'sub', routes: routes.slice(i, i + 500).map((r) => ({ r: fromB64url(r), after: this.handlers.cursor(r) })) });
+    }
   }
 
   unsubscribe(routes: string[]): void {
     const gone = routes.filter((r) => this.routes.delete(r));
-    if (this.online && gone.length) this.send({ t: 'unsub', routes: gone });
+    if (this.online) for (let i = 0; i < gone.length; i += 500) this.send({ t: 'unsub', routes: gone.slice(i, i + 500).map(fromB64url) });
   }
 
   watch(wrapIds: string[]): void {
     const fresh = wrapIds.filter((w) => !this.watched.has(w));
     for (const w of fresh) this.watched.add(w);
-    if (this.online && fresh.length) this.send({ t: 'watch', wraps: fresh });
+    if (this.online && fresh.length) this.sendWatch(fresh);
+  }
+
+  private sendWatch(wraps: string[]): void {
+    for (let i = 0; i < wraps.length; i += 500) this.send({ t: 'watch', wraps: wraps.slice(i, i + 500).map(fromB64url) });
   }
 
   /** Waits for an authenticated connection (or fails after `timeoutMs`). */
@@ -161,10 +176,12 @@ export class RouteSocket {
 
   async publish(route: string, kind: string, body: Uint8Array): Promise<number> {
     await this.whenOnline();
+    // A socket that is closing but has not told us yet would swallow the frame.
+    if (this.ws?.readyState !== 1) throw new PublishError('disconnected');
     const id = this.nextId++;
     return new Promise<number>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.send({ t: 'pub', id, r: route, k: kind, b: body });
+      this.send({ t: 'pub', id, r: fromB64url(route), k: kind, b: body });
     });
   }
 

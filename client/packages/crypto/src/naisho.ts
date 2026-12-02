@@ -263,7 +263,7 @@ class NaishoClient implements Naisho {
       isAdmin: !!fin.isAdmin,
       identity: { pk: idk.publicKey, sk: idk.privateKey },
       ssk: randomBytes(32),
-      poolId: randomBytes(16),
+      poolId: randomBytes(32),
       displayName: displayName.trim().slice(0, 200),
       signalRoute: randomBytes(32),
       signalKey: randomBytes(32),
@@ -323,7 +323,7 @@ class NaishoClient implements Naisho {
       slot: 0,
       finishLoginRequest: hit!.finishLoginRequest,
       deviceId,
-      deviceSignature: deviceId ? s.crypto_sign_detached(concat(utf8('naisho/v1/login'), utf8(start.loginId)), authSk) : undefined,
+      deviceSignature: deviceId ? s.crypto_sign_detached(concat(utf8('naisho/v1/login'), fromB64url(start.loginId)), authSk) : undefined,
       devicePublicKey: authPk,
     });
     await this.secure.set('login', utf8(JSON.stringify({ instanceUrl: this.api.base, loginName: loginName.trim() })));
@@ -640,8 +640,12 @@ class NaishoClient implements Naisho {
         await this.save(c);
         return;
       } catch (e) {
-        if (!(e instanceof PublishError && e.code === 'epoch-closed') || attempt >= 4) throw e;
-        await this.catchUp(c, g);
+        if (!(e instanceof PublishError) || attempt >= 4) throw e;
+        if (e.code === 'epoch-closed') await this.catchUp(c, g);
+        // The connection dropped before the ack: send again (a fresh ciphertext; receivers drop the duplicate by
+        // its payload id). Commits are never resent this way (see groupCommit).
+        else if (e.code === 'disconnected' || e.code === 'offline') await sleep(250 * (attempt + 1));
+        else throw e;
       }
     }
   }

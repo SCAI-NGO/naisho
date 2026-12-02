@@ -3,7 +3,7 @@
 // HTTP client for every endpoint of the spec. JSON bodies; binary as base64url strings.
 
 import { type Bytes, b64url, fromB64url } from './bytes.js';
-import type { AdminSettings } from './facade.js';
+import type { AdminSettings, InstanceInfo } from './facade.js';
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -43,7 +43,7 @@ export interface ServerDevice {
   deviceId: string;
   createdAt: number;
   pending: boolean;
-  devicePublicKey?: Bytes;
+  devicePublicKey: Bytes;
 }
 
 export const toTime = (v: unknown): number => (typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : 0);
@@ -86,8 +86,9 @@ export class Api {
     return (text ? JSON.parse(text) : undefined) as T;
   }
 
-  instance() {
-    return this.call<{ version: string; retention: { messagesDays: number; attachmentsDays: number }; limits: { maxFileBytes: number; maxGroupMembers: number } }>('GET', '/api/v1/instance');
+  async instance(): Promise<InstanceInfo> {
+    const r = await this.call<{ version: string; retention: { messagesDays: number; attachmentsDays: number }; maxFileBytes: number; maxGroupMembers: number }>('GET', '/api/v1/instance');
+    return { version: r.version, retention: r.retention, limits: { maxFileBytes: r.maxFileBytes, maxGroupMembers: r.maxGroupMembers } };
   }
 
   registerStart(code: string, loginName: string, registrationRequest: string) {
@@ -209,13 +210,8 @@ export class Api {
   // Devices
 
   async devices(): Promise<ServerDevice[]> {
-    const r = await this.call<{ deviceId: string; createdAt: unknown; pending: boolean; devicePublicKey?: string }[]>('GET', '/api/v1/devices');
-    return r.map((d) => ({
-      deviceId: d.deviceId,
-      createdAt: toTime(d.createdAt),
-      pending: !!d.pending,
-      devicePublicKey: d.devicePublicKey ? fromB64url(d.devicePublicKey) : undefined,
-    }));
+    const r = await this.call<{ deviceId: string; publicKey: string; state: 'active' | 'pending'; createdAt: unknown }[]>('GET', '/api/v1/devices');
+    return r.map((d) => ({ deviceId: d.deviceId, createdAt: toTime(d.createdAt), pending: d.state !== 'active', devicePublicKey: fromB64url(d.publicKey) }));
   }
 
   putOwnWrap(wrappedMk: Bytes) {

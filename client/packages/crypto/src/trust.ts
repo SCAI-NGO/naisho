@@ -14,11 +14,11 @@ export interface TrustCode {
   identityKey: Bytes; // 32
   eph: Bytes; // X25519 public, 32
   nonce: Bytes; // 16
-  poolId: Bytes; // 16
+  poolId: Bytes; // 32
 }
 
 const VERSION = 1;
-const LEN = 1 + 32 + 32 + 16 + 16;
+const LEN = 1 + 32 + 32 + 16 + 32;
 
 export function encodeTrustCode(c: TrustCode): string {
   return encodeCode('naisho-trust', concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId));
@@ -27,7 +27,7 @@ export function encodeTrustCode(c: TrustCode): string {
 export function decodeTrustCode(text: string): TrustCode {
   const b = decodeCode('naisho-trust', text);
   if (b.length !== LEN || b[0] !== VERSION) throw new Error('trust: unsupported code');
-  return { identityKey: b.slice(1, 33), eph: b.slice(33, 65), nonce: b.slice(65, 81), poolId: b.slice(81, 97) };
+  return { identityKey: b.slice(1, 33), eph: b.slice(33, 65), nonce: b.slice(65, 81), poolId: b.slice(81, 113) };
 }
 
 export interface TrustKeys {

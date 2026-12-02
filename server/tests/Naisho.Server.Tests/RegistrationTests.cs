@@ -28,6 +28,7 @@ public sealed class RegistrationTests(NaishoFactory factory) : IClassFixture<Nai
         var admin = await api.RegisterAsync(setup);
         var account = await fresh.Db.Accounts.Find(a => a.Id == Server.B64.Exact(admin.AccountId, 16)).FirstAsync(TestContext.Current.CancellationToken);
         Assert.True(account.IsAdmin);
+        Assert.True(admin.IsAdmin);
         Assert.False(fresh.Get<SetupToken>().IsActive);
         using var client = api.Client();
         var (_, request) = OpaqueClient.RegistrationStart("pw");

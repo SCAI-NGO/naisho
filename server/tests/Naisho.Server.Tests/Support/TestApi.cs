@@ -20,6 +20,7 @@ public sealed class TestAccount
     public required Key DeviceKey { get; init; }
     public required string Session { get; set; }
     public byte[] WrappedMk { get; set; } = [];
+    public bool IsAdmin { get; init; }
 }
 
 /// <summary>The client side of the API, enough to drive every endpoint from a test.</summary>
@@ -86,6 +87,7 @@ public sealed class TestApi(NaishoFactory factory)
             DeviceKey = key,
             Session = (string)finished["session"]!,
             WrappedMk = wrappedMk,
+            IsAdmin = (bool)finished["isAdmin"]!,
         };
     }
 
