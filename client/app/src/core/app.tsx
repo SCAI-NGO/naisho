@@ -6,6 +6,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { Naisho, Session } from '@naisho/crypto/facade';
 import { connect as defaultConnect, instanceFromInvite, type Connect } from './naisho';
 import { createSecureStore, withReliableClear, type PlatformSecureStore } from '../platform/secureStore';
+import { connectionsLocked, lockConnectionsTo } from '../platform/csp';
 import { onResume, purgeOpenedFiles, wipeWebViewData } from '../platform/native';
 
 // rememberedLogin() reads only the secure store, so any client can answer it; this one never connects anywhere.
@@ -85,8 +86,9 @@ export function AppProvider({
 
   const becomeFresh = useCallback(() => {
     // Best effort and in the background: the first run is shown at once, whatever these leave behind.
-    void purgeOpenedFiles().catch(() => undefined);
-    void wipeWebViewData().catch(() => undefined);
+    const wipes = Promise.allSettled([purgeOpenedFiles(), wipeWebViewData()]);
+    // The connection lock (csp.ts) cannot be lifted: start the app afresh, which also drops everything in memory.
+    if (connectionsLocked() && import.meta.env.MODE !== 'test') void wipes.then(() => location.reload());
     client.current = null;
     setNaisho(null);
     setInstanceUrl(null);
@@ -118,6 +120,11 @@ export function AppProvider({
     })();
     return off;
   }, [clientFor, connect, secureStore]);
+
+  // With a session open, connections are narrowed to this instance (a second CSP, csp.ts).
+  useEffect(() => {
+    if (phase.kind === 'ready' && instanceUrl) lockConnectionsTo(instanceUrl);
+  }, [phase.kind, instanceUrl]);
 
   useEffect(() => {
     if (!naisho) return;
