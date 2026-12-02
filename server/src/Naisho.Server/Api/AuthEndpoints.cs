@@ -17,7 +17,7 @@ public sealed record RegisterFinishResponse(string AccountId, string DeviceId, s
 public sealed record LoginStartRequest(string? LoginName, string[]? StartLoginRequests);
 public sealed record LoginStartResponse(string LoginId, string[] LoginResponses);
 public sealed record LoginFinishRequest(string? LoginId, int? Slot, string? FinishLoginRequest, string? DeviceId, string? DeviceSignature, string? DevicePublicKey,
-    bool? Reauth);
+    bool? Reauth, string? Pad);
 public sealed record ReauthResponse(string ReauthToken);
 public sealed record LoginFullResponse(string Session, string AccountId, string DeviceId, string WrappedMk, bool IsAdmin);
 public sealed record LoginPendingResponse(string Session, string AccountId, string PendingDeviceId);
@@ -30,6 +30,7 @@ public static class AuthEndpoints
     public const int MinWrap = 48;
     public const int MaxWrap = 1024;
     public const int MaxPendingDevices = 5;
+    public const int MaxPad = 1024;
     public static readonly TimeSpan RegistrationLifetime = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan LoginLifetime = TimeSpan.FromMinutes(2);
     public static readonly TimeSpan PendingDeviceLifetime = TimeSpan.FromHours(1);
@@ -191,6 +192,8 @@ public static class AuthEndpoints
         var ct = CancellationToken.None;
         if (!AddressAllowed(http, "login", 30, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (B64.Exact(body.LoginId, IdLength) is not { } loginId) return Err.Bad();
+        // Ignored filler, so that both slots' finishes can be sent at one size (audit L6).
+        if (body.Pad is { Length: > MaxPad }) return Err.Bad();
         if (body.Slot is not (0 or 1) || B64.OpaqueMessage(body.FinishLoginRequest) is not { } finish) return Err.Bad();
         byte[]? deviceId = null, signature = null, devicePublicKey = null;
         if (body.DeviceId is not null && (deviceId = B64.Exact(body.DeviceId, IdLength)) is null) return Err.Bad();
@@ -212,7 +215,7 @@ public static class AuthEndpoints
         {
             // Also during a re-authentication: the duress password always means Jericho.
             await wiper.WipeAsync(accountId);
-            return Results.Ok(new JerichoResponse(true));
+            return Padded.Ok(new JerichoResponse(true));
         }
         if (account.Disabled) return Err.Unauthorised();
 
@@ -221,7 +224,7 @@ public static class AuthEndpoints
             // A re-authentication (spec §4.5): the caller's own full session, and the password of its account.
             var current = await sessions.ValidateAsync(Sessions.BearerToken(http), ct);
             if (current is not { Scope: Scopes.Full } || !current.AccountId.AsSpan().SequenceEqual(accountId)) return Err.Unauthorised();
-            return Results.Ok(new ReauthResponse(reauthTokens.Issue(current.Id)));
+            return Padded.Ok(new ReauthResponse(reauthTokens.Issue(current.Id)));
         }
 
         var device = deviceId is null ? null
@@ -233,7 +236,7 @@ public static class AuthEndpoints
             var wrap = await db.Wraps.Find(w => w.Id == device.Id && w.AccountId == accountId).FirstOrDefaultAsync(ct);
             if (wrap is null) return Err.Unauthorised();
             var token = await sessions.IssueAsync(accountId, device.Id, Scopes.Full, ct);
-            return Results.Ok(new LoginFullResponse(token, B64.Encode(accountId), B64.Encode(device.Id), B64.Encode(wrap.WrappedMk), account.IsAdmin));
+            return Padded.Ok(new LoginFullResponse(token, B64.Encode(accountId), B64.Encode(device.Id), B64.Encode(wrap.WrappedMk), account.IsAdmin));
         }
 
         // A device this account does not know (yet): it may only be linked by an existing device (spec §7).
@@ -256,7 +259,7 @@ public static class AuthEndpoints
             return true;
         }, ct);
         var pendingToken = await sessions.IssueAsync(accountId, pendingId, Scopes.PendingDevice, ct);
-        return Results.Ok(new LoginPendingResponse(pendingToken, B64.Encode(accountId), B64.Encode(pendingId)));
+        return Padded.Ok(new LoginPendingResponse(pendingToken, B64.Encode(accountId), B64.Encode(pendingId)));
     }
 
     private static async Task<IResult> Logout(HttpContext http, Db db, Hub hub, CancellationToken ct)

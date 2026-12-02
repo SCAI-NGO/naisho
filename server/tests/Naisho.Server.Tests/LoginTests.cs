@@ -131,6 +131,37 @@ public sealed class LoginTests(NaishoFactory factory) : IClassFixture<NaishoFact
         Assert.Equal(2, await factory.Db.OpaqueRecords.CountDocumentsAsync(r => r.AccountId == id, cancellationToken: ct));
     }
 
+    /// <summary>Audit L6: a duress login's answer has the length of a normal one, and both slots' finish requests
+    /// can be sent at one size (an ignored <c>pad</c>).</summary>
+    [Fact]
+    public async Task Duress_and_normal_login_answers_have_the_same_size()
+    {
+        var (_, user) = await api.AdminAndUserAsync();
+        var (normal, _) = await api.LoginAsync(user.LoginName, user.Password, user.DeviceId, user.DeviceKey);
+        var (pending, _) = await api.LoginAsync(user.LoginName, user.Password, newDeviceKey: TestApi.NewDeviceKey());
+        var (_, victim) = await api.AdminAndUserAsync();
+        Assert.Equal(HttpStatusCode.NoContent, (await api.SetPasswordAsync(victim, 1, "duress words")).StatusCode);
+        var started = await api.LoginStartAsync(victim.LoginName, "duress words");
+        var finish = OpaqueClient.LoginFinish(started.States[1], "duress words", started.Responses[1])!.Value.Finish;
+        using var client = api.Client();
+        var duress = await client.PostAsync("/api/v1/login/finish", TestApi.Body(new
+        {
+            loginId = started.LoginId, slot = 1, finishLoginRequest = finish, pad = new string('x', 900),
+        }), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, duress.StatusCode);
+        var sizes = new List<int>();
+        foreach (var r in new[] { normal, pending, duress }) sizes.Add((await r.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)).Length);
+        Assert.All(sizes, s => Assert.Equal(2048, s));
+        Assert.True((bool)(await TestApi.Json(duress))["jericho"]!);
+
+        var tooLong = await api.LoginStartAsync(user.LoginName, user.Password);
+        var bad = await client.PostAsync("/api/v1/login/finish", TestApi.Body(new
+        {
+            loginId = tooLong.LoginId, slot = 0, finishLoginRequest = TestApi.B64(TestApi.Random(64)), pad = new string('x', 1025),
+        }), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+    }
+
     [Fact]
     public async Task A_login_state_is_used_once()
     {

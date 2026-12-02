@@ -99,7 +99,7 @@ public sealed class JerichoTests
         var (response, slot) = await api.LoginAsync(victim.LoginName, "the duress words");
         Assert.Equal(1, slot);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("{\"jericho\":true}", await response.Content.ReadAsStringAsync());
+        Assert.True((bool)(await TestApi.Json(response))["jericho"]!);
 
         await AssertNothingNamesAsync(factory, ids);
         Assert.False(File.Exists(blobPath));
