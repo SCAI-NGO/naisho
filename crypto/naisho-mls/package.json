@@ -1,0 +1,9 @@
+{
+  "name": "@naisho/mls-build",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "build": "wasm-pack build --target web --release --out-dir ../../client/packages/crypto/wasm --out-name naisho_mls --no-pack",
+    "test": "cargo test"
+  }
+}
