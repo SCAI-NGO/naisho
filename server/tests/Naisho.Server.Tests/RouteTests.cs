@@ -397,6 +397,28 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
     [InlineData("fe80::1", false)]
     [InlineData("fd00::1", false)]
     [InlineData("::ffff:127.0.0.1", false)]
+    // Audit L8: IPv4 hidden in IPv6.
+    [InlineData("::127.0.0.1", false)]
+    [InlineData("::10.0.0.1", false)]
+    [InlineData("64:ff9b::a00:1", false)]
+    [InlineData("64:ff9b:1::a00:1", false)]
+    [InlineData("2002:a00:1::1", false)]
+    [InlineData("2001:0:4136:e378:8000:63bf:3fff:fdd2", false)]
+    [InlineData("2001:db8::1", false)]
+    [InlineData("100::1", false)]
+    [InlineData("::", false)]
+    [InlineData("192.0.2.1", false)]
     public void Push_targets_must_be_public(string address, bool expected) =>
         Assert.Equal(expected, PushService.IsPublic(IPAddress.Parse(address)));
+
+    [Theory]
+    [InlineData("https://push.example.org/wake/x", true)]
+    [InlineData("https://push.example.org:443/wake/x", true)]
+    [InlineData("https://push.example.org:8443/wake/x", false)]
+    [InlineData("https://push.example.org:22/x", false)]
+    [InlineData("http://push.example.org/x", false)]
+    [InlineData("https://[::127.0.0.1]/x", false)]
+    [InlineData("https://[2002:a00:1::1]/x", false)]
+    public void Push_endpoints_are_https_on_port_443_to_public_hosts(string endpoint, bool valid) =>
+        Assert.Equal(valid, PushService.ValidEndpoint(endpoint) is not null);
 }

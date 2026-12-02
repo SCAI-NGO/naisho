@@ -56,6 +56,8 @@ something open, and the places where it deviates. Each wants either a line in th
    nothing else (no blobs, no pools, no SSK).
 3. **Push registrations live in memory only** (audit H3; spec §5.2): no database holds them, so no dump links a
    device to its routes. The server process can, by design of push. Clients register again after every connect.
+   Push endpoints must be absolute `https` on port 443 without credentials; connections go to public addresses
+   only, checked after DNS, and never to IPv4 hidden in IPv6 (IPv4-mapped or -compatible, NAT64, 6to4, Teredo).
    Push endpoints must be absolute `https` without credentials; connections go to public addresses only, checked
    after DNS (no SSRF into the server's network). Only one wake-up per device per minute, `TTL: 86400`, empty body.
 4. **Blob files** are named by the hex form of the blob id: `{DataPath}/blobs/{first two hex chars}/{hex id}`

@@ -126,6 +126,8 @@ public sealed class PushService(IPushSender sender, TimeProvider time, ILogger<P
         if (endpoint is null || endpoint.Length > 1024) return null;
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)) return null;
         if (uri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment)) return null;
+        // Port 443 only (audit L8): a push server is a web server; other ports are other services.
+        if (uri.Port != 443) return null;
         if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 && IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) && !IsPublic(ip)) return null;
         return uri;
     }
@@ -141,13 +143,21 @@ public sealed class PushService(IPushSender sender, TimeProvider time, ILogger<P
             return !(b[0] == 10 || b[0] == 127 || b[0] == 0 || b[0] >= 224
                 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168)
                 || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && (b[1] & 0xC0) == 64)
-                || (b[0] == 192 && b[1] == 0 && b[2] == 0) || (b[0] == 198 && (b[1] & 0xFE) == 18));
+                || (b[0] == 192 && b[1] == 0 && b[2] == 0) || (b[0] == 198 && (b[1] & 0xFE) == 18)
+                || (b[0] == 192 && b[1] == 0 && b[2] == 2) || (b[0] == 198 && b[1] == 51 && b[2] == 100)
+                || (b[0] == 203 && b[1] == 0 && b[2] == 113) || (b[0] == 192 && b[1] == 88 && b[2] == 99));
         }
         if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast || ip.IsIPv6UniqueLocal) return false;
         var bytes = ip.GetAddressBytes();
-        // 64:ff9b::/96 (NAT64) and 2001:db8::/32 (documentation) lead nowhere public either.
+        // Addresses that carry or reach an IPv4 address the checks above never saw (audit L8): IPv4-compatible
+        // (::a.b.c.d, and anything else under ::/96), NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48),
+        // 6to4 (2002::/16) and Teredo (2001::/32); also 2001:db8::/32 (documentation) and 100::/64 (discard).
+        if (bytes.AsSpan(0, 12).IndexOfAnyExcept((byte)0) < 0) return false;
         if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b) return false;
+        if (bytes[0] == 0x20 && bytes[1] == 0x02) return false;
+        if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) return false;
         if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8) return false;
+        if (bytes[0] == 0x01 && bytes[1] == 0x00 && bytes.AsSpan(2, 6).IndexOfAnyExcept((byte)0) < 0) return false;
         return true;
     }
 }
@@ -168,6 +178,7 @@ public sealed class HttpPushSender : IPushSender, IDisposable
             ConnectTimeout = TimeSpan.FromSeconds(5),
             ConnectCallback = async (context, ct) =>
             {
+                if (context.DnsEndPoint.Port != 443) throw new HttpRequestException("push target port is not 443");
                 var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, ct);
                 var target = addresses.FirstOrDefault(PushService.IsPublic) ?? throw new HttpRequestException("push target is not public");
                 var socket = new Socket(target.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
