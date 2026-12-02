@@ -5,7 +5,7 @@
 // a group under the unanimity rule, a linked second device, an SSK revoke and a duress login. Afterwards both
 // databases and the blob directory are searched for every plaintext the clients handled.
 
-import { randomBytes as nodeRandom } from 'node:crypto';
+import { createHash, randomBytes as nodeRandom } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { decode } from '@msgpack/msgpack';
@@ -24,6 +24,7 @@ interface Person {
   secure: MemorySecureStore;
   dbName: string;
   events: NaishoEvent[];
+  requests: { method: string; path: string; status: number }[];
   loginName: string;
   password: string;
   accountId?: string;
@@ -34,7 +35,7 @@ const run = hex(nodeRandom(4));
 const CANARY = {
   names: [`AdaCanary${run}`, `BobCanary${run}`, `CarolCanary${run}`],
   logins: [`ada-login-canary-${run}`, `bob-login-canary-${run}`, `carol-login-canary-${run}`],
-  texts: [`first secret canary ${run}`, `reply canary ${run}`, `group canary ${run}`, `second device canary ${run}`, `back to the second device ${run}`, `carol's own canary ${run}`],
+  texts: [`first secret canary ${run}`, `reply canary ${run}`, `group canary ${run}`, `second device canary ${run}`, `back to the second device ${run}`, `carol's own canary ${run}`, `wake canary ${run}`],
   files: [`holiday-canary-${run}.bin`, `carols-canary-${run}.txt`],
   group: `Group canary ${run}`,
   passwords: [`pw-ada-${run}`, `pw-bob-${run}`, `pw-carol-${run}`, `duress-carol-${run}`],
@@ -52,12 +53,14 @@ function person(i: number): Person {
   const debug = process.env.NAISHO_IT_DEBUG === '1';
   const t0 = Date.now();
   const log = (...a: unknown[]) => debug && console.log(`[${((Date.now() - t0) / 1000).toFixed(2)}] ${tag}`, ...a);
+  const requests: Person['requests'] = [];
   const n = createNaisho({
     instanceUrl: server.url,
     secureStore: secure,
     dbName,
     fetch: async (u, init) => {
       const r = await fetch(u, init);
+      requests.push({ method: init?.method ?? 'GET', path: new URL(u).pathname, status: r.status });
       log(init?.method ?? 'GET', u.replace(server.url, '').slice(0, 40), r.status);
       return r;
     },
@@ -75,7 +78,7 @@ function person(i: number): Person {
   });
   const events: NaishoEvent[] = [];
   n.on((e) => events.push(e));
-  return { n, secure, dbName, events, loginName: CANARY.logins[i]!, password: CANARY.passwords[i]! };
+  return { n, secure, dbName, events, requests, loginName: CANARY.logins[i]!, password: CANARY.passwords[i]! };
 }
 
 async function trust(a: Person, b: Person): Promise<{ aId: string; bId: string }> {
@@ -195,6 +198,59 @@ describe('crypto core against the real server', () => {
     const m2 = await bob.n.sendText(direct.bob, CANARY.texts[1]!);
     await received(ada, direct.ada, CANARY.texts[1]!);
     await until(async () => (await stateOf(bob, direct.bob, m2.id)) === 'delivered', 'bob sees delivered', 30_000);
+  });
+
+  it('registers push under a private key, wakes by token, and stores no account or device with it', async () => {
+    // The endpoint must be public for the server to take it; this one never resolves, so nothing is sent anywhere
+    // (the server's own tests cover the actual sending against a fake push service).
+    const endpoint = `https://push.naisho.invalid/${run}`;
+    const vapid = await bob.n.vapidPublicKey();
+    expect(vapid).toHaveLength(65);
+    expect(vapid[0]).toBe(4);
+    const p256dh = new Uint8Array([4, ...nodeRandom(64)]);
+    await bob.n.enableNotifications({ kind: 'webpush', endpoint, p256dh, auth: new Uint8Array(nodeRandom(16)) });
+    await ada.n.enableNotifications({ kind: 'webpush', endpoint: `${endpoint}/ada` });
+
+    const regs = mongo.db(server.database).collection('pushRegistrations');
+    const docs = await regs.find().toArray();
+    expect(docs).toHaveLength(2);
+    const bobKey = bob.secure.map.get('push-key')!;
+    const bobToken = createHash('sha256').update(bobKey).digest();
+    const bobDoc = docs.find((d) => d.endpoint === endpoint)!;
+    expect(Buffer.from((bobDoc._id as unknown as Binary).buffer)).toEqual(createHash('sha256').update(bobToken).digest());
+    expect(Object.keys(bobDoc).sort()).toEqual(['_id', 'auth', 'endpoint', 'expiresAt', 'kind', 'p256dh']);
+    // Canary: none of the account, device or session ids appears in any registration.
+    const text = JSON.stringify(docs, (_k, v) => (v instanceof Binary ? Buffer.from(v.buffer).toString('hex') : v));
+    for (const p of [ada, bob]) {
+      for (const id of [p.accountId!, p.deviceId!]) {
+        expect(text).not.toContain(id);
+        expect(text).not.toContain(Buffer.from(fromB64url(id)).toString('hex'));
+      }
+    }
+
+    // The raw endpoints: PUT, wake and DELETE answer 204 (wake whatever the tokens are).
+    const token = (bob.n as unknown as { api: { token: string } }).api.token;
+    const call = (method: string, path: string, body?: unknown) =>
+      fetch(`${server.url}/api/v1/push/${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const spareKey = Buffer.from(nodeRandom(32)).toString('base64url');
+    expect((await call('PUT', spareKey, { kind: 'unifiedpush', endpoint: `${endpoint}/spare` })).status).toBe(204);
+    expect((await call('POST', 'wake', { tokens: [Buffer.from(nodeRandom(32)).toString('base64url'), bobToken.toString('base64url')] })).status).toBe(204);
+    expect((await call('DELETE', spareKey)).status).toBe(204);
+    expect((await call('DELETE', spareKey)).status).toBe(204); // also when nothing is registered
+    expect((await call('PUT', 'not-a-key', { kind: 'webpush', endpoint })).status).toBe(400);
+    expect((await call('PUT', spareKey, { kind: 'webpush', endpoint: 'https://127.0.0.1/x' })).status).toBe(400);
+
+    // Ada learns bob's token inside MLS and wakes him after her message is acked; the server answers 204.
+    await until(() => [...(ada.n as unknown as { ctx: { push: { tokens: Map<string, { token: Uint8Array }> } } }).ctx.push.tokens.values()].some((t) => Buffer.from(t.token).equals(bobToken)), 'ada knows bob’s wake token', 30_000);
+    const before = ada.requests.length;
+    await ada.n.sendText(direct.ada, CANARY.texts[6]!);
+    await received(bob, direct.bob, CANARY.texts[6]!);
+    await until(() => ada.requests.slice(before).some((r) => r.method === 'POST' && r.path === '/api/v1/push/wake' && r.status === 204), 'ada wakes bob', 10_000);
+
+    // Turning notifications off deletes the registration.
+    await bob.n.disableNotifications();
+    expect(await regs.countDocuments({ endpoint })).toBe(0);
+    expect(bob.secure.map.has('push-key')).toBe(false);
   });
 
   it('sends a multi-megabyte attachment that arrives byte for byte', async () => {
