@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package org.scaingo.naisho;
 
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -12,6 +15,7 @@ import android.os.PersistableBundle;
 import android.webkit.CookieManager;
 import android.webkit.WebStorage;
 import android.webkit.WebView;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -81,6 +85,41 @@ public class NaishoNativePlugin extends Plugin {
         // another app.)
         handler.removeCallbacks(clearClip);
         clearOurClip();
+    }
+
+    /**
+     * "Open with": shows the apps that can view this one decrypted file (ACTION_VIEW) and grants the chosen one read
+     * access to it alone, through the FileProvider. Only files inside cache/naisho-open/ are accepted.
+     */
+    @PluginMethod
+    public void openWith(PluginCall call) {
+        String path = call.getString("path");
+        String mime = call.getString("mime", "application/octet-stream");
+        if (path == null || mime == null || !mime.matches("[a-zA-Z]+/[a-zA-Z0-9.+-]{1,100}")) {
+            call.reject("bad arguments");
+            return;
+        }
+        try {
+            File cache = getContext().getCacheDir();
+            File root = new File(cache, "naisho-open").getCanonicalFile();
+            File file = new File(cache, path).getCanonicalFile();
+            if (!file.getPath().startsWith(root.getPath() + File.separator) || !file.isFile()) {
+                call.reject("bad path");
+                return;
+            }
+            Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", file);
+            Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setDataAndType(uri, mime);
+            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(view, "Open with");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            getActivity().startActivity(chooser);
+            call.resolve();
+        } catch (ActivityNotFoundException e) {
+            call.reject("no app");
+        } catch (Exception e) {
+            call.reject("open failed");
+        }
     }
 
     /**

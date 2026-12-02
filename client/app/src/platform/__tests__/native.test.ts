@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CLIPBOARD_TTL_MS, copyText } from '../native';
+import { CLIPBOARD_TTL_MS, copyText, openableName, openWithOs } from '../native';
 
 function fakeClipboard(initial = '') {
   let value = initial;
@@ -18,6 +18,28 @@ function fakeClipboard(initial = '') {
   Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
   return clipboard;
 }
+
+describe('opening attachments', () => {
+  it('renames types that could run or render active content to .bin', () => {
+    for (const n of ['page.html', 'page.HTM', 'x.xhtml', 'logo.svg', 'app.apk', 'a.js', 'tool.jar', 'setup.exe', 'run.bat', 'go.sh', 'x.html.', 'x.html  '])
+      expect(openableName(n).renamed, n).toBe(true);
+    expect(openableName('page.html').name).toBe('page.html.bin');
+    expect(openableName('minutes.pdf')).toEqual({ name: 'minutes.pdf', renamed: false });
+    expect(openableName('../../etc/passwd').name).not.toContain('/');
+    expect(openableName('.htaccess').name).toBe('htaccess');
+  });
+
+  it('downloads active types in the browser only as .bin', async () => {
+    const clicked: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push(this.download);
+    });
+    await openWithOs('blob:x', 'invoice.html', 'text/html');
+    await openWithOs('blob:y', 'minutes.pdf', 'application/pdf');
+    expect(clicked).toEqual(['invoice.html.bin', 'minutes.pdf']);
+    click.mockRestore();
+  });
+});
 
 describe('copying codes (browser fallback)', () => {
   afterEach(() => vi.useRealTimers());

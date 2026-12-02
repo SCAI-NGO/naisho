@@ -12,7 +12,7 @@ import { EmptyState } from '../components/Ornaments';
 import { Button, formatBytes, formatTime, PRIVATE_INPUT, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
 import { DOCUMENT_HINT, imageName, isImageFile, prepareImage } from '../media/image';
-import { openWithOs } from '../platform/native';
+import { openableName, openWithOs } from '../platform/native';
 import { CameraCapture } from '../components/Camera';
 
 const MAX_TEXT_BYTES = 64 * 1024;
@@ -177,6 +177,7 @@ function AttachmentView({ message }: { message: ChatMessage }) {
   const a = message.attachment!;
   const [progress, setProgress] = useState<number | null>(null);
   const [viewing, setViewing] = useState<{ url: string; name: string } | null>(null);
+  const [confirmActive, setConfirmActive] = useState(false);
 
   useEffect(() => () => void (viewing?.url.startsWith('blob:') && URL.revokeObjectURL(viewing.url)), [viewing]);
 
@@ -203,7 +204,10 @@ function AttachmentView({ message }: { message: ChatMessage }) {
       </div>
     );
 
-  const open = async () => {
+  // Files another app could run or render as a web page are opened only as raw data, and only after a warning.
+  const active = !a.isImage && openableName(a.name).renamed;
+  const open = async (confirmed = false) => {
+    if (active && !confirmed) return setConfirmActive(true);
     setProgress(0);
     try {
       const file = await naisho.openAttachment(message.id, setProgress);
@@ -222,11 +226,11 @@ function AttachmentView({ message }: { message: ChatMessage }) {
   return (
     <div className="mb-1">
       {a.isImage ? (
-        <button type="button" onClick={open} className="block overflow-hidden rounded-md border border-sinew" aria-label={`Open image ${a.name}`}>
+        <button type="button" onClick={() => void open()} className="block overflow-hidden rounded-md border border-sinew" aria-label={`Open image ${a.name}`}>
           {thumbnail ? <img src={thumbnail} alt="" className="max-h-64 w-full object-cover" /> : <span className="block px-6 py-8 text-sm text-bone-dim">Image · {formatBytes(a.size)}</span>}
         </button>
       ) : (
-        <button type="button" onClick={open} className="flex w-full items-center gap-3 rounded-md border border-sinew bg-oil/40 px-3 py-2.5 text-left">
+        <button type="button" onClick={() => void open()} className="flex w-full items-center gap-3 rounded-md border border-sinew bg-oil/40 px-3 py-2.5 text-left">
           <svg viewBox="0 0 24 24" className="h-7 w-7 shrink-0 text-flesh" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
             <path d="M6 3h8l4 4v14H6z M14 3v4h4" />
           </svg>
@@ -237,6 +241,22 @@ function AttachmentView({ message }: { message: ChatMessage }) {
         </button>
       )}
       {progress !== null && <progress className="mt-1 h-1 w-full accent-verdigris" value={progress} max={1} aria-label="Decrypting" />}
+      {confirmActive && (
+        <ConfirmDialog
+          title="Open this file as raw data?"
+          confirmLabel="Open as .bin"
+          onCancel={() => setConfirmActive(false)}
+          onConfirm={() => {
+            setConfirmActive(false);
+            void open(true);
+          }}
+        >
+          <p className="text-bone-dim">
+            Files of this type can run code or show web pages in the app that opens them. It is handed over as{' '}
+            <span className="break-all font-mono text-bone">{openableName(a.name).name}</span>, which apps treat as plain data.
+          </p>
+        </ConfirmDialog>
+      )}
       {viewing && (
         <Dialog title={viewing.name} onClose={() => setViewing(null)}>
           <img src={viewing.url} alt="" className="max-h-[70vh] w-full rounded-md object-contain" />

@@ -11,6 +11,8 @@ export const isNative = (): boolean => Capacitor.isNativePlatform();
 interface NaishoNativePlugin {
   wipeWebData(): Promise<void>;
   copySensitive(options: { text: string }): Promise<void>;
+  /** `path` relative to the app's cache directory, inside naisho-open/. */
+  openWith(options: { path: string; mime: string }): Promise<void>;
 }
 const NaishoNative = registerPlugin<NaishoNativePlugin>('NaishoNative');
 
@@ -34,11 +36,12 @@ export async function wipeWebViewData(): Promise<void> {
 // as the user comes back to Naisho (and at every start).
 
 const OPEN_DIR = 'naisho-open';
+/** Written in pieces, so a large file never exists as one base64 string in memory. A multiple of 3 bytes. */
+const WRITE_CHUNK = 3 * 256 * 1024;
 
-async function blobToBase64(blob: Blob): Promise<string> {
-  const buf = new Uint8Array(await blob.arrayBuffer());
+function toBase64(bytes: Uint8Array): string {
   let s = '';
-  for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
 
@@ -46,6 +49,19 @@ function safeName(name: string): string {
   const cleaned = name.replace(/[^\p{L}\p{N}._ -]/gu, '_').replace(/^\.+/, '').slice(0, 120);
   return cleaned || 'file';
 }
+
+// Types another app could run or render as active content (a web page, a script, an installer). Such files are
+// handed over as opaque .bin data, never under their own type.
+const ACTIVE_EXTENSION =
+  /\.(html?|xhtml|xht|shtml|mht|mhtml|svgz?|xml|xsl|xslt|js|mjs|cjs|jsx|ts|wasm|jar|apk|apks|aab|xapk|dex|so|exe|com|scr|msi|msix|dll|bat|cmd|ps1|psm1|vbs|vbe|wsf|wsh|hta|lnk|reg|sh|bash|zsh|csh|ksh|command|py|pyc|pl|rb|php|cgi|app|dmg|pkg|deb|rpm|appimage|desktop|url|webloc|swf|jnlp|chm|inf|scf|cpl|gadget|crx|xpi|appx|ipa)$/i;
+
+/** The name a file is opened under: safe characters only, and active types renamed to .bin. */
+export function openableName(name: string): { name: string; renamed: boolean } {
+  const safe = safeName(name.trim().replace(/[.\s]+$/, ''));
+  return ACTIVE_EXTENSION.test(safe) ? { name: `${safe}.bin`, renamed: true } : { name: safe, renamed: false };
+}
+
+const MIME = /^[a-z]+\/[a-z0-9.+-]{1,100}$/i;
 
 export async function purgeOpenedFiles(): Promise<void> {
   if (!isNative()) return;
@@ -57,26 +73,31 @@ export async function purgeOpenedFiles(): Promise<void> {
   }
 }
 
+/**
+ * Hands a decrypted file to another app ("Open with", ACTION_VIEW with a read-only grant for that one file), or
+ * downloads it in the browser. Active types go out as application/octet-stream under a .bin name.
+ */
 export async function openWithOs(url: string, name: string, mime: string): Promise<void> {
+  const target = openableName(name);
+  const type = target.renamed || !MIME.test(mime) ? 'application/octet-stream' : mime.toLowerCase();
   if (!isNative()) {
     const a = document.createElement('a');
     a.href = url;
-    a.download = name;
+    a.download = target.name;
     a.rel = 'noopener';
     a.click();
     return;
   }
   const { Filesystem, Directory } = await import('@capacitor/filesystem');
-  const { Share } = await import('@capacitor/share');
   const blob = await (await fetch(url)).blob();
-  const path = `${OPEN_DIR}/${crypto.randomUUID()}/${safeName(name)}`;
-  const written = await Filesystem.writeFile({
-    path,
-    directory: Directory.Cache,
-    data: await blobToBase64(blob.type ? blob : new Blob([blob], { type: mime })),
-    recursive: true,
-  });
-  await Share.share({ files: [written.uri], dialogTitle: 'Open with…' });
+  const path = `${OPEN_DIR}/${crypto.randomUUID()}/${target.name}`;
+  for (let at = 0; at < blob.size || at === 0; at += WRITE_CHUNK) {
+    const data = toBase64(new Uint8Array(await blob.slice(at, at + WRITE_CHUNK).arrayBuffer()));
+    if (at === 0) await Filesystem.writeFile({ path, directory: Directory.Cache, data, recursive: true });
+    else await Filesystem.appendFile({ path, directory: Directory.Cache, data });
+    if (blob.size === 0) break;
+  }
+  await NaishoNative.openWith({ path, mime: type });
 }
 
 export function onResume(run: () => void): () => void {

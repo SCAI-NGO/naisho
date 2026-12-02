@@ -11,5 +11,3 @@ project(':capacitor-app').projectDir = new File('../../../node_modules/.pnpm/@ca
 include ':capacitor-filesystem'
 project(':capacitor-filesystem').projectDir = new File('../../../node_modules/.pnpm/@capacitor+filesystem@7.1.9_@capacitor+core@7.6.11/node_modules/@capacitor/filesystem/android')
 
-include ':capacitor-share'
-project(':capacitor-share').projectDir = new File('../../../node_modules/.pnpm/@capacitor+share@7.0.4_@capacitor+core@7.6.11/node_modules/@capacitor/share/android')
