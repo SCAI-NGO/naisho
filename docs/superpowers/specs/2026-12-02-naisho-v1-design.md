@@ -181,8 +181,10 @@ Server → client:
 | `{ t: "ok" }` | auth accepted; also carries `retention: { messagesDays, attachmentsDays }` |
 | `{ t: "msg", r, s, k, b, at }` | message `s` on route `r` |
 | `{ t: "ack", id, s }` / `{ t: "nack", id, e }` | publish result; `e ∈ { epoch-closed, too-large, rate-limited, bad-request }` |
-| `{ t: "revoked", w }` | SSK wrap `w` was deleted |
+| `{ t: "revoked", w }` | SSK wrap `w` was deleted. A hint only: the client drops the sender's key and history only after `GET /ssk/{w}` answers `404` |
 | `{ t: "pong" }` | |
+
+Clients clamp the announced retention to 1–365 days. A pushed message whose `s` jumps past `cursor + 1` (with a cursor already set) makes the client fetch the gap over HTTP first; the pushed message is processed only if the route really holds it, so one inflated seq cannot skip messages. A login answer naming this device pending never deletes local data; the old database goes only when a new device link completes (audit L1).
 
 HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
 

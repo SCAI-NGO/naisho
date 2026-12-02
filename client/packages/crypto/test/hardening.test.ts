@@ -5,7 +5,7 @@
 import { encode } from '@msgpack/msgpack';
 import { describe, expect, it } from 'vitest';
 import { seal } from '../src/aead.js';
-import { b64url, equal as equalBytes, hex, utf8 } from '../src/bytes.js';
+import { b64url, equal as equalBytes, fromB64url, hex, utf8 } from '../src/bytes.js';
 import { decodeLinkCode, linkCommitment, linkKeys } from '../src/link.js';
 import { decodePayload, encodePayload } from '../src/messages.js';
 import { openPoolEntry, sealPoolEntry } from '../src/pool.js';
@@ -13,7 +13,7 @@ import { timing } from '../src/naisho.js';
 import { sskWrapId } from '../src/ssk.js';
 import { na, randomBytes } from '../src/sodium.js';
 import { FakeServer } from './fake-server.js';
-import { device, linkDevice, registered, sleep, trust, until } from './helpers.js';
+import { device, indexedDbNames, linkDevice, registered, sleep, trust, until } from './helpers.js';
 
 // biome-ignore lint: tests reach into internals on purpose
 type Any = any;
@@ -497,5 +497,60 @@ describe('M7: a lost commit ack does not strand a device', () => {
       }
     }, 'a2 sends again', 20_000);
     await until(async () => (await c.n.messages(chatId)).find((x) => x.text === 'back in sync'), 'carol reads a2');
+  });
+});
+
+describe('L1: a hostile server cannot destroy local data', () => {
+  async function pair() {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await b.n.openDirectChat(t.aId);
+    const m = await b.n.sendText(chat, 'keep me');
+    const aChat = `d:${t.bId}`;
+    await until(async () => (await a.n.messages(aChat)).find((x) => x.id === m.id && x.text === 'keep me'), 'alice has it');
+    return { server, a, b, t, chat, aChat, m };
+  }
+
+  it('treats a revoked frame as a hint and keeps history while the wrap exists', async () => {
+    const { server, a, aChat, m } = await pair();
+    const A = a.n as Any;
+    for (const w of A.ctx.theirWraps.keys()) for (const sock of server.sockets) if (sock.watched.has(w)) sock.deliver({ t: 'revoked', w: fromB64url(w) });
+    await sleep(300);
+    expect((await a.n.messages(aChat)).find((x) => x.id === m.id)).toMatchObject({ text: 'keep me' });
+  });
+
+  it('keeps the local database when the server claims this device needs linking', async () => {
+    const { server, a, aChat, m } = await pair();
+    const deviceId = (a.n as Any).ctx.deviceId;
+    await a.n.logout();
+    server.devices.get(deviceId)!.pending = true;
+    expect(await a.n.login('login-alice', 'pw-alice')).toEqual({ kind: 'link-required' });
+    expect(await indexedDbNames()).toContain(a.dbName);
+    server.devices.get(deviceId)!.pending = false;
+    expect((await a.n.login('login-alice', 'pw-alice')).kind).toBe('ok');
+    expect((await a.n.messages(aChat)).find((x) => x.id === m.id)?.text).toBe('keep me');
+  });
+
+  it('clamps the retention the server announces', async () => {
+    const { server, a } = await pair();
+    server.settings.messageRetentionDays = 100_000;
+    server.settings.attachmentRetentionDays = 0;
+    server.dropConnections();
+    await until(() => (a.n as Any).ctx.retention.messagesDays === 365, 'clamped high');
+    expect((a.n as Any).ctx.retention.attachmentsDays).toBe(1);
+  });
+
+  it('does not let one inflated seq skip messages', async () => {
+    const { server, b, t, chat, aChat, a } = await pair();
+    const A = a.n as Any;
+    const g = A.directGroup(A.ctx, t.bId);
+    const r = b64url(g.route);
+    const head = server.routes.get(r)!.seq;
+    for (const sock of server.sockets) if (sock.routes.has(r)) sock.deliver({ t: 'msg', r: fromB64url(r), s: head + 1000, k: 'app', b: randomBytes(600), at: Date.now() });
+    await sleep(300);
+    const next = await b.n.sendText(chat, 'the next one');
+    await until(async () => (await a.n.messages(aChat)).find((x) => x.id === next.id), 'alice still gets it');
   });
 });

@@ -52,6 +52,7 @@ const VOTE_BUDGET = 5;
 const VOTE_WINDOW_MS = 10 * 60_000;
 const PROPOSAL_TIMEOUT_MS = 2 * 60_000;
 const RESYNC_INTERVAL_MS = 10 * 60_000;
+const MAX_RETENTION_DAYS = 365;
 const TRANSPORT_CHUNK = 1 << 20;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
@@ -381,12 +382,8 @@ class NaishoClient implements Naisho {
       return { kind: 'ok', session: { accountId: res.accountId, deviceId: res.deviceId, isAdmin: !!res.isAdmin } };
     }
     if (res.session && res.pendingDeviceId && res.accountId) {
-      if (deviceId) {
-        // This device was removed from the account: its old local data can never open again.
-        await Store.destroy(this.dbName);
-        await this.secure.remove('device-id');
-        await this.secure.set('device-secret', randomBytes(32));
-      }
+      // The server says this device is not (or no longer) active. That could be a lie, so nothing is deleted here:
+      // the old local data is replaced only when the user completes a new device link (audit L1).
       this.pendingLink = { token: res.session, accountId: res.accountId, pendingDeviceId: res.pendingDeviceId, exportKey: hit!.exportKey };
       return { kind: 'link-required' };
     }
@@ -491,9 +488,12 @@ class NaishoClient implements Naisho {
         void this.run(() => this.onRevoked(c, w)).catch(() => undefined);
       },
       onConnection: (online, retention) => {
-        if (retention && retention.messagesDays > 0 && retention.attachmentsDays > 0) {
-          const changed = retention.messagesDays !== c.retention.messagesDays;
-          c.retention = retention;
+        if (retention && Number.isFinite(retention.messagesDays) && Number.isFinite(retention.attachmentsDays)) {
+          // Clamped, so a hostile server can neither purge everything at once (0) nor keep history forever.
+          const clamp = (d: number) => Math.min(MAX_RETENTION_DAYS, Math.max(1, Math.floor(d)));
+          const next = { messagesDays: clamp(retention.messagesDays), attachmentsDays: clamp(retention.attachmentsDays) };
+          const changed = next.messagesDays !== c.retention.messagesDays;
+          c.retention = next;
           if (changed) void this.run(() => this.purge(c)).catch(() => undefined);
         }
         this.emit({ type: 'connection', online });
@@ -576,8 +576,37 @@ class NaishoClient implements Naisho {
 
   private async onRouteMessage(c: Ctx, r: string, s: number, k: string, b: Bytes): Promise<void> {
     if (c.closed) return;
+    const t0 = c.routes.get(r);
+    const cur = this.cursorOf(c, r);
+    if (!t0 || s <= cur) return;
+    if (t0.type !== 'link' && cur > 0 && s > cur + 1) {
+      // A gap: fetch it over HTTP and process it first. The pushed message counts only if the route really holds
+      // it, so one inflated seq cannot move the cursor past messages we never saw (audit L1). (A new head after
+      // expiry also jumps; then the gap is simply empty.)
+      let seen = false;
+      let after = cur;
+      pages: for (;;) {
+        const page = await this.api.getRoute(fromB64url(r), after);
+        if (!page.length) break;
+        for (const m of page) {
+          if (m.s > s) break pages;
+          if (m.s === s) {
+            seen = true;
+            break pages;
+          }
+          if (c.routes.get(r) && m.s > this.cursorOf(c, r)) await this.processRouteMessage(c, r, m.s, m.k, m.b);
+          after = m.s;
+        }
+      }
+      if (!seen) return;
+      if (!c.routes.get(r) || s <= this.cursorOf(c, r)) return;
+    }
+    await this.processRouteMessage(c, r, s, k, b);
+  }
+
+  private async processRouteMessage(c: Ctx, r: string, s: number, k: string, b: Bytes): Promise<void> {
     const t = c.routes.get(r);
-    if (!t || s <= this.cursorOf(c, r)) return;
+    if (!t) return;
     switch (t.type) {
       case 'group': {
         const g = c.groups.get(t.gid);
@@ -659,6 +688,12 @@ class NaishoClient implements Naisho {
   private async onRevoked(c: Ctx, w: string): Promise<void> {
     const cid = c.theirWraps.get(w);
     if (!cid) return;
+    // A `revoked` frame is only a hint (the server could forge one to destroy history): the wrap must really be gone.
+    try {
+      if (await this.api.getSsk(fromB64url(w))) return;
+    } catch {
+      return; // cannot tell now; the next session start checks again
+    }
     this.dropSsks(c, cid);
     // The sender revoked our access to their history: drop what we stored under their key.
     const gone = (await c.store.allMessages()).filter((m) => (m as MessageRecord).sender === cid && (m as MessageRecord).body);
@@ -2147,6 +2182,8 @@ class NaishoClient implements Naisho {
           if (!l || !listed(l, deviceId, mls.signaturePublicKey()) || (prev && l.version <= prev.version)) fail('link-bad-data');
           t.account.deviceList = (list as Bytes).slice();
 
+          // Only now, with a working link, does the old local database of this device (if any) go.
+          await Store.destroy(self.dbName);
           await self.secure.set('device-id', utf8(deviceId));
           await self.startSession(pending!.token, t.mk, t.accountId, deviceId, {
             account: t.account,
