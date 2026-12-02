@@ -185,7 +185,7 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> LoginFinish(LoginFinishRequest body, HttpContext http, Db db, Sessions sessions,
-        AccountWiper wiper, ReauthTokens reauthTokens, TimeProvider time)
+        AccountWiper wiper, ReauthTokens reauthTokens, Hub hub, TimeProvider time)
     {
         // Not the request's token: once the login state is consumed, a client that hangs up must not be able to stop
         // what follows halfway, least of all a Jericho (audit H1).
@@ -242,14 +242,17 @@ public static class AuthEndpoints
         // A device this account does not know (yet): it may only be linked by an existing device (spec §7).
         if (devicePublicKey is null) return Err.Bad("device-public-key-required");
         var pendingId = Hashing.Random(IdLength);
+        var evicted = new List<byte[]>();
         await db.InTransactionAsync(async (tx, c) =>
         {
+            evicted.Clear();
             var pending = await db.Devices.Find(tx, d => d.AccountId == accountId && !d.Active).SortByDescending(d => d.CreatedAt).ToListAsync(c);
             foreach (var old in pending.Skip(MaxPendingDevices - 1))
             {
                 await db.Devices.DeleteOneAsync(tx, d => d.Id == old.Id, cancellationToken: c);
                 await db.Wraps.DeleteOneAsync(tx, w => w.Id == old.Id, cancellationToken: c);
                 await db.Sessions.DeleteManyAsync(tx, s => s.DeviceId == old.Id, cancellationToken: c);
+                evicted.Add(old.Id);
             }
             await db.Devices.InsertOneAsync(tx, new DeviceDoc
             {
@@ -258,6 +261,7 @@ public static class AuthEndpoints
             }, cancellationToken: c);
             return true;
         }, ct);
+        foreach (var id in evicted) hub.CloseDevice(id);
         var pendingToken = await sessions.IssueAsync(accountId, pendingId, Scopes.PendingDevice, ct);
         return Padded.Ok(new LoginPendingResponse(pendingToken, B64.Encode(accountId), B64.Encode(pendingId)));
     }

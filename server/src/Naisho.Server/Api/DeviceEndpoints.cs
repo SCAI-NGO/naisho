@@ -66,7 +66,7 @@ public static class DeviceEndpoints
                     Builders<DeviceDoc>.Update.Set(d => d.Active, true).Unset(d => d.PendingExpiresAt), cancellationToken: c);
                 await db.Wraps.UpdateOneAsync(tx, w => w.Id == id, Builders<WrapDoc>.Update.Unset(w => w.PendingExpiresAt), cancellationToken: c);
                 await db.Sessions.UpdateManyAsync(tx, s => s.DeviceId == id && s.AccountId == accountId && s.Scope == Scopes.PendingDevice,
-                    Builders<SessionDoc>.Update.Set(s => s.Scope, Scopes.Full).Set(s => s.ExpiresAt, now + Sessions.Lifetime), cancellationToken: c);
+                    Builders<SessionDoc>.Update.Set(s => s.Scope, Scopes.Full).Set(s => s.ExpiresAt, now + Sessions.Lifetime).Unset(s => s.HardExpiresAt), cancellationToken: c);
                 return true;
             }, ct);
         }

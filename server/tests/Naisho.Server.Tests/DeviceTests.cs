@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 using System.Net;
 using System.Text.Json.Nodes;
+using MongoDB.Driver;
 using Naisho.Server.Tests.Support;
 
 namespace Naisho.Server.Tests;
@@ -82,6 +83,36 @@ public sealed class DeviceTests(NaishoFactory factory) : IClassFixture<NaishoFac
         // The removed device is a stranger now: its login gets a pending session at most.
         var (login, _) = await api.LoginAsync(user.LoginName, user.Password, pendingId, key, newDeviceKey: TestApi.NewDeviceKey());
         Assert.NotNull((await TestApi.Json(login))["pendingDeviceId"]);
+    }
+
+    /// <summary>Audit M3: a pending session ends with its pending device (TTL, password change, the pending limit),
+    /// and never outlives the device's hour however busy it is.</summary>
+    [Fact]
+    public async Task A_pending_session_ends_with_its_device_and_at_its_hard_end()
+    {
+        var (_, user) = await api.AdminAndUserAsync();
+        var (pendingSession, pendingId, _) = await NewDeviceAsync(user);
+        using var newcomer = api.Client(pendingSession);
+        var route = TestApi.B64(TestApi.Random(32));
+        Assert.Equal(HttpStatusCode.OK, (await newcomer.GetAsync($"/api/v1/routes/{route}")).StatusCode);
+        // What the TTL monitor does after an hour.
+        var id = Server.B64.Exact(pendingId, 16)!;
+        await factory.Db.Devices.DeleteOneAsync(d => d.Id == id);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await newcomer.GetAsync($"/api/v1/routes/{route}")).StatusCode);
+
+        // A second pending session: sliding never takes it past its hard end.
+        var (second, _, _) = await NewDeviceAsync(user);
+        var hash = System.Security.Cryptography.SHA256.HashData(Server.B64.Exact(second, 32)!);
+        var hardEnd = DateTime.UtcNow.AddMinutes(1);
+        await factory.Db.Sessions.UpdateOneAsync(s => s.Id == hash, MongoDB.Driver.Builders<Data.SessionDoc>.Update
+            .Set(s => s.HardExpiresAt, hardEnd).Set(s => s.ExpiresAt, DateTime.UtcNow.AddSeconds(30)));
+        using var busy = api.Client(second);
+        Assert.Equal(HttpStatusCode.OK, (await busy.GetAsync($"/api/v1/routes/{route}")).StatusCode);
+        var stored = await factory.Db.Sessions.Find(s => s.Id == hash).FirstAsync();
+        Assert.True(stored.ExpiresAt <= hardEnd.AddMilliseconds(1));
+        await factory.Db.Sessions.UpdateOneAsync(s => s.Id == hash, MongoDB.Driver.Builders<Data.SessionDoc>.Update
+            .Set(s => s.HardExpiresAt, DateTime.UtcNow.AddSeconds(-1)));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await busy.GetAsync($"/api/v1/routes/{route}")).StatusCode);
     }
 
     [Fact]

@@ -114,7 +114,7 @@ Login names are normalised to Unicode NFC and lower-cased (invariant culture) be
 
 ### 4.3 Sessions
 
-Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `deviceId`, scope, `expiresAt` (12 h, sliding on use; `pending-device` sessions 1 h, sliding). `Authorization: Bearer …`. The WebSocket passes it as the first frame (never in the URL). `POST /api/v1/logout` deletes it.
+Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `deviceId`, scope, `expiresAt` (12 h, sliding on use; `pending-device` sessions 1 h, sliding but never past a hard end 1 h after issue). Every use also checks that the session's device still exists (active for a full session, pending for a pending one): a device removed by its TTL, a password change, the pending limit or `DELETE /devices` takes its sessions with it (audit M3). `Authorization: Bearer …`. The WebSocket passes it as the first frame (never in the URL). `POST /api/v1/logout` deletes it.
 
 ### 4.4 Password and duress password
 

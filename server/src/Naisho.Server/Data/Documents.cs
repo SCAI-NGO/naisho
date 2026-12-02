@@ -45,6 +45,8 @@ public sealed class SessionDoc
     public byte[] DeviceId { get; set; } = [];
     public string Scope { get; set; } = Scopes.Full;
     public DateTime ExpiresAt { get; set; }
+    /// <summary>A pending-device session's end, which sliding never passes.</summary>
+    [BsonIgnoreIfNull] public DateTime? HardExpiresAt { get; set; }
 }
 
 public sealed class InviteDoc
