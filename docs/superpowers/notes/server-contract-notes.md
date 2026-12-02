@@ -1,0 +1,116 @@
+# Server: contract notes
+
+Choices the server workstream made where the spec (`docs/superpowers/specs/2026-12-02-naisho-v1-design.md`) leaves
+something open, and the places where it deviates. Each wants either a line in the spec or a change here.
+
+## Wire details the spec leaves open
+
+- **Errors.** Every 4xx carries `{ "error": "<code>" }` and nothing that names an account, device or route. Codes:
+  `bad-request`, `unauthorised` (401), `forbidden`, `not-found`, `rate-limited` (429), `too-large` (413),
+  `invalid-code`, `invalid-login-name`, `login-name-taken` (409), `instance-full`, `registration-expired` (410),
+  `rewraps-required`, `device-public-key-required`, `epoch-closed` (409), `no-wrap` (409), `too-many-devices`,
+  `unknown-device`, `pool-full` (409), `quota`, `chunk-length`, `incomplete` (409), `complete` (409),
+  `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`.
+- **Login signature.** `deviceSignature = Ed25519(deviceKey, UTF-8("naisho/v1/login") ‖ loginIdBytes)`, where
+  `loginIdBytes` are the 16 raw bytes of `loginId` (not its base64url text).
+- **Login finish answers.** Known device: `{ session, accountId, deviceId, wrappedMk, isAdmin }`. New device:
+  `{ session, accountId, pendingDeviceId }` (no `deviceId`, no `wrappedMk`). Duress: `{ jericho: true }`.
+  A `deviceId` naming an active device of the account with a missing or wrong signature is a generic 401, not a
+  silent downgrade to a pending device. A new device must send `devicePublicKey` (else 400).
+- **Login names** are normalised to Unicode NFC and lower-cased (invariant culture) before hashing; 1–64 characters,
+  no control characters. The server does not trim.
+- **Ids and sizes.** `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId`: 16 bytes. Routes, pool ids,
+  SSK wrap ids, blob ids: 32 bytes. Wrapped MKs: 48–1024 bytes. SSK wraps: 1–256 bytes. KeyPackages: ≤ 8 KiB,
+  ≤ 50 per upload, ≤ 200 consumable per device and pool. All base64url without padding, canonical (one spelling
+  per value).
+- **`GET /api/v1/devices`** → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]`, own account only.
+- **SSK wraps.** `PUT /api/v1/ssk/{wrapId}` body `{ wrap }`; `GET` answers `{ wrap }` (404 when absent).
+- **Routes over HTTP.** `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]`, `at` in Unix milliseconds (also in
+  the `msg` frame). A body over 256 KiB → 413; `epoch-closed` → 409.
+- **WebSocket frames.** Maps with string keys; ids and bodies are MessagePack `bin`, `after`/`s`/`at` integers.
+  A `pub`'s `id` may be an integer or a string of ≤ 64 bytes and is echoed unchanged in `ack`/`nack`. A frame
+  with an unknown key, a wrong type or a bad size gets `{ t: "nack", e: "bad-request" }` (with `id` when one was
+  readable). `routes` in `sub` is an array of `{ r, after }`; in `unsub`, an array of `bin`. Text frames, frames
+  over 256 KiB + 4 KiB, or anything but `auth` as the first frame (within 10 s) close the socket. A `ping` also
+  keeps the session alive (checked and slid every 5 minutes); a socket closes when its session ends (logout,
+  device removal, disabled account, Jericho). At most 5000 subscribed routes and 5000 watched wraps per socket.
+  A client that does not read its frames (1024 queued) is disconnected.
+- **Kinds per route.** `app` and `commit` follow the one-commit rule. A route that carried a `welcome` or `signal`
+  takes no `commit` (→ `bad-request`); `welcome`/`signal` are accepted on any route, also after a commit.
+- **`GET /api/v1/instance`** → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`.
+- **`GET /api/v1/account`** → `{ usageBytes, quotaBytes }` exactly as specified (no `isAdmin`: the login answer has it).
+- **Blobs.** `chunkSize` 1 KiB–1 MiB; every chunk but the last is exactly `chunkSize` bytes, the last exactly the
+  rest (else 400 `chunk-length`). `GET /blobs/{id}` (resume state) is the owner's only; chunk downloads need any
+  full session and a complete blob. A full instance → 403 `instance-full`, a full quota → 403 `quota`, a file over
+  `maxFileBytes` → 413.
+
+## Deviations and decisions to confirm
+
+1. **Pending-device sessions live 1 hour, sliding** (not 12 hours), and a pending device that is not approved
+   within 1 hour disappears with its wrap (TTL). At most 5 pending devices per account (the oldest goes). A password
+   change removes pending devices (their wrap would be under the old export key): they link again.
+2. **Pending scope** may use routes (HTTP and WebSocket: the link channel), `PUT /devices/self/wrap` and `logout`;
+   nothing else (no blobs, no pools, no SSK).
+3. **Push registrations store route tags**, `HMAC(serverKey, route)`, not the routes: the `naisho` database alone
+   (the backed-up one) cannot link a device to its routes. The server process can, by design of push (spec §5.2
+   asks for the route list; C5 says the database holds no account-to-route mapping, so this is the closest fit).
+   Push endpoints must be absolute `https` without credentials; connections go to public addresses only, checked
+   after DNS (no SSRF into the server's network). Only one wake-up per device per minute, `TTL: 86400`, empty body.
+4. **Blob files** are named by the hex form of the blob id: `{DataPath}/blobs/{first two hex chars}/{hex id}`
+   (base64url would put `-`/`_` and mixed case into file names).
+5. **Quota usage is the sum of the account's blob records**, not a counter, so a record removed by the retention
+   TTL frees its bytes at once. Reservations are serialised inside the process: one server process per instance.
+6. **An account may hold at most 64 active devices** (approve refuses more).
+7. **The admin cannot disable or delete its own account** through the admin endpoints (it would lock the instance
+   out); its own Jericho is still available.
+8. **Disabled accounts**: slot-0 logins fail like a wrong password, existing sessions end. A duress (slot-1) login
+   still runs Jericho.
+9. **Removing a device** also removes its KeyPackages.
+10. **Setup token**: in memory only, printed to stdout (not the logger) once per start while no admin exists, as
+    `naisho-invite:<publicUrl>#<secret>`; without `Naisho__PublicUrl` it names `http://localhost:8080` and prints
+    a warning line.
+11. **"Data protection of the setup secret"** (plan Task 5) is read as: the OPAQUE server setup, the login-name salt
+    and the HMAC key live only in `naisho-keys`, which backups leave out. They are not additionally encrypted at
+    rest; that would need a key from outside the database (an env secret) and is a candidate for the audit.
+12. **Rate limits** (memory only, keyed by HMAC of the address or login hash): register 10 per 5 min per address;
+    login 30 per 5 min per address and 10 per 5 min per login name; publish 600 per minute per session; KeyPackage
+    claims 30 per minute per session. IPv6 addresses count per /64. `X-Forwarded-For` (its last entry) only with
+    `Naisho__Proxy__Trusted=true`.
+13. **Logging floor.** The server drops every configured log filter rule and logs at Warning and above only, so
+    `Logging__LogLevel__*` cannot lower it to where ASP.NET logs paths (which carry ids). Exceptions are logged by
+    type only (a MongoDB duplicate-key message quotes the key).
+14. **Body limits.** 64 KiB unless an endpoint declares more (16 KiB for small JSON bodies, 1 MiB for a blob chunk,
+    about 350 KiB for an HTTP route post). Sessions are checked before a body is read, so an unauthenticated body
+    is never parsed.
+15. **Device public keys** are refused when non-canonical or of small order (libsodium's blocklist), on top of
+    libsodium's own checks.
+
+## Running the server tests
+
+```sh
+export NAISHO_TEST_MONGO='mongodb://localhost:27017/?directConnection=true'   # a replica set (transactions)
+dotnet test --solution server/Naisho.slnx
+```
+
+The test project builds the OPAQUE library itself before it builds (`cargo build --release --locked --features
+test-client --target-dir crypto/naisho-opaque/target/test-client`; `cargo` must be on the PATH) and copies it
+beside the tests twice: as `libnaisho_opaque_test.so`, which the tests' OPAQUE client (`Support/OpaqueClient.cs`)
+loads, and as `libnaisho_opaque.so`, which the server under test loads unless `NAISHO_OPAQUE_LIB` names another
+build (CI points it at the production build, which works too: the server role is the same). The `test-client`
+feature adds the client functions to the C ABI; the production build (`cargo build --release`, the Dockerfile) never
+has them. To use prebuilt libraries instead, set `NAISHO_SKIP_CARGO=true` and `NAISHO_OPAQUE_TEST_LIB` (and
+optionally `NAISHO_OPAQUE_LIB`). Each test class gets its own databases (`naisho-test-*`, `naisho-keys-test-*`) and
+data directory, dropped when it is done.
+
+The OPAQUE interop test against `@serenity-kit/opaque`:
+
+```sh
+cargo build --release --locked --manifest-path crypto/naisho-opaque/Cargo.toml
+cd crypto/naisho-opaque/tests && pnpm install --frozen-lockfile --ignore-workspace && node interop.mjs
+```
+
+## For the lead
+
+- `Directory.Build.props` now disables SourceLink: the repository uses SHA-256 object ids, which SourceLink refuses
+  as commit hashes, and the build failed with it on.
+- The CI server job needs `cargo` (it already runs `cargo test`), since the test project builds the test library.
