@@ -32,12 +32,20 @@ interface Person {
 
 const run = hex(nodeRandom(4));
 const CANARY = {
-  names: [`AdaCanary${run}`, `BobCanary${run}`, `CarolCanary${run}`],
-  logins: [`ada-login-canary-${run}`, `bob-login-canary-${run}`, `carol-login-canary-${run}`],
-  texts: [`first secret canary ${run}`, `reply canary ${run}`, `group canary ${run}`, `second device canary ${run}`, `back to the second device ${run}`, `carol's own canary ${run}`],
+  names: [`AdaCanary${run}`, `BobCanary${run}`, `CarolCanary${run}`, `DaveCanary${run}`],
+  logins: [`ada-login-canary-${run}`, `bob-login-canary-${run}`, `carol-login-canary-${run}`, `dave-login-canary-${run}`],
+  texts: [
+    `first secret canary ${run}`,
+    `reply canary ${run}`,
+    `group canary ${run}`,
+    `second device canary ${run}`,
+    `back to the second device ${run}`,
+    `carol's own canary ${run}`,
+    `dave says thanks canary ${run}`,
+  ],
   files: [`holiday-canary-${run}.bin`, `carols-canary-${run}.txt`],
   group: `Group canary ${run}`,
-  passwords: [`pw-ada-${run}`, `pw-bob-${run}`, `pw-carol-${run}`, `duress-carol-${run}`],
+  passwords: [`pw-ada-${run}`, `pw-bob-${run}`, `pw-carol-${run}`, `pw-dave-${run}`, `duress-carol-${run}`],
 };
 const ATTACHMENT_BYTES = 5 * 1024 * 1024 + 12_345;
 
@@ -134,6 +142,7 @@ describe('crypto core against the real server', () => {
   const ada = {} as Person;
   const bob = {} as Person;
   const carol = {} as Person;
+  const dave = {} as Person;
   let bob2: Person;
   let ids: { adaBob: { aId: string; bId: string }; adaCarol: { aId: string; bId: string } };
   let direct: { ada: string; bob: string };
@@ -147,7 +156,7 @@ describe('crypto core against the real server', () => {
   }, 300_000);
 
   afterAll(async () => {
-    for (const p of [ada, bob, carol, bob2]) await p?.n?.logout().catch(() => undefined);
+    for (const p of [ada, bob, carol, dave, bob2]) await p?.n?.logout().catch(() => undefined);
     await mongo?.close();
     await server?.stop();
   });
@@ -180,6 +189,31 @@ describe('crypto core against the real server', () => {
     ids = { adaBob: await trust(ada, bob), adaCarol: await trust(ada, carol) };
     expect((await bob.n.contacts())[0]?.displayName).toBe(CANARY.names[0]);
     expect((await ada.n.contacts()).map((c) => c.displayName).sort()).toEqual([CANARY.names[1], CANARY.names[2]].sort());
+  });
+
+  it('invites and trusts dave in one: scan, register, scan back, compare (additions spec B)', async () => {
+    const invite = await ada.n.admin.createInvite(24, { trust: true });
+    expect(invite.code).toMatch(new RegExp(`^naisho-invite:${server.url}#[A-Za-z0-9_-]{43}![0-9A-Z]+$`));
+    Object.assign(dave, person(3));
+    Object.assign(dave, await dave.n.register(invite.code, dave.loginName, dave.password, CANARY.names[3]!));
+
+    // Dave's screen right after registering: his answer code and the safety code.
+    const answer = (await dave.n.pendingInviteeTrust())!;
+    expect(answer.myCode.text).toMatch(/^naisho-trust:/);
+    expect((await ada.n.admin.invites()).find((i) => i.inviteId === invite.inviteId)?.trust).toBe(true);
+
+    // Ada's ordinary scanner recognises the answer to her invite.
+    const x = await ada.n.startTrustExchange();
+    const seen = await x.acceptTheirCode(answer.myCode.text);
+    expect(seen.safetyCode).toBe(answer.safetyCode);
+    const [ca, cb] = await Promise.all([x.confirm(), answer.confirm()]);
+    expect(ca).toMatchObject({ displayName: CANARY.names[3], state: 'trusted' });
+    expect(cb).toMatchObject({ displayName: CANARY.names[0], state: 'trusted' });
+    expect(await dave.n.pendingInviteeTrust()).toBeNull();
+
+    const chat = await dave.n.openDirectChat(answer.contactId);
+    await dave.n.sendText(chat, CANARY.texts[6]!);
+    await received(ada, `d:${seen.contactId}`, CANARY.texts[6]!);
   });
 
   it('chats 1:1 both ways and marks messages delivered', async () => {
@@ -289,14 +323,14 @@ describe('crypto core against the real server', () => {
   });
 
   it('wipes carol completely with her duress password (Jericho)', async () => {
-    await carol.n.setDuressPassword(carol.password, CANARY.passwords[3]!);
+    await carol.n.setDuressPassword(carol.password, CANARY.passwords[4]!);
     expect(await carol.n.hasDuressPassword()).toBe(true);
     const files = blobFiles();
     const carolHex = carolBlobs.map((b) => hex(fromB64url(b)));
     expect(files.some((f) => carolHex.some((h) => f.endsWith(h)))).toBe(true);
     await carol.n.logout();
 
-    const r = await carol.n.login(carol.loginName, CANARY.passwords[3]!);
+    const r = await carol.n.login(carol.loginName, CANARY.passwords[4]!);
     expect(r.kind).toBe('fresh');
     expect(carol.secure.map.size).toBe(0);
     expect(await indexedDbNames()).not.toContain(carol.dbName);

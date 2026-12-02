@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { MemoryRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
-import { useApp } from './core/app';
+import { useApp, useNaisho } from './core/app';
 import { TabLayout, ToastHost } from './components/Layout';
 import { Spinner } from './components/ui';
 import { onBackButton } from './platform/native';
@@ -11,6 +11,7 @@ import { Chat } from './screens/Chat';
 import { ChatList } from './screens/ChatList';
 import { Contacts, NewGroup } from './screens/Contacts';
 import { Jericho } from './screens/Jericho';
+import { InviteAnswer, InviteeFinish } from './screens/InviteTrust';
 import { FirstRun, LinkThisDevice, Login } from './screens/Onboarding';
 import { LinkDevice, Settings } from './screens/Settings';
 import { Trust } from './screens/Trust';
@@ -29,11 +30,28 @@ function AndroidBack() {
   return null;
 }
 
+/** After joining with an invite that carried trust: "Show this to finish" first (once per start of the app). */
+function InviteeGate() {
+  const naisho = useNaisho();
+  const navigate = useNavigate();
+  const checked = useRef(false);
+  useEffect(() => {
+    if (checked.current) return;
+    checked.current = true;
+    naisho.pendingInviteeTrust().then(
+      (t) => t && navigate('/welcome'),
+      () => undefined,
+    );
+  }, [naisho, navigate]);
+  return null;
+}
+
 function Ready({ initialPath }: { initialPath: string }) {
   // A memory router: no URLs in any history, nothing that survives the app.
   return (
     <MemoryRouter initialEntries={[initialPath]}>
       <AndroidBack />
+      <InviteeGate />
       <ToastHost>
         <Routes>
           <Route element={<TabLayout />}>
@@ -44,6 +62,8 @@ function Ready({ initialPath }: { initialPath: string }) {
           </Route>
           <Route path="chat/:id" element={<Chat />} />
           <Route path="groups/new" element={<NewGroup />} />
+          <Route path="trust/invite/:inviteId" element={<InviteAnswer />} />
+          <Route path="welcome" element={<InviteeFinish />} />
           <Route path="settings/link" element={<LinkDevice />} />
           <Route path="settings/jericho" element={<Jericho />} />
           <Route path="admin" element={<Admin />} />

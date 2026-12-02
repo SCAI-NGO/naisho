@@ -499,6 +499,15 @@ export class FakeServer {
         return { inviteId: inv.inviteId, code, expiresAt: inv.expiresAt };
       }
 
+      case 'DELETE /admin/invites/:': {
+        const s = this.session(token);
+        if (!s.isAdmin) throw new HttpError(403, 'forbidden');
+        const hit = [...this.invites.entries()].find(([, i]) => i.inviteId === arg(2));
+        if (!hit) throw new HttpError(404, 'not-found');
+        this.invites.delete(hit[0]);
+        return undefined;
+      }
+
       case 'GET /admin/invites': {
         const s = this.session(token);
         if (!s.isAdmin) throw new HttpError(403, 'forbidden');

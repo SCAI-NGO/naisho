@@ -19,6 +19,7 @@ import type {
   DeviceInfo,
   DeviceLinkJoin,
   DeviceLinkOffer,
+  InviteeTrust,
   LoginResult,
   Naisho,
   NaishoEvent,
@@ -41,6 +42,35 @@ function randomCode(prefix: string, chars = 40): string {
   const body = Array.from(bytes, (b) => CROCKFORD[b % 32]).join('');
   return prefix + (body.match(/.{1,5}/g) ?? []).join('-');
 }
+
+/** A trust code body that passes the core's invite parser (Crockford base32 with its CRC-32), like a real one. */
+export function trustBody(): string {
+  const payload = new Uint8Array(145);
+  crypto.getRandomValues(payload);
+  payload[0] = 2;
+  let c = 0xffffffff;
+  for (const b of [...new TextEncoder().encode('naisho-trust'), ...payload]) {
+    c ^= b;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  c = (c ^ 0xffffffff) >>> 0;
+  const all = [...payload, c >>> 24, (c >>> 16) & 255, (c >>> 8) & 255, c & 255];
+  let out = '';
+  let acc = 0;
+  let bits = 0;
+  for (const b of all) {
+    acc = ((acc << 8) | b) & 0xffff;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += CROCKFORD[(acc >> bits) & 31];
+    }
+  }
+  if (bits > 0) out += CROCKFORD[(acc << (5 - bits)) & 31];
+  return out;
+}
+
+const safety = () => Array.from({ length: 6 }, () => digits(5)).join(' ');
 
 function digits(n: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => String(b % 10)).join('');
@@ -71,6 +101,7 @@ interface State {
   invites: AdminInvite[];
   accounts: AdminAccount[];
   settings: AdminSettings;
+  inviteeTrust: { contactId: string; code: string; safetyCode: string } | null;
 }
 
 function seed(): State {
@@ -137,6 +168,7 @@ function seed(): State {
       { accountId: '3b77d0e15a6c9f28', createdAt: now - 20 * 24 * HOUR, usageBytes: 41 * MiB, quotaBytes: 1024 * MiB, disabled: false, isAdmin: false, devices: 1 },
       { accountId: 'c0e94a1d27f8b365', createdAt: now - 3 * 24 * HOUR, usageBytes: 0, quotaBytes: 512 * MiB, disabled: true, isAdmin: false, devices: 1 },
     ],
+    inviteeTrust: null,
     settings: {
       messageRetentionDays: 30,
       attachmentRetentionDays: 30,
@@ -212,6 +244,33 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     }, delayMs * 4);
   };
 
+  // One in-person exchange. Mock conventions: a code containing "WRONG" is not the answer to an invitation.
+  const exchange = async (invite?: AdminInvite): Promise<TrustExchange> => {
+    await wait(null, delayMs / 2);
+    let pending: Contact | null = null;
+    return {
+      myCode: { text: randomCode('naisho-trust:', 60), expiresAt: Date.now() + 10 * 60_000 },
+      async acceptTheirCode(text) {
+        await wait(null);
+        if (!/^naisho-trust:/i.test(text.trim())) throw new Error('invalid code');
+        if (invite && /WRONG/i.test(text)) throw codedError('not-invite-answer');
+        const safetyCode = safety();
+        pending = { id: 'c-' + digits(8), displayName: invite ? 'Bea' : 'New contact', safetyCode, trustedAt: 0, state: 'pending' };
+        return { safetyCode, contactId: pending.id };
+      },
+      async confirm(displayNameForThem) {
+        await wait(null, delayMs * 2);
+        if (!pending) throw new Error('no code yet');
+        const contact: Contact = { ...pending, displayName: displayNameForThem || pending.displayName, state: 'trusted', trustedAt: Date.now() };
+        s.contacts.push(contact);
+        if (invite) invite.trust = undefined;
+        emit({ type: 'contacts-changed' });
+        return contact;
+      },
+      cancel: () => void (pending = null),
+    };
+  };
+
   const naisho: Naisho = {
     instance: () => wait({ version: '0.1.0-mock', retention: { messagesDays: 30, attachmentsDays: 30 }, limits: { maxFileBytes: 200 * MiB, maxGroupMembers: 64 } }),
 
@@ -226,6 +285,12 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       s.messages = new Map();
       s.devices = [s.devices[0]!];
       s.session = newSession(loginName);
+      if (inviteCode.includes('!')) {
+        // Invite and trust in one: the inviter is pending until both confirmed.
+        const contact: Contact = { id: 'c-inviter', displayName: '', safetyCode: safety(), trustedAt: 0, state: 'pending' };
+        s.contacts = [contact];
+        s.inviteeTrust = { contactId: contact.id, code: randomCode('naisho-trust:', 60), safetyCode: contact.safetyCode };
+      }
       await remember(loginName);
       return s.session;
     },
@@ -301,30 +366,32 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     },
     contacts: async () => s.contacts.map((c) => ({ ...c })),
 
-    async startTrustExchange(): Promise<TrustExchange> {
-      await wait(null, delayMs / 2);
-      let pending: Contact | null = null;
+    startTrustExchange: () => exchange(),
+    resumeInviteTrust: async (inviteId) => {
+      const invite = s.invites.find((i) => i.inviteId === inviteId && i.trust);
+      if (!invite) throw codedError('no-pending-invite');
+      return exchange(invite);
+    },
+    async pendingInviteeTrust(): Promise<InviteeTrust | null> {
+      const t = s.inviteeTrust;
+      if (!t) return null;
       return {
-        myCode: { text: randomCode('naisho-trust:', 60), expiresAt: Date.now() + 10 * 60_000 },
-        async acceptTheirCode(text) {
-          await wait(null);
-          if (!/^naisho-trust:/i.test(text.trim())) throw new Error('invalid code');
-          const safetyCode = Array.from({ length: 6 }, () => digits(5)).join(' ');
-          pending = { id: 'c-' + digits(8), displayName: 'New contact', safetyCode, trustedAt: 0, state: 'pending' };
-          return { safetyCode, contactId: pending.id };
-        },
-        async confirm(displayNameForThem) {
+        myCode: { text: t.code },
+        safetyCode: t.safetyCode,
+        contactId: t.contactId,
+        async confirm() {
           await wait(null, delayMs * 2);
-          if (!pending) throw new Error('no code yet');
-          const contact: Contact = { ...pending, displayName: displayNameForThem || 'New contact', state: 'trusted', trustedAt: Date.now() };
-          s.contacts.push(contact);
+          const c = s.contacts.find((x) => x.id === t.contactId)!;
+          Object.assign(c, { displayName: 'Ada', state: 'trusted', trustedAt: Date.now() });
+          s.inviteeTrust = null;
           emit({ type: 'contacts-changed' });
-          return contact;
+          return { ...c };
         },
-        cancel: () => void (pending = null),
+        async dismiss() {
+          s.inviteeTrust = null;
+        },
       };
     },
-
     async revokeTrust(contactId) {
       await wait(null);
       const c = s.contacts.find((x) => x.id === contactId);
@@ -444,13 +511,15 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     usage: async () => ({ usageBytes: 182 * MiB, quotaBytes: 1024 * MiB }),
 
     admin: {
-      async createInvite(expiresHours = 48) {
+      async createInvite(expiresHours = 48, opts) {
         await wait(null);
+        const secret = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
         const invite: AdminInvite = {
           inviteId: 'i-' + digits(6),
-          code: `naisho-invite:${options.instanceUrl}#${randomCode('', 32)}`,
+          code: `naisho-invite:${options.instanceUrl}#${secret}${opts?.trust ? '!' + trustBody() : ''}`,
           expiresAt: Date.now() + expiresHours * HOUR,
           used: false,
+          trust: opts?.trust || undefined,
         };
         s.invites.unshift({ ...invite, code: '' });
         return invite;

@@ -5,7 +5,7 @@
 import { decode, encode } from '@msgpack/msgpack';
 import { open, seal } from './aead.js';
 import { type Bytes, compare, concat, equal, utf8 } from './bytes.js';
-import { decodeCode, encodeCode } from './codes.js';
+import { TRUST_CODE_LEN, TRUST_CODE_VERSION, decodeCode, encodeCode } from './codes.js';
 import type { IdentityKeys } from './credential.js';
 import { hkdf, sha256 } from './kdf.js';
 import { na } from './sodium.js';
@@ -18,8 +18,8 @@ export interface TrustCode {
   poolSecret: Bytes; // 32: opens the pool entries (spec §6.1)
 }
 
-const VERSION = 2;
-const LEN = 1 + 32 + 32 + 16 + 32 + 32;
+const VERSION = TRUST_CODE_VERSION;
+const LEN = TRUST_CODE_LEN;
 
 export function encodeTrustCode(c: TrustCode): string {
   return encodeCode('naisho-trust', concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId, c.poolSecret));
@@ -93,4 +93,19 @@ export function openTrustMessage(keys: TrustKeys, body: Bytes): { from: Bytes; m
   } catch {
     return null;
   }
+}
+
+/**
+ * The nonce of an answer to an invite with trust (additions spec B): derived from the inviter's ephemeral key and
+ * nonce and the invitee's own fresh ephemeral key, so the inviter's device can tell which pending invite a scanned
+ * code answers. It is no secret (anyone with the invite can compute it) and needs none: the trust secret is fresh
+ * from the two new ephemeral keys, and the safety code and key confirmation authenticate the exchange as always.
+ */
+export function inviteAnswerNonce(inviterEph: Bytes, inviterNonce: Bytes, inviteeEph: Bytes): Promise<Bytes> {
+  return hkdf(concat(inviterEph, inviterNonce, inviteeEph), 'naisho/v1/invite-answer', new Uint8Array(0), 16);
+}
+
+/** The body of a trust code without prefix and separators, as it rides in an invite (`…#secret!<body>`). */
+export function trustCodeBody(c: TrustCode): string {
+  return encodeTrustCode(c).slice('naisho-trust:'.length).replace(/-/g, '');
 }

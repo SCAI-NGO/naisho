@@ -86,17 +86,33 @@ export function decodeCode(prefix: CodePrefix, text: string): Bytes {
   return payload.slice();
 }
 
-/** `naisho-invite:<publicUrl>#<secret>` (spec §13). The secret is 32 bytes base64url; only it goes to the server. */
-export function parseInviteCode(text: string): { instanceUrl: string; secret: string } {
+/**
+ * `naisho-invite:<publicUrl>#<secret>` (spec §13), optionally followed by `!<trust>` (additions spec B): the body
+ * of the inviter's `naisho-trust:` code, for "invite and trust in one". The secret is 32 bytes base64url; only it goes
+ * to the server. A trust part that does not decode (wrong characters, checksum or length) makes the whole code
+ * invalid, so a damaged invite never registers without the trust exchange it promised.
+ */
+export function parseInviteCode(text: string): { instanceUrl: string; secret: string; trust?: string } {
   const t = text.trim();
-  const m = /^naisho-invite:(https?:\/\/[^#\s]+)#([A-Za-z0-9_-]+)$/i.exec(t);
+  const m = /^naisho-invite:(https?:\/\/[^#\s]+)#([A-Za-z0-9_-]+)(?:!([0-9A-Za-z-]+))?$/i.exec(t);
   if (!m) throw new Error('invite: not a Naisho invite code');
   const url = new URL(m[1]!);
   if (url.protocol !== 'https:' && !isLocalHost(url.hostname)) throw new Error('invite: the instance must use https');
   if (url.username || url.password || url.search) throw new Error('invite: unexpected URL parts');
   if (fromB64url(m[2]!).length !== 32) throw new Error('invite: bad secret');
-  return { instanceUrl: url.origin + url.pathname.replace(/\/+$/, ''), secret: m[2]! };
+  const out: { instanceUrl: string; secret: string; trust?: string } = { instanceUrl: url.origin + url.pathname.replace(/\/+$/, ''), secret: m[2]! };
+  if (m[3] !== undefined) {
+    const trust = `naisho-trust:${m[3]}`;
+    const payload = decodeCode('naisho-trust', trust);
+    if (payload.length !== TRUST_CODE_LEN || payload[0] !== TRUST_CODE_VERSION) throw new Error('invite: bad trust code');
+    out.trust = trust;
+  }
+  return out;
 }
+
+/** Trust code v2 (spec §11): version ‖ identityKey ‖ eph ‖ nonce ‖ poolId ‖ poolSecret. trust.ts encodes it. */
+export const TRUST_CODE_VERSION = 2;
+export const TRUST_CODE_LEN = 1 + 32 + 32 + 16 + 32 + 32;
 
 function isLocalHost(host: string): boolean {
   return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';

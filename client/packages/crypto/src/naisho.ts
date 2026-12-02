@@ -21,6 +21,7 @@ import type {
   DeviceLinkJoin,
   DeviceLinkOffer,
   InstanceInfo,
+  InviteeTrust,
   LoginResult,
   Naisho,
   NaishoEvent,
@@ -40,7 +41,20 @@ import { safetyCode } from './safety.js';
 import { na, randomBytes, ready, wipe } from './sodium.js';
 import { openStored, sealStored, sskWrapId, unwrapSsk, wrapSsk } from './ssk.js';
 import { type StoredMessage, Store } from './store.js';
-import { type TrustCode, type TrustKeys, decodeTrustCode, deriveTrust, encodeTrustCode, keyConfirmation, openTrustMessage, sealTrustMessage, trustKeysFrom, trustTranscript } from './trust.js';
+import {
+  type TrustCode,
+  type TrustKeys,
+  decodeTrustCode,
+  deriveTrust,
+  encodeTrustCode,
+  inviteAnswerNonce,
+  keyConfirmation,
+  openTrustMessage,
+  sealTrustMessage,
+  trustCodeBody,
+  trustKeysFrom,
+  trustTranscript,
+} from './trust.js';
 import { rewrapOuter, unwrapMk, wrapMk } from './wrap.js';
 import { PublishError, RouteSocket, type WebSocketCtor } from './ws.js';
 
@@ -58,6 +72,9 @@ const SECURE_KEYS = ['device-secret', 'device-auth-sk', 'device-auth-pk', 'devic
 const TRANSPORT_CHUNK = 1 << 20;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
+/** Invite and trust in one (additions spec B): a pending exchange lives at most as long as the longest invite. */
+const INVITE_TRUST_MAX_MS = 7 * DAY;
+const MAX_INVITE_TRUSTS = 50;
 const SAFE_MIME = /^(image\/(jpeg|png|webp|gif|avif)|audio\/(mpeg|ogg|mp4|aac|webm|wav)|video\/(mp4|webm|ogg)|application\/pdf)$/;
 
 // ---- persisted state ----
@@ -130,6 +147,21 @@ interface MessageRecord extends StoredMessage {
   body?: Bytes; // sealed under the sender's SSK; dropped when the sender revokes
 }
 
+/** The inviter's half of an invite with trust (additions spec B), kept in the local store until it is answered. */
+interface InviteTrustRec {
+  inviteId: string;
+  expiresAt: number;
+  ephSk: Bytes;
+  mine: TrustCode;
+}
+
+/** The invitee's half: the contact is pending; only the code to show is kept (its ephemeral key is gone already). */
+interface InviteeTrustRec {
+  contactId: string;
+  code: string;
+  expiresAt: number;
+}
+
 type RouteTarget =
   | { type: 'group'; gid: string }
   | { type: 'welcome' }
@@ -167,6 +199,8 @@ interface Ctx {
   delivered: Map<string, Set<string>>;
   deliveredTimer?: ReturnType<typeof setTimeout>;
   trustWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void }>;
+  inviteTrusts: InviteTrustRec[];
+  inviteeTrust?: InviteeTrustRec;
   closed: boolean;
 }
 
@@ -333,6 +367,8 @@ class NaishoClient implements Naisho {
       chats: [],
       history: [],
     });
+    // Invite and trust in one: start the invitee's half right away (best effort: a normal exchange still works).
+    if (invite.trust) await this.beginInviteeTrust(this.c, invite.trust).catch(() => undefined);
     return { accountId: fin.accountId, deviceId: fin.deviceId, isAdmin: account.isAdmin };
   }
 
@@ -455,6 +491,7 @@ class NaishoClient implements Naisho {
     for (const ct of c.contacts.values()) for (const k of [ct.trustSecret, ct.poolSecret]) wipe(k);
     for (const k of c.ssks.values()) wipe(k);
     for (const k of c.trustKeys.values()) for (const x of [k.trustSecret, k.key]) wipe(x);
+    for (const t of c.inviteTrusts) wipe(t.ephSk);
     c.ssks.clear();
     c.trustKeys.clear();
     if (this.ctx === c) this.ctx = undefined;
@@ -525,6 +562,8 @@ class NaishoClient implements Naisho {
       voteLog: new Map(),
       delivered: new Map(),
       trustWaiters: new Map(),
+      inviteTrusts: (await store.get<InviteTrustRec[]>('invite-trusts')) ?? [],
+      inviteeTrust: await store.get<InviteeTrustRec>('invitee-trust'),
       closed: false,
     };
     this.ctx = c;
@@ -619,6 +658,8 @@ class NaishoClient implements Naisho {
       groups: [...c.groups.values()],
       contacts: [...c.contacts.values()],
       chats: [...c.chats.entries()],
+      'invite-trusts': c.inviteTrusts,
+      'invitee-trust': c.inviteeTrust,
     });
   }
 
@@ -1395,67 +1436,155 @@ class NaishoClient implements Naisho {
 
   async startTrustExchange(): Promise<TrustExchange> {
     const c = this.c;
-    const s = na();
-    const eph = s.crypto_box_keypair();
+    const eph = na().crypto_box_keypair();
     const mine: TrustCode = { identityKey: c.account.identity.pk, eph: eph.publicKey, nonce: randomBytes(16), poolId: c.account.poolId, poolSecret: c.account.poolSecret };
+    return this.trustExchange(c, { ephSk: eph.privateKey, mine });
+  }
+
+  async resumeInviteTrust(inviteId: string): Promise<TrustExchange> {
+    const c = this.c;
+    const rec = this.liveInviteTrusts(c).find((t) => t.inviteId === inviteId) ?? fail('no-pending-invite');
+    return this.trustExchange(c, { ephSk: rec!.ephSk, mine: rec!.mine }, inviteId);
+  }
+
+  private liveInviteTrusts(c: Ctx): InviteTrustRec[] {
+    const now = Date.now();
+    return c.inviteTrusts.filter((t) => t.expiresAt > now);
+  }
+
+  /** The pending invite (if any) whose trust code this scanned code answers (additions spec B). */
+  private async inviteAnswered(c: Ctx, theirs: TrustCode, only?: string): Promise<InviteTrustRec | undefined> {
+    for (const t of this.liveInviteTrusts(c)) {
+      if (only !== undefined && t.inviteId !== only) continue;
+      if (equal(theirs.nonce, await inviteAnswerNonce(t.mine.eph, t.mine.nonce, theirs.eph))) return t;
+    }
+    return undefined;
+  }
+
+  /**
+   * One in-person exchange (spec §11). `own` is this side's ephemeral key and code: fresh, or those of a pending
+   * invite with trust (`inviteId`). A fresh exchange that is fed the answer to a pending invite completes that
+   * invite's exchange instead (the answer was made from the invite's code, not from this one).
+   */
+  private trustExchange(c: Ctx, own: { ephSk: Bytes; mine: TrustCode }, inviteId?: string): TrustExchange {
     let contactId: string | undefined;
     let cancelled = false;
     const self = this;
     return {
-      myCode: { text: encodeTrustCode(mine) },
+      myCode: { text: encodeTrustCode(own.mine) },
       async acceptTheirCode(text: string) {
         if (cancelled) fail('cancelled');
         const theirs = decodeTrustCode(text);
-        const keys = await deriveTrust(eph.privateKey, mine, theirs);
-        wipe(eph.privateKey);
-        const id = hex(theirs.identityKey);
-        const code = safetyCode(mine.identityKey, theirs.identityKey);
-        await self.run(async () => {
-          const prev = c.contacts.get(id);
-          if (prev?.state === 'trusted') fail('already-trusted');
-          const ct: ContactRec = {
-            id,
-            identityKey: theirs.identityKey,
-            poolId: theirs.poolId,
-            poolSecret: theirs.poolSecret,
-            trustSecret: keys.trustSecret,
-            displayName: prev?.displayName ?? '',
-            state: 'pending',
-            trustedAt: 0,
-            trustCursor: 0,
-            safetyCode: code,
-            transcript: await trustTranscript(mine, theirs),
-          };
-          c.contacts.set(id, ct);
-          c.trustKeys.set(id, keys);
-          self.watch(c, keys.route, { type: 'trust', cid: id });
-          await self.save(c);
-        });
-        contactId = id;
-        return { safetyCode: code, contactId: id };
+        const invite = await self.inviteAnswered(c, theirs, inviteId);
+        if (inviteId !== undefined && !invite) fail('not-invite-answer');
+        const use = invite ? { ephSk: invite.ephSk, mine: invite.mine } : own;
+        // (A code that fails here, such as one's own, leaves the key for another try.)
+        const keys = await deriveTrust(use.ephSk, use.mine, theirs);
+        wipe(use.ephSk);
+        if (inviteId === undefined) wipe(own.ephSk); // a fresh key that answered nothing is not needed either
+        const r = await self.run(() => self.beginTrust(c, use.mine, theirs, keys, invite?.inviteId));
+        contactId = r.contactId;
+        return r;
       },
       async confirm(displayNameForThem?: string) {
         if (cancelled || !contactId) fail('no-code-yet');
-        const id = contactId!;
-        const done = new Promise<void>((resolve, reject) => c.trustWaiters.set(id, { resolve, reject }));
-        await self.run(async () => {
-          const ct = c.contacts.get(id) ?? fail('unknown-contact');
-          if (!ct!.transcript) fail('no-code-yet');
-          const keys = await self.trustKeysOf(c, ct!);
-          // No SSK wrap yet: it is stored only once both sides confirmed (finishTrust).
-          if (displayNameForThem?.trim()) ct!.displayName = displayNameForThem.trim().slice(0, 200);
-          const sskSalt = ownSalt(c.account);
-          const kc = await keyConfirmation(ct!.trustSecret, ct!.transcript!);
-          await self.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'confirm', displayName: c.account.displayName, deviceList: c.account.deviceList, sskSalt: sskSalt.length ? sskSalt : undefined, kc }));
-          await self.save(c);
-        });
-        await done;
-        return self.toContact(c.contacts.get(id)!);
+        return self.confirmTrust(c, contactId!, displayNameForThem);
       },
       cancel() {
         cancelled = true;
-        wipe(eph.privateKey);
+        // The key of a pending invite stays (in the store) until the invite is answered, expires or is revoked.
+        if (inviteId === undefined) wipe(own.ephSk);
       },
+    };
+  }
+
+  /** Both codes are known: a pending contact with its trust secret and the transcript for key confirmation. */
+  private async beginTrust(c: Ctx, mine: TrustCode, theirs: TrustCode, keys: TrustKeys, inviteId?: string): Promise<{ safetyCode: string; contactId: string }> {
+    // The answered invite's key is used up, whatever happens next.
+    if (inviteId !== undefined) c.inviteTrusts = c.inviteTrusts.filter((t) => t.inviteId !== inviteId);
+    const id = hex(theirs.identityKey);
+    const code = safetyCode(mine.identityKey, theirs.identityKey);
+    const prev = c.contacts.get(id);
+    if (prev?.state === 'trusted') {
+      await this.save(c);
+      fail('already-trusted');
+    }
+    const ct: ContactRec = {
+      id,
+      identityKey: theirs.identityKey,
+      poolId: theirs.poolId,
+      poolSecret: theirs.poolSecret,
+      trustSecret: keys.trustSecret,
+      displayName: prev?.displayName ?? '',
+      state: 'pending',
+      trustedAt: 0,
+      trustCursor: 0,
+      safetyCode: code,
+      transcript: await trustTranscript(mine, theirs),
+    };
+    c.contacts.set(id, ct);
+    c.trustKeys.set(id, keys);
+    this.watch(c, keys.route, { type: 'trust', cid: id });
+    await this.save(c);
+    return { safetyCode: code, contactId: id };
+  }
+
+  private async confirmTrust(c: Ctx, id: string, displayNameForThem?: string): Promise<Contact> {
+    const done = new Promise<void>((resolve, reject) => c.trustWaiters.set(id, { resolve, reject }));
+    await this.run(async () => {
+      const ct = c.contacts.get(id) ?? fail('unknown-contact');
+      if (!ct!.transcript) fail('no-code-yet');
+      const keys = await this.trustKeysOf(c, ct!);
+      // No SSK wrap yet: it is stored only once both sides confirmed (finishTrust).
+      if (displayNameForThem?.trim()) ct!.displayName = displayNameForThem.trim().slice(0, 200);
+      const sskSalt = ownSalt(c.account);
+      const kc = await keyConfirmation(ct!.trustSecret, ct!.transcript!);
+      await this.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'confirm', displayName: c.account.displayName, deviceList: c.account.deviceList, sskSalt: sskSalt.length ? sskSalt : undefined, kc }));
+      await this.save(c);
+    });
+    await done;
+    return this.toContact(c.contacts.get(id)!);
+  }
+
+  /** The invitee's half of an invite with trust: answer the inviter's code with a fresh key, right after registering. */
+  private async beginInviteeTrust(c: Ctx, inviterCode: string): Promise<void> {
+    const theirs = decodeTrustCode(inviterCode);
+    const eph = na().crypto_box_keypair();
+    const mine: TrustCode = {
+      identityKey: c.account.identity.pk,
+      eph: eph.publicKey,
+      nonce: await inviteAnswerNonce(theirs.eph, theirs.nonce, eph.publicKey),
+      poolId: c.account.poolId,
+      poolSecret: c.account.poolSecret,
+    };
+    let keys: TrustKeys;
+    try {
+      keys = await deriveTrust(eph.privateKey, mine, theirs);
+    } finally {
+      wipe(eph.privateKey);
+    }
+    await this.run(async () => {
+      const { contactId } = await this.beginTrust(c, mine, theirs, keys);
+      c.inviteeTrust = { contactId, code: encodeTrustCode(mine), expiresAt: Date.now() + INVITE_TRUST_MAX_MS };
+      await this.save(c);
+    });
+  }
+
+  async pendingInviteeTrust(): Promise<InviteeTrust | null> {
+    const c = this.c;
+    const rec = c.inviteeTrust;
+    const ct = rec && c.contacts.get(rec.contactId);
+    if (!rec || !ct || ct.state !== 'pending' || rec.expiresAt <= Date.now()) return null;
+    return {
+      myCode: { text: rec.code, expiresAt: rec.expiresAt },
+      safetyCode: ct.safetyCode,
+      contactId: rec.contactId,
+      confirm: (name?: string) => this.confirmTrust(c, rec.contactId, name),
+      dismiss: () =>
+        this.run(async () => {
+          if (c.inviteeTrust?.contactId === rec.contactId) c.inviteeTrust = undefined;
+          await this.save(c);
+        }),
     };
   }
 
@@ -1504,6 +1633,7 @@ class NaishoClient implements Naisho {
 
   private async finishTrust(c: Ctx, ct: ContactRec): Promise<void> {
     ct.state = 'trusted';
+    if (c.inviteeTrust?.contactId === ct.id) c.inviteeTrust = undefined;
     ct.trustedAt = Date.now();
     ct.transcript = undefined;
     await this.putWrapFor(c, ct);
@@ -1917,6 +2047,15 @@ class NaishoClient implements Naisho {
     const cutoff = Date.now() - c.retention.messagesDays * DAY;
     const n = await c.store.deleteMessagesBefore(cutoff);
     let changed = n > 0;
+    // Pending invites with trust: their ephemeral keys go when the invite can no longer be used.
+    const now = Date.now();
+    for (const t of c.inviteTrusts) if (t.expiresAt <= now) wipe(t.ephSk);
+    const live = c.inviteTrusts.filter((t) => t.expiresAt > now);
+    if (live.length !== c.inviteTrusts.length || (c.inviteeTrust && c.inviteeTrust.expiresAt <= now)) {
+      c.inviteTrusts = live;
+      if (c.inviteeTrust && c.inviteeTrust.expiresAt <= now) c.inviteeTrust = undefined;
+      await this.save(c);
+    }
     for (const [id, meta] of c.chats) {
       if (meta.last && meta.last.at < cutoff) {
         meta.last = undefined;
@@ -2433,14 +2572,55 @@ class NaishoClient implements Naisho {
   // ---- admin ----
 
   readonly admin = {
-    createInvite: async (expiresHours?: number): Promise<AdminInvite> => {
+    createInvite: async (expiresHours?: number, options?: { trust?: boolean }): Promise<AdminInvite> => {
+      const c = this.c;
       const r = await this.api.createInvite(expiresHours);
-      const code = r.code.startsWith('naisho-invite:') ? r.code : `naisho-invite:${this.api.base}#${r.code}`;
-      return { inviteId: r.inviteId, code, expiresAt: toTime(r.expiresAt), used: false };
+      let code = r.code.startsWith('naisho-invite:') ? r.code : `naisho-invite:${this.api.base}#${r.code}`;
+      // Only the server's own form is extended, never something else it might send.
+      parseInviteCode(code);
+      if (code.includes('!')) fail('bad-invite');
+      const expiresAt = toTime(r.expiresAt);
+      if (!options?.trust) return { inviteId: r.inviteId, code, expiresAt, used: false };
+      // Invite and trust in one (additions spec B): the code carries this account's trust code; the ephemeral key
+      // waits in the (encrypted) local store for the invitee's answer.
+      const eph = na().crypto_box_keypair();
+      const mine: TrustCode = { identityKey: c.account.identity.pk, eph: eph.publicKey, nonce: randomBytes(16), poolId: c.account.poolId, poolSecret: c.account.poolSecret };
+      code = `${code}!${trustCodeBody(mine)}`;
+      await this.run(async () => {
+        const rec: InviteTrustRec = { inviteId: r.inviteId, expiresAt: Math.min(expiresAt, Date.now() + INVITE_TRUST_MAX_MS), ephSk: eph.privateKey, mine };
+        const keep = this.liveInviteTrusts(c).slice(-(MAX_INVITE_TRUSTS - 1));
+        for (const t of c.inviteTrusts) if (!keep.includes(t)) wipe(t.ephSk);
+        c.inviteTrusts = [...keep, rec];
+        await this.save(c);
+      });
+      return { inviteId: r.inviteId, code, expiresAt, used: false, trust: true };
     },
-    invites: async (): Promise<AdminInvite[]> =>
-      (await this.api.invites()).map((i) => ({ inviteId: i.inviteId, code: i.code ?? '', expiresAt: toTime(i.expiresAt), used: !!i.used })),
-    revokeInvite: (inviteId: string) => this.api.revokeInvite(inviteId),
+    invites: async (): Promise<AdminInvite[]> => {
+      const pending = this.ctx && !this.ctx.closed ? this.liveInviteTrusts(this.ctx) : [];
+      const listed = (await this.api.invites()).map((i) => ({
+        inviteId: i.inviteId,
+        code: i.code ?? '',
+        expiresAt: toTime(i.expiresAt),
+        used: !!i.used,
+        trust: pending.some((t) => t.inviteId === i.inviteId) || undefined,
+      }));
+      // The server forgets an invite once it is used; its trust exchange is exactly what still waits then.
+      for (const t of pending) if (!listed.some((i) => i.inviteId === t.inviteId)) listed.push({ inviteId: t.inviteId, code: '', expiresAt: t.expiresAt, used: true, trust: true });
+      return listed;
+    },
+    revokeInvite: async (inviteId: string) => {
+      // The pending trust exchange goes with the invite (also when the server no longer knows it).
+      await this.api.revokeInvite(inviteId).catch((e) => {
+        if (!(e instanceof ApiError && e.status === 404)) throw e;
+      });
+      const c = this.ctx;
+      if (!c || c.closed) return;
+      await this.run(async () => {
+        for (const t of c.inviteTrusts) if (t.inviteId === inviteId) wipe(t.ephSk);
+        c.inviteTrusts = c.inviteTrusts.filter((t) => t.inviteId !== inviteId);
+        await this.save(c);
+      });
+    },
     accounts: async () => (await this.api.adminAccounts()).map((a) => ({ ...a, createdAt: toTime(a.createdAt) })),
     updateAccount: (accountId: string, change: { disabled?: boolean; quotaBytes?: number }) => this.api.updateAccount(accountId, change),
     deleteAccount: (accountId: string) => this.api.deleteAccount(accountId),

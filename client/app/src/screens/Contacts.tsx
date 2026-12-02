@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { Contact } from '@naisho/crypto/facade';
-import { useNaisho } from '../core/app';
+import { useNaisho, useSession } from '../core/app';
 import { useLive } from '../core/useLive';
 import { contactLabels } from '../core/text';
 import { ConfirmDialog } from '../components/Dialog';
@@ -26,6 +26,7 @@ export function Contacts() {
   return (
     <>
       <TopBar title="Contacts" />
+      <PendingInvites />
       {contacts && trusted.length === 0 && (
         <EmptyState title="Nobody trusted yet">
           Trust is made in person. Open <Link to="/trust" className="text-verdigris-bright underline">Trust</Link> together.
@@ -94,6 +95,36 @@ export function Contacts() {
         </ConfirmDialog>
       )}
     </>
+  );
+}
+
+/** Admins: invitations that still wait for the invitee's answer code (additions spec B). */
+function PendingInvites() {
+  const session = useSession();
+  if (!session.isAdmin) return null;
+  return <PendingInviteList />;
+}
+
+function PendingInviteList() {
+  const { data: invites } = useLive((n) => n.admin.invites(), ['contacts-changed']);
+  const pending = invites?.filter((i) => i.trust && i.expiresAt > Date.now()) ?? [];
+  if (!pending.length) return null;
+  return (
+    <div className="border-b border-sinew px-4 py-3">
+      <p className="mb-2 text-xs uppercase tracking-[0.16em] text-bone-faint">Waiting for an invitation answer</p>
+      <ul className="flex flex-col gap-2">
+        {pending.map((i) => (
+          <li key={i.inviteId} className="flex items-center justify-between gap-3">
+            <span className="text-sm text-bone-dim">
+              Invitation, open until {new Date(i.expiresAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+            </span>
+            <Link to={`/trust/invite/${encodeURIComponent(i.inviteId)}`} className="text-sm text-verdigris-bright underline">
+              Scan their answer
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

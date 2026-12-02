@@ -4,7 +4,7 @@
 // who talks to whom — there is nothing like that to show.
 
 import { useEffect, useState, type FormEvent } from 'react';
-import { Navigate } from 'react-router';
+import { Link, Navigate } from 'react-router';
 import type { AdminAccount, AdminInvite, AdminSettings } from '@naisho/crypto/facade';
 import { useNaisho, useSession } from '../core/app';
 import { useLive } from '../core/useLive';
@@ -33,6 +33,7 @@ function Invites() {
   const naisho = useNaisho();
   const { data: invites, reload } = useLive((n) => n.admin.invites(), []);
   const [hours, setHours] = useState(48);
+  const [withTrust, setWithTrust] = useState(true);
   const [fresh, setFresh] = useState<AdminInvite | null>(null);
   const [revoking, setRevoking] = useState<AdminInvite | null>(null);
   const [error, setError] = useState(false);
@@ -40,7 +41,7 @@ function Invites() {
   const create = async () => {
     setError(false);
     try {
-      setFresh(await naisho.admin.createInvite(hours));
+      setFresh(await naisho.admin.createInvite(hours, { trust: withTrust }));
       reload();
     } catch {
       setError(true);
@@ -51,12 +52,25 @@ function Invites() {
     <Section title="Invites">
       {fresh ? (
         <div className="flex flex-col gap-4">
-          <CodeShare code={{ text: fresh.code, expiresAt: fresh.expiresAt }} label="One use. Give it to one person, in person if you can." />
+          <CodeShare
+            code={{ text: fresh.code, expiresAt: fresh.expiresAt }}
+            label={
+              fresh.trust
+                ? 'Let them scan this. Once their account is made, their screen shows a code for you: scan it to trust each other.'
+                : 'One use. Give it to one person, in person if you can.'
+            }
+          />
+          {fresh.trust && (
+            <Link to={`/trust/invite/${encodeURIComponent(fresh.inviteId)}`} className="flex min-h-11 items-center justify-center rounded-md bg-verdigris px-4 font-medium text-oil">
+              Scan their answer
+            </Link>
+          )}
           <Button variant="ghost" onClick={() => setFresh(null)}>
             Done
           </Button>
         </div>
       ) : (
+        <div className="flex flex-col gap-3">
         <div className="flex items-end gap-3">
           <label className="flex flex-1 flex-col gap-1.5 text-sm font-medium text-bone-dim">
             Valid for
@@ -69,6 +83,14 @@ function Invites() {
             </select>
           </label>
           <Button onClick={create}>Create invite</Button>
+        </div>
+          <label className="flex min-h-11 items-start gap-3 text-sm leading-relaxed text-bone">
+            <input type="checkbox" className="mt-0.5 h-5 w-5 shrink-0 accent-verdigris" checked={withTrust} onChange={(e) => setWithTrust(e.target.checked)} />
+            <span>
+              Also trust this person (they are with me)
+              <span className="block text-xs text-bone-faint">You compare a safety code with them right after they join. Only for someone next to you.</span>
+            </span>
+          </label>
         </div>
       )}
       {error && <ErrorLine>No invite was created.</ErrorLine>}
@@ -83,6 +105,11 @@ function Invites() {
                   {i.used ? 'used' : expired ? 'expired' : `open until ${new Date(i.expiresAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`}
                 </span>
               </span>
+              {i.trust && !expired && (
+                <Link to={`/trust/invite/${encodeURIComponent(i.inviteId)}`} className="px-2 text-sm text-verdigris-bright underline">
+                  Scan their answer
+                </Link>
+              )}
               {!i.used && !expired && (
                 <Button variant="quiet" className="min-h-9 px-2 text-sm" onClick={() => setRevoking(i)}>
                   Revoke

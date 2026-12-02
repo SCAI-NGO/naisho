@@ -100,6 +100,8 @@ export interface AdminInvite {
   code: string; // naisho-invite:… (only returned right after creation; listed invites carry an empty string)
   expiresAt: number;
   used: boolean;
+  /** Invite and trust in one (additions spec B): this device still waits for the invitee's answer code. */
+  trust?: boolean;
 }
 
 /** A code shown as QR and as copy/paste text (decision 11). */
@@ -116,6 +118,20 @@ export interface TrustExchange {
   /** Both people compared the safety code: confirm and finish (resolves when both sides confirmed). */
   confirm(displayNameForThem?: string): Promise<Contact>;
   cancel(): void;
+}
+
+/**
+ * Invite and trust in one, seen from the invitee (additions spec B): after registering with an invite that carried
+ * the inviter's trust code, the invitee shows `myCode` to the inviter, both compare `safetyCode` and confirm.
+ */
+export interface InviteeTrust {
+  myCode: ShareCode;
+  safetyCode: string;
+  contactId: string;
+  /** Both compared the safety code: confirm (resolves when both sides confirmed; `trust-mismatch` otherwise). */
+  confirm(displayNameForThem?: string): Promise<Contact>;
+  /** Forget the pending exchange (the contact stays pending until a normal trust exchange). */
+  dismiss(): Promise<void>;
 }
 
 /** Linking a new device, seen from the existing device (spec §7). */
@@ -165,7 +181,15 @@ export interface Naisho {
   profile(): Promise<{ displayName: string }>;
   setDisplayName(name: string): Promise<void>;
   contacts(): Promise<Contact[]>;
+  /**
+   * `acceptTheirCode` also recognises the answer to one of this device's pending invites with trust (additions spec
+   * B) and then completes that exchange instead.
+   */
   startTrustExchange(): Promise<TrustExchange>;
+  /** The inviter's side of an invite with trust: take the invitee's answer code (`not-invite-answer` otherwise). */
+  resumeInviteTrust(inviteId: string): Promise<TrustExchange>;
+  /** The invitee's side of an invite with trust, until it is confirmed or dismissed. */
+  pendingInviteeTrust(): Promise<InviteeTrust | null>;
   revokeTrust(contactId: string): Promise<void>;
 
   // Chats
@@ -200,7 +224,8 @@ export interface Naisho {
 
   // Admin (only for admins)
   admin: {
-    createInvite(expiresHours?: number): Promise<AdminInvite>;
+    /** `trust`: invite and trust in one (additions spec B): the code also carries this account's trust code. */
+    createInvite(expiresHours?: number, options?: { trust?: boolean }): Promise<AdminInvite>;
     invites(): Promise<AdminInvite[]>;
     revokeInvite(inviteId: string): Promise<void>;
     accounts(): Promise<AdminAccount[]>;
