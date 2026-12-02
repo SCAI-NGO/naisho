@@ -47,19 +47,6 @@ body {
   background-attachment: fixed;
 }
 
-/* While the native QR scanner runs, the camera preview sits behind the WebView. */
-html.scanning,
-html.scanning body,
-html.scanning #root > * {
-  background: transparent !important;
-}
-html.scanning #root > *:not(.scan-overlay) {
-  visibility: hidden;
-}
-html.scanning .scan-overlay {
-  visibility: visible;
-}
-
 ::selection {
   background: rgb(79 127 111 / 0.45);
 }

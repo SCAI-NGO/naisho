@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Only the cache folder for files opened with another app (src/platform/native.ts). -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="naisho_open" path="naisho-open/" />
+</paths>

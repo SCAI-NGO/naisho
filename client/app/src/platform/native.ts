@@ -8,37 +8,6 @@ import { Capacitor } from '@capacitor/core';
 export const isNative = (): boolean => Capacitor.isNativePlatform();
 
 // ---------------------------------------------------------------------------------------------------------------
-// QR scanning. On Android we use ML Kit's bundled model through startScan (no Google Play module download, works on
-// phones without Google services); the camera preview sits behind the WebView, so the page turns transparent.
-
-export async function scanQrNative(signal: AbortSignal): Promise<string | null> {
-  const { BarcodeScanner, BarcodeFormat } = await import('@capacitor-mlkit/barcode-scanning');
-  const { camera } = await BarcodeScanner.requestPermissions();
-  if (camera !== 'granted' && camera !== 'limited') return null;
-  document.documentElement.classList.add('scanning');
-  try {
-    return await new Promise<string | null>((resolve) => {
-      let done = false;
-      const finish = (v: string | null) => {
-        if (done) return;
-        done = true;
-        void handle.then((h) => h.remove());
-        void BarcodeScanner.stopScan();
-        resolve(v);
-      };
-      const handle = BarcodeScanner.addListener('barcodesScanned', (e) => {
-        const value = e.barcodes.find((b) => b.rawValue)?.rawValue;
-        if (value) finish(value);
-      });
-      signal.addEventListener('abort', () => finish(null));
-      void BarcodeScanner.startScan({ formats: [BarcodeFormat.QrCode] });
-    });
-  } finally {
-    document.documentElement.classList.remove('scanning');
-  }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Camera: a photo straight from the camera, never saved to the gallery.
 
 export async function takePhoto(): Promise<File | null> {

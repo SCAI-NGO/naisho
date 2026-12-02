@@ -6,7 +6,7 @@
 import QRCode from 'qrcode';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ShareCode } from '@naisho/crypto/facade';
-import { copyText, isNative, scanQrNative } from '../platform/native';
+import { copyText } from '../platform/native';
 import { Button, ErrorLine, TextArea } from './ui';
 
 export function QrCode({ text, className = '' }: { text: string; className?: string }) {
@@ -69,6 +69,8 @@ export function CodeShare({ code, label }: { code: ShareCode; label: string }) {
   );
 }
 
+// QR scanning runs inside the app on every platform: camera frames via getUserMedia, decoded locally by jsQR.
+// We deliberately do not use Google ML Kit, which reports usage metrics to Google.
 function WebScanner({ onResult, onClose }: { onResult: (text: string) => void; onClose: () => void }) {
   const video = useRef<HTMLVideoElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -136,35 +138,17 @@ export function CodeInput({
 }) {
   const [text, setText] = useState('');
   const [scanning, setScanning] = useState(false);
-  const [scanError, setScanError] = useState<string | null>(null);
-  const abort = useRef<AbortController | null>(null);
-
-  const scan = async () => {
-    setScanError(null);
-    if (!isNative()) return setScanning(true);
-    abort.current = new AbortController();
-    setScanning(true);
-    try {
-      const result = await scanQrNative(abort.current.signal);
-      if (result) onCode(result.trim());
-    } catch {
-      setScanError('The camera is not available. Paste the code instead.');
-    } finally {
-      setScanning(false);
-    }
-  };
 
   const trimmed = text.trim();
   const looksRight = trimmed.toLowerCase().startsWith(prefix);
   return (
     <div className="flex flex-col gap-4">
-      <Button variant="ghost" onClick={scan} disabled={busy}>
+      <Button variant="ghost" onClick={() => setScanning(true)} disabled={busy}>
         <svg viewBox="0 0 24 24" className="h-5 w-5" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
           <path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M7 12h10" />
         </svg>
         Scan QR code
       </Button>
-      {scanError && <ErrorLine>{scanError}</ErrorLine>}
       <div className="flex items-center gap-3 text-xs uppercase tracking-[0.16em] text-bone-faint">
         <span className="h-px flex-1 bg-sinew" />
         or paste
@@ -184,7 +168,7 @@ export function CodeInput({
           {submitLabel}
         </Button>
       </form>
-      {scanning && !isNative() && (
+      {scanning && (
         <WebScanner
           onResult={(r) => {
             setScanning(false);
@@ -192,13 +176,6 @@ export function CodeInput({
           }}
           onClose={() => setScanning(false)}
         />
-      )}
-      {scanning && isNative() && (
-        <div className="scan-overlay fixed inset-x-0 bottom-0 z-50 flex justify-center p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-          <Button variant="ghost" className="bg-oil/80" onClick={() => abort.current?.abort()}>
-            Cancel scanning
-          </Button>
-        </div>
       )}
     </div>
   );
