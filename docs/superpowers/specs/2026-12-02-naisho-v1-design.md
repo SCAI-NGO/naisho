@@ -234,7 +234,7 @@ New devices of existing members are added without a vote (their cert is signed b
 
 ### 6.4 Self group
 
-The devices of one account form a self group. It carries: new/revoked contacts (with their key material), new groups, profile changes, device list changes. The device link (§7) adds the new device to the self group and the new device then appears in all of the account's groups through Adds committed by any existing own device.
+The devices of one account form a self group. It carries: new/revoked contacts (with their key material), new groups, profile changes, device list changes. Its group id is **pinned** in the account state at registration and moves with the device link (§7); a device accepts exactly one self-group Welcome (the pinned id, own devices only) and applies `self-sync` only from that group. Every synced field is validated strictly (32-byte keys, `id = hex(identityKey)`, known state, integer counters; never the own identity). Reason: any device holding the identity key — a seized one — could otherwise create a second "self" group and push fake trusted contacts. The device link (§7) adds the new device to the self group and the new device then appears in all of the account's groups through Adds committed by any existing own device.
 
 ---
 

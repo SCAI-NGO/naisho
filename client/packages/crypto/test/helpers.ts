@@ -65,6 +65,19 @@ export async function trust(a: TestDevice, b: TestDevice): Promise<{ a: string; 
   return { a: ra.safetyCode, b: rb.safetyCode, aId: rb.contactId, bId: ra.contactId };
 }
 
+/** Links a second device to `a`'s account (login, code, approval); returns it. */
+export async function linkDevice(server: FakeServer, a: TestDevice, name: string): Promise<TestDevice> {
+  const a2 = device(server);
+  await a2.n.login(`login-${name}`, `pw-${name}`);
+  const offer = a.n.startDeviceLink();
+  const join = a2.n.joinDeviceLink();
+  await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
+  await Promise.all([offer.approve(`pw-${name}`), join.complete()]);
+  return a2;
+}
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 export async function blobUrlBytes(url: string): Promise<Uint8Array> {
   const blob = resolveObjectURL(url);
   if (!blob) throw new Error('no blob');

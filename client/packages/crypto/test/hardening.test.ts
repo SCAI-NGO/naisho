@@ -2,10 +2,15 @@
 // Regression tests for the security audit of the crypto core (blue team, 2026-12-02). Each test failed before its
 // fix. Several use a malicious fake server or a modified client reaching into internals (`Any`).
 
+import { encode } from '@msgpack/msgpack';
 import { describe, expect, it } from 'vitest';
-import { b64url } from '../src/bytes.js';
+import { seal } from '../src/aead.js';
+import { b64url, hex } from '../src/bytes.js';
+import { encodePayload } from '../src/messages.js';
+import { openPoolEntry } from '../src/pool.js';
+import { na, randomBytes } from '../src/sodium.js';
 import { FakeServer } from './fake-server.js';
-import { device, registered, trust, until } from './helpers.js';
+import { device, linkDevice, registered, sleep, trust, until } from './helpers.js';
 
 // biome-ignore lint: tests reach into internals on purpose
 type Any = any;
@@ -81,15 +86,77 @@ describe('server contract hardening', () => {
     const chat = await a.n.openDirectChat(t.bId);
     await until(async () => (await b.n.chats()).length === 1, 'bob joins');
     for (let i = 0; i < 5; i++) await a.n.sendText(chat, `m${i}`);
+    await until(async () => (await a.n.messages(chat)).every((m) => m.state === 'delivered'), 'all delivered');
+    await sleep(300);
     const B = b.n as Any;
     server.routePageMessages = 2;
-    const last = await B.run(async () => {
-      const g = [...B.ctx.groups.values()].find((x: Any) => x.kind === 'direct');
+    const [last, expected] = await B.run(async () => {
+      // (both sides may have created a 1:1 group; take the one that carries the five messages)
+      const g = [...B.ctx.groups.values()].find((x: Any) => x.kind === 'direct' && (server.routes.get(b64url(x.route))?.msgs.length ?? 0) >= 5);
+      const msgs = server.routes.get(b64url(g.route))!.msgs;
       g.cursor = 0;
       await B.catchUp(B.ctx, g);
-      return g.cursor;
+      return [g.cursor, msgs.at(-1)!.s];
     });
-    const route = server.routes.get(b64url([...B.ctx.groups.values()].find((x: Any) => x.kind === 'direct').route))!;
-    expect(last).toBe(route.msgs.at(-1)!.s);
+    expect(last).toBe(expected);
+  });
+});
+
+/** A fake contact record as a malicious own device would sync it. */
+function evilContact(name: string) {
+  const evil = na().crypto_sign_keypair();
+  return { id: hex(evil.publicKey), identityKey: evil.publicKey, poolId: randomBytes(32), poolSecret: randomBytes(32), trustSecret: randomBytes(32), displayName: name, state: 'trusted', trustedAt: Date.now(), trustCursor: 0 };
+}
+
+/** With a seized device's MLS client, builds a group with the victim's other device and calls it "self". */
+async function secondSelfGroup(seized: Any, outsider: Any): Promise<{ mls: Any; gid: Uint8Array }> {
+  const ctx2 = seized.ctx;
+  const claimed = await outsider.api.claimKeyPackages(ctx2.account.poolId);
+  const victim = claimed.find((k: Any) => k.deviceId !== ctx2.deviceId);
+  const entry = (await openPoolEntry(ctx2.account.poolId, ctx2.account.poolSecret, victim.deviceId, victim.entry))!;
+  const mls = ctx2.mls;
+  const gid = mls.createGroup();
+  const out = mls.addMembers(gid, [entry.keyPackage]);
+  mls.mergePending(gid);
+  const metaKey = mls.exportSecret(gid, 'naisho/v1/group-meta', gid, 32);
+  await outsider.api.postRoute(entry.welcomeRoute, 'welcome', encode({ w: out.welcome, m: seal(metaKey, encode({ kind: 'self', name: '' }), gid) }));
+  return { mls, gid };
+}
+
+describe('H1: only the pinned self group syncs account state', () => {
+  it('refuses a second "self" group and the contacts it pushes', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const outsider = await registered(server, 'mallory');
+    const a2 = await linkDevice(server, a, 'alice');
+    const { mls, gid } = await secondSelfGroup(a2.n as Any, outsider.n as Any);
+    await sleep(300);
+    const route = mls.exportSecret(gid, 'naisho/v1/route', gid, 32);
+    const contact = evilContact('totally-bob');
+    await (outsider.n as Any).api.postRoute(route, 'app', mls.encrypt(gid, encodePayload({ v: 1, id: 'x1', at: Date.now(), type: 'self-sync', contact } as Any)));
+    await sleep(500);
+    expect((await a.n.contacts()).find((x) => x.displayName === 'totally-bob')).toBeUndefined();
+    expect([...(a.n as Any).ctx.groups.values()].filter((g: Any) => g.kind === 'self')).toHaveLength(1);
+  });
+
+  it('validates every field of a synced contact, also from the real self group', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const a2 = await linkDevice(server, a, 'alice');
+    await until(async () => (a2.n as Any).ctx.groups.size === 1, 'a2 in the self group');
+    const A2 = a2.n as Any;
+    const bad = [
+      { ...evilContact('short-secret'), trustSecret: randomBytes(16) },
+      { ...evilContact('wrong-id'), id: '00'.repeat(32) },
+      { ...evilContact('odd-state'), state: 'owner' },
+      { ...evilContact('myself'), identityKey: A2.ctx.account.identity.pk, id: hex(A2.ctx.account.identity.pk) },
+    ];
+    await A2.run(async () => {
+      const g = A2.selfGroup(A2.ctx);
+      for (const contact of bad) await A2.groupSend(A2.ctx, g, { v: 1, id: `id-${contact.displayName}`, at: Date.now(), type: 'self-sync', contact });
+      await A2.groupSend(A2.ctx, g, { v: 1, id: 'good', at: Date.now(), type: 'self-sync', contact: evilContact('well-formed') });
+    });
+    await until(async () => (await a.n.contacts()).find((x) => x.displayName === 'well-formed'), 'the well-formed one arrives');
+    expect((await a.n.contacts()).map((x) => x.displayName)).toEqual(['well-formed']);
   });
 });

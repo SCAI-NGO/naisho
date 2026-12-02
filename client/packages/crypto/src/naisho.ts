@@ -62,6 +62,9 @@ interface AccountState {
   signalRoute: Bytes;
   signalKey: Bytes;
   hasDuress: boolean;
+  /** The one self group (spec §6.4). Pinned at registration and moved with the device link; no other group is ever
+   * treated as the self group, so a second "self" group (from a seized device or anyone) cannot sync state. */
+  selfGroupId: Bytes;
 }
 
 interface DeviceState {
@@ -280,11 +283,13 @@ class NaishoClient implements Naisho {
       signalRoute: randomBytes(32),
       signalKey: randomBytes(32),
       hasDuress: false,
+      selfGroupId: new Uint8Array(0), // set right below, once the group exists
     };
     const device: DeviceState = { welcomeRoute: randomBytes(32), welcomeCursor: 0, signalCursor: 0 };
     const mls = MlsClient.generate();
     mls.setCredential(makeCredential(account.identity, fin.deviceId, mls.signaturePublicKey()));
     const selfGid = mls.createGroup();
+    account.selfGroupId = selfGid;
     const selfGroup: GroupRec = { groupId: selfGid, kind: 'self', name: '', route: mls.exportSecret(selfGid, 'naisho/v1/route', selfGid, 32), cursor: 0 };
     this.api.token = fin.session;
     await this.api.claimPool(account.poolId);
@@ -838,7 +843,7 @@ class NaishoClient implements Naisho {
         return;
       }
       case 'self-sync':
-        if (fromSelf && g.kind === 'self') await this.applySelfSync(c, payload);
+        if (fromSelf && this.isSelfGroup(c, g)) await this.applySelfSync(c, payload);
         return;
     }
   }
@@ -934,8 +939,13 @@ class NaishoClient implements Naisho {
     }
     const accounts = [...new Set(ids.map(hex))];
     const others = accounts.filter((a) => a !== hex(c.account.identity.pk));
+    // Only the pinned self group may be a self group, and only once; never a group someone else created as "self".
+    const isPinned = equal(gid, c.account.selfGroupId);
+    if (meta.kind === 'self' ? !isPinned || others.length > 0 || c.groups.has(hex(gid)) : isPinned) {
+      this.forgetMlsGroup(c, gid);
+      return;
+    }
     const g: GroupRec = { groupId: gid, kind: meta.kind, name: meta.name, route: this.routeOf(c, gid), cursor: 0 };
-    if (g.kind === 'self' && others.length) g.compromised = true;
     if (g.kind === 'direct') {
       if (others.length !== 1) g.kind = 'group';
       else g.peer = others[0];
@@ -966,8 +976,23 @@ class NaishoClient implements Naisho {
 
   // ---- self group ----
 
+  private isSelfGroup(c: Ctx, g: GroupRec): boolean {
+    return g.kind === 'self' && c.account.selfGroupId.length > 0 && equal(g.groupId, c.account.selfGroupId);
+  }
+
   private selfGroup(c: Ctx): GroupRec | undefined {
-    return [...c.groups.values()].find((g) => g.kind === 'self' && !g.compromised);
+    const g = c.groups.get(hex(c.account.selfGroupId));
+    return g && this.isSelfGroup(c, g) && !g.compromised ? g : undefined;
+  }
+
+  /** Drops an MLS group this device just joined but refuses to use. */
+  private forgetMlsGroup(c: Ctx, gid: Bytes): void {
+    if (c.groups.has(hex(gid))) return; // never touch a group we already use
+    try {
+      c.mls.deleteGroup(gid);
+    } catch {
+      // already gone
+    }
   }
 
   private async selfSync(c: Ctx, body: { contact?: SyncedContact; displayName?: string; hasDuress?: boolean }): Promise<void> {
@@ -978,9 +1003,10 @@ class NaishoClient implements Naisho {
 
   private async applySelfSync(c: Ctx, p: Payload & { type: 'self-sync' }): Promise<void> {
     if (typeof p.displayName === 'string') c.account.displayName = p.displayName.slice(0, 200);
+    // (the sender is one of this account's devices in the pinned self group; still, take nothing unchecked)
     if (typeof p.hasDuress === 'boolean') c.account.hasDuress = p.hasDuress;
-    const s = p.contact;
-    if (s && s.identityKey instanceof Uint8Array && s.trustSecret instanceof Uint8Array && s.id === hex(s.identityKey)) {
+    const s = p.contact === undefined ? undefined : validSyncedContact(p.contact);
+    if (s && !equal(s.identityKey, c.account.identity.pk)) {
       const prev = c.contacts.get(s.id);
       const ct: ContactRec = { ...prev, ...s, safetyCode: safetyCode(c.account.identity.pk, s.identityKey) };
       c.contacts.set(ct.id, ct);
@@ -1921,6 +1947,30 @@ class NaishoClient implements Naisho {
 }
 
 // ---- small helpers ----
+
+/** Strict shape check of a contact arriving over the self group: every field, no extras taken over. */
+function validSyncedContact(v: unknown): SyncedContact | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  const key = (x: unknown): x is Bytes => x instanceof Uint8Array && x.length === 32;
+  if (!key(o.identityKey) || !key(o.poolId) || !key(o.poolSecret) || !key(o.trustSecret)) return null;
+  if (o.id !== hex(o.identityKey)) return null;
+  if (typeof o.displayName !== 'string' || o.displayName.length > 200) return null;
+  if (o.state !== 'pending' && o.state !== 'trusted' && o.state !== 'revoked') return null;
+  if (!Number.isSafeInteger(o.trustedAt) || (o.trustedAt as number) < 0) return null;
+  if (!Number.isSafeInteger(o.trustCursor) || (o.trustCursor as number) < 0) return null;
+  return {
+    id: o.id,
+    identityKey: o.identityKey.slice(),
+    poolId: o.poolId.slice(),
+    poolSecret: o.poolSecret.slice(),
+    trustSecret: o.trustSecret.slice(),
+    displayName: o.displayName,
+    state: o.state,
+    trustedAt: o.trustedAt as number,
+    trustCursor: o.trustCursor as number,
+  };
+}
 
 const newId = (): string => b64url(randomBytes(16));
 
