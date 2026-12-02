@@ -9,5 +9,5 @@ expect.extend(matchers);
 
 afterEach(() => {
   cleanup();
-  localStorage.clear();
+  globalThis.localStorage?.clear(); // absent in the node environment
 });

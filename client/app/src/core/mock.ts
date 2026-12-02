@@ -422,6 +422,13 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       await wipe();
     },
     usage: async () => ({ usageBytes: 182 * MiB, quotaBytes: 1024 * MiB }),
+    async enableNotifications(subscription) {
+      await wait(null);
+      if (!/^https:\/\//.test(subscription.endpoint)) throw new Error('bad-subscription');
+    },
+    disableNotifications: async () => undefined,
+    // A fixed, well-formed uncompressed P-256 point: the mock never reaches a push service.
+    vapidPublicKey: async () => Uint8Array.from({ length: 65 }, (_, i) => (i === 0 ? 4 : i)),
 
     admin: {
       async createInvite(expiresHours = 48) {
