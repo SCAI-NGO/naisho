@@ -347,6 +347,7 @@ class NaishoClient implements Naisho {
       // server would refuse it, and an extra request would make this login look different from a normal one.
       wipe(hit!.exportKey);
       await this.api.loginFinish({ loginId: start.loginId, slot: 1, finishLoginRequest: hit!.finishLoginRequest }).catch(() => undefined);
+      await this.decoyFollowUp();
       await this.wipeLocal();
       return { kind: 'fresh' };
     }
@@ -389,6 +390,41 @@ class NaishoClient implements Naisho {
       return { kind: 'link-required' };
     }
     return fail('login-failed');
+  }
+
+  /**
+   * After a duress login, the requests a normal login makes next (spec §8): the realtime connection with a session
+   * and the KeyPackage upload with a bearer token, both random (the server answers them as unauthorised), with
+   * real-sized bodies. On the network the duress login then looks like a normal one (audit L4).
+   */
+  private async decoyFollowUp(): Promise<void> {
+    try {
+      const ws = new this.WS(this.wsUrl);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => ws.send(encode({ t: 'auth', session: b64url(randomBytes(32)) }));
+      ws.onmessage = ws.onerror = ws.onclose = null;
+      setTimeout(() => ws.close(), 2_000);
+    } catch {
+      // nothing to pretend with
+    }
+    const mls = MlsClient.generate();
+    try {
+      const s = na();
+      const idk = s.crypto_sign_keypair();
+      const deviceId = b64url(randomBytes(16));
+      mls.setCredential(makeCredential({ pk: idk.publicKey, sk: idk.privateKey }, deviceId, mls.signaturePublicKey()));
+      wipe(idk.privateKey);
+      const poolId = randomBytes(32);
+      const poolSecret = randomBytes(32);
+      const route = randomBytes(32);
+      const kps = mls.keyPackages(KEY_PACKAGES_PER_LOGIN, true) as Bytes[];
+      const entries = await Promise.all(kps.map((kp) => sealPoolEntry(poolId, poolSecret, deviceId, kp, route)));
+      this.api.token = b64url(randomBytes(32));
+      await this.api.uploadKeyPackages(poolId, deviceId, entries.slice(0, -1), entries[entries.length - 1]!).catch(() => undefined);
+    } finally {
+      this.api.token = undefined;
+      mls.free();
+    }
   }
 
   async logout(): Promise<void> {

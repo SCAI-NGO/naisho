@@ -613,3 +613,26 @@ describe('L3: only the day of a message is in the clear at rest', () => {
     expect((await a.n.messages(chat, sent[3]!.at, 2)).map((m) => m.text)).toEqual(['n1', 'n2']);
   });
 });
+
+describe('L4: a duress login looks like a normal one on the network', () => {
+  it('makes the same requests after login/finish, with bodies of the same size', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    await a.n.setDuressPassword('pw-alice', 'duress');
+    const pattern = async (password: string) => {
+      await a.n.logout();
+      const from = server.requests.length;
+      await a.n.login('login-alice', password);
+      await sleep(300);
+      const reqs = server.requests.slice(from);
+      const after = reqs.slice(reqs.findIndex((r) => r.path === '/api/v1/login/finish') + 1);
+      return after.map((r) => `${r.method} ${r.path.replace(/[A-Za-z0-9_-]{16,}/g, ':')}`).sort();
+    };
+    const normal = await pattern('pw-alice');
+    const sizes = [...server.loginFinishSizes];
+    const duress = await pattern('duress');
+    expect(normal).toEqual(['POST /api/v1/pools/:/keypackages', 'WS /api/v1/ws']);
+    expect(duress).toEqual(normal);
+    expect(new Set([...sizes, ...server.loginFinishSizes])).toEqual(new Set([1024]));
+  });
+});

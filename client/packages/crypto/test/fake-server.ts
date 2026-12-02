@@ -626,6 +626,7 @@ class FakeSocket implements WebSocketLike {
   ) {
     if (!url.startsWith('wss://naisho.test/api/v1/ws')) throw new Error('bad url');
     server.sockets.add(this);
+    server.requests.push({ method: 'WS', path: '/api/v1/ws', at: Date.now() });
     setTimeout(() => {
       if (this.readyState !== 0) return;
       this.readyState = 1;

@@ -279,7 +279,7 @@ Server, in two steps that the client cannot interrupt (audit H1: the request's c
 
 The account's other devices learn it at their next login attempt (generic failure → local data stays encrypted under an MK whose wraps no longer exist). Only "Destroy my account now" (a full session) posts a wipe signal on the account signal route first, which online own devices act on. A duress login does not: it has no session to post with, and an extra request would make it look different from a normal login.
 
-The duress client must not show anything distinguishing during the event: the same spinner as a normal login, then the first-run screen.
+The duress client must not show anything distinguishing during the event: the same spinner as a normal login, then the first-run screen. On the network it makes the requests a normal login makes next: every `login/finish` body is padded to 1024 bytes (§4.2), and after a duress finish the client opens the WebSocket with a random session and posts real-sized KeyPackage entries for a random pool with a random bearer token (the server answers both as unauthorised) before it wipes (audit L4).
 
 ---
 
