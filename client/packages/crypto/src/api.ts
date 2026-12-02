@@ -4,6 +4,29 @@
 
 import { type Bytes, b64url, fromB64url } from './bytes.js';
 import type { AdminSettings, InstanceInfo } from './facade.js';
+import { randomBytes } from './sodium.js';
+
+/** Every `login/finish` body is exactly this long (both slots, reauthentication too), so its size names no slot. */
+export const LOGIN_FINISH_SIZE = 1024;
+
+/**
+ * Serialises `obj` with a trailing `pad` field (canonical base64url of random bytes) so the JSON text is exactly
+ * `size` characters. Base64url cannot have a length of 4k+1, so in that case one space after the opening brace
+ * takes up the odd character.
+ */
+export function padJson(obj: Record<string, unknown>, size: number): string {
+  const base = JSON.stringify({ ...obj, pad: '' });
+  let n = size - base.length;
+  if (n < 0) throw new Error('api: body too large to pad');
+  let lead = '';
+  if (n % 4 === 1) {
+    lead = ' ';
+    n -= 1;
+  }
+  const bytes = Math.floor(n / 4) * 3 + (n % 4 === 2 ? 1 : n % 4 === 3 ? 2 : 0);
+  const pad = b64url(randomBytes(bytes));
+  return `{${lead}${base.slice(1, -2)}${pad}"}`;
+}
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -24,12 +47,13 @@ export interface LoginFinishResult {
   isAdmin?: boolean;
   pendingDeviceId?: string;
   jericho?: boolean;
+  reauthToken?: string;
 }
 
-export interface ClaimedKeyPackage {
+/** A claimed pool entry: AEAD(poolKey, { keyPackage, welcomeRoute }), opened by the caller. */
+export interface ClaimedEntry {
   deviceId: string;
-  welcomeRoute: Bytes;
-  keyPackage: Bytes;
+  entry: Bytes;
 }
 
 export interface RouteMessage {
@@ -56,13 +80,17 @@ export class Api {
     private readonly fetchFn: FetchFn = (i, init) => fetch(i, init),
   ) {}
 
-  private async call<T>(method: string, path: string, body?: unknown, raw?: Bytes): Promise<T> {
+  private async call<T>(method: string, path: string, body?: unknown, raw?: Bytes, extra?: { reauth?: string; json?: string }): Promise<T> {
     const headers: Record<string, string> = {};
     if (this.token) headers.authorization = `Bearer ${this.token}`;
+    if (extra?.reauth) headers['x-naisho-reauth'] = extra.reauth;
     let payload: BodyInit | undefined;
     if (raw) {
       headers['content-type'] = 'application/octet-stream';
       payload = raw as BodyInit;
+    } else if (extra?.json !== undefined) {
+      headers['content-type'] = 'application/json';
+      payload = extra.json;
     } else if (body !== undefined) {
       headers['content-type'] = 'application/json';
       payload = JSON.stringify(body);
@@ -91,14 +119,15 @@ export class Api {
     return { version: r.version, retention: r.retention, limits: { maxFileBytes: r.maxFileBytes, maxGroupMembers: r.maxGroupMembers } };
   }
 
-  registerStart(code: string, loginName: string, registrationRequest: string) {
-    return this.call<{ registrationId: string; accountId: string; registrationResponse: string }>('POST', '/api/v1/register/start', { code, loginName, registrationRequest });
+  /** Both OPAQUE slots are always registered (slot 1 with a discarded random password when no duress is set). */
+  registerStart(code: string, loginName: string, registrationRequests: [string, string]) {
+    return this.call<{ registrationId: string; accountId: string; registrationResponses: [string, string] }>('POST', '/api/v1/register/start', { code, loginName, registrationRequests });
   }
 
-  registerFinish(registrationId: string, registrationRecord: string, devicePublicKey: Bytes, wrappedMk: Bytes) {
+  registerFinish(registrationId: string, registrationRecords: [string, string], devicePublicKey: Bytes, wrappedMk: Bytes) {
     return this.call<{ accountId: string; deviceId: string; session: string; isAdmin?: boolean }>('POST', '/api/v1/register/finish', {
       registrationId,
-      registrationRecord,
+      registrationRecords,
       devicePublicKey: b64url(devicePublicKey),
       wrappedMk: b64url(wrappedMk),
     });
@@ -108,28 +137,35 @@ export class Api {
     return this.call<{ loginId: string; loginResponses: [string, string] }>('POST', '/api/v1/login/start', { loginName, startLoginRequests });
   }
 
-  loginFinish(body: { loginId: string; slot: 0 | 1; finishLoginRequest: string; deviceId?: string; deviceSignature?: Bytes; devicePublicKey?: Bytes }) {
-    return this.call<LoginFinishResult>('POST', '/api/v1/login/finish', {
-      ...body,
-      deviceSignature: body.deviceSignature && b64url(body.deviceSignature),
-      devicePublicKey: body.devicePublicKey && b64url(body.devicePublicKey),
-    });
+  /** The body is padded to LOGIN_FINISH_SIZE, so a duress (slot 1) finish has the size of a normal one. */
+  loginFinish(body: { loginId: string; slot: 0 | 1; finishLoginRequest: string; deviceId?: string; deviceSignature?: Bytes; devicePublicKey?: Bytes; reauth?: true }) {
+    const json = padJson(
+      {
+        ...body,
+        deviceSignature: body.deviceSignature && b64url(body.deviceSignature),
+        devicePublicKey: body.devicePublicKey && b64url(body.devicePublicKey),
+      },
+      LOGIN_FINISH_SIZE,
+    );
+    return this.call<LoginFinishResult>('POST', '/api/v1/login/finish', undefined, undefined, { json });
   }
 
   logout() {
     return this.call<void>('POST', '/api/v1/logout');
   }
 
-  opaqueStart(slot: 0 | 1, registrationRequest: string) {
-    return this.call<{ registrationResponse: string }>('POST', '/api/v1/account/opaque/start', { slot, registrationRequest });
+  opaqueStart(slot: 0 | 1, registrationRequest: string, reauth: string) {
+    return this.call<{ registrationResponse: string }>('POST', '/api/v1/account/opaque/start', { slot, registrationRequest }, undefined, { reauth });
   }
 
-  opaqueFinish(slot: 0 | 1, registrationRecord: string, rewraps?: { deviceId: string; wrappedMk: Bytes }[]) {
-    return this.call<void>('POST', '/api/v1/account/opaque/finish', {
-      slot,
-      registrationRecord,
-      rewraps: rewraps?.map((r) => ({ deviceId: r.deviceId, wrappedMk: b64url(r.wrappedMk) })),
-    });
+  opaqueFinish(slot: 0 | 1, registrationRecord: string, reauth: string, rewraps?: { deviceId: string; wrappedMk: Bytes }[]) {
+    return this.call<void>(
+      'POST',
+      '/api/v1/account/opaque/finish',
+      { slot, registrationRecord, rewraps: rewraps?.map((r) => ({ deviceId: r.deviceId, wrappedMk: b64url(r.wrappedMk) })) },
+      undefined,
+      { reauth },
+    );
   }
 
   async wraps(): Promise<{ deviceId: string; wrappedMk: Bytes }[]> {
@@ -137,16 +173,12 @@ export class Api {
     return r.map((w) => ({ deviceId: w.deviceId, wrappedMk: fromB64url(w.wrappedMk) }));
   }
 
-  deleteDuress() {
-    return this.call<void>('DELETE', '/api/v1/account/opaque/1');
-  }
-
   account() {
     return this.call<{ usageBytes: number; quotaBytes: number }>('GET', '/api/v1/account');
   }
 
-  jericho() {
-    return this.call<{ jericho: true }>('POST', '/api/v1/account/jericho');
+  jericho(reauth: string) {
+    return this.call<{ jericho: true }>('POST', '/api/v1/account/jericho', undefined, undefined, { reauth });
   }
 
   // Routes (HTTP fallback of the WebSocket)
@@ -174,17 +206,18 @@ export class Api {
     return this.call<void>('PUT', `/api/v1/pools/${b64url(poolId)}`);
   }
 
-  uploadKeyPackages(poolId: Bytes, deviceId: string, welcomeRoute: Bytes, keyPackages: Bytes[]) {
+  /** Entries are sealed under the pool key: the server never sees KeyPackages or welcome routes. */
+  uploadKeyPackages(poolId: Bytes, deviceId: string, entries: Bytes[], lastResort: Bytes) {
     return this.call<void>('POST', `/api/v1/pools/${b64url(poolId)}/keypackages`, {
       deviceId,
-      welcomeRoute: b64url(welcomeRoute),
-      keyPackages: keyPackages.map(b64url),
+      entries: entries.map(b64url),
+      lastResort: b64url(lastResort),
     });
   }
 
-  async claimKeyPackages(poolId: Bytes): Promise<ClaimedKeyPackage[]> {
-    const r = await this.call<{ deviceId: string; welcomeRoute: string; keyPackage: string }[]>('POST', `/api/v1/pools/${b64url(poolId)}/claim`);
-    return r.map((k) => ({ deviceId: k.deviceId, welcomeRoute: fromB64url(k.welcomeRoute), keyPackage: fromB64url(k.keyPackage) }));
+  async claimKeyPackages(poolId: Bytes): Promise<ClaimedEntry[]> {
+    const r = await this.call<{ deviceId: string; entry: string }[]>('POST', `/api/v1/pools/${b64url(poolId)}/claim`);
+    return r.map((k) => ({ deviceId: k.deviceId, entry: fromB64url(k.entry) }));
   }
 
   // SSK wraps
@@ -218,12 +251,12 @@ export class Api {
     return this.call<void>('PUT', '/api/v1/devices/self/wrap', { wrappedMk: b64url(wrappedMk) });
   }
 
-  approveDevice(deviceId: string) {
-    return this.call<void>('POST', `/api/v1/devices/${encodeURIComponent(deviceId)}/approve`);
+  approveDevice(deviceId: string, reauth: string) {
+    return this.call<void>('POST', `/api/v1/devices/${encodeURIComponent(deviceId)}/approve`, undefined, undefined, { reauth });
   }
 
-  deleteDevice(deviceId: string) {
-    return this.call<void>('DELETE', `/api/v1/devices/${encodeURIComponent(deviceId)}`);
+  deleteDevice(deviceId: string, reauth: string) {
+    return this.call<void>('DELETE', `/api/v1/devices/${encodeURIComponent(deviceId)}`, undefined, undefined, { reauth });
   }
 
   // Blobs

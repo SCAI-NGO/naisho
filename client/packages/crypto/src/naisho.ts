@@ -34,6 +34,7 @@ import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChan
 import { type AttachmentRef, MAX_TEXT, MAX_THUMBNAIL, type Payload, type SyncedContact, decodePayload, encodePayload } from './messages.js';
 import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
 import { opaqueLogin, opaqueReady, opaqueRegister } from './opaque.js';
+import { openPoolEntry, sealPoolEntry } from './pool.js';
 import { safetyCode } from './safety.js';
 import { na, randomBytes, ready, wipe } from './sodium.js';
 import { openStored, sealStored, sskWrapId, unwrapSsk, wrapSsk } from './ssk.js';
@@ -56,6 +57,7 @@ interface AccountState {
   identity: IdentityKeys;
   ssk: Bytes;
   poolId: Bytes;
+  poolSecret: Bytes; // seals the pool entries (KeyPackage + welcome route); shared with contacts in the trust code
   displayName: string;
   signalRoute: Bytes;
   signalKey: Bytes;
@@ -239,9 +241,14 @@ class NaishoClient implements Naisho {
     const invite = parseInviteCode(inviteCode);
     if (invite.instanceUrl !== this.api.base) fail('invite-for-another-instance');
     if (!loginName.trim() || !password) fail('missing-credentials');
+    // Both slots always get a record (the server must not learn whether a duress password exists): slot 1 starts
+    // with a random password that is discarded at once.
     const reg = opaqueRegister(password);
-    const start = await this.api.registerStart(invite.secret, loginName.trim(), reg.registrationRequest);
-    const { registrationRecord, exportKey } = reg.finish(start.registrationResponse);
+    const dummy = opaqueRegister(b64url(randomBytes(32)));
+    const start = await this.api.registerStart(invite.secret, loginName.trim(), [reg.registrationRequest, dummy.registrationRequest]);
+    const { registrationRecord, exportKey } = reg.finish(start.registrationResponses[0]);
+    const slot1 = dummy.finish(start.registrationResponses[1]);
+    wipe(slot1.exportKey);
 
     const s = na();
     const mk = randomBytes(32);
@@ -250,7 +257,11 @@ class NaishoClient implements Naisho {
     const idk = s.crypto_sign_keypair();
     const wrappedMk = await wrapMk(mk, deviceSecret, exportKey, start.accountId, deviceAuth.publicKey);
     wipe(exportKey);
-    const fin = await this.api.registerFinish(start.registrationId, registrationRecord, deviceAuth.publicKey, wrappedMk);
+    const fin = await this.api.registerFinish(start.registrationId, [registrationRecord, slot1.registrationRecord], deviceAuth.publicKey, wrappedMk).catch((e) => {
+      // The name was taken in the meantime; the invite is not consumed, so the app can start over.
+      if (e instanceof ApiError && e.status === 409) fail('login-name-taken');
+      throw e;
+    });
 
     await this.secure.set('device-secret', deviceSecret);
     await this.secure.set('device-auth-sk', deviceAuth.privateKey);
@@ -264,6 +275,7 @@ class NaishoClient implements Naisho {
       identity: { pk: idk.publicKey, sk: idk.privateKey },
       ssk: randomBytes(32),
       poolId: randomBytes(32),
+      poolSecret: randomBytes(32),
       displayName: displayName.trim().slice(0, 200),
       signalRoute: randomBytes(32),
       signalKey: randomBytes(32),
@@ -466,7 +478,8 @@ class NaishoClient implements Naisho {
 
     await this.run(async () => {
       const kps = c.mls.keyPackages(KEY_PACKAGES_PER_LOGIN, true) as Bytes[];
-      await this.api.uploadKeyPackages(account.poolId, deviceId, device.welcomeRoute, kps);
+      const entries = await Promise.all(kps.map((kp) => sealPoolEntry(account.poolId, account.poolSecret, deviceId, kp, device.welcomeRoute)));
+      await this.api.uploadKeyPackages(account.poolId, deviceId, entries.slice(0, -1), entries[entries.length - 1]!);
       await this.save(c);
       await this.purge(c);
     });
@@ -540,15 +553,15 @@ class NaishoClient implements Naisho {
         const ct = c.contacts.get(t.cid);
         if (!ct) return;
         ct.trustCursor = s;
-        await this.handleTrust(c, ct, b);
+        if (k === 'signal') await this.handleTrust(c, ct, b);
         break;
       }
       case 'signal':
         c.device.signalCursor = s;
-        await this.handleSignal(c, b);
+        if (k === 'signal') await this.handleSignal(c, b);
         return;
       case 'link':
-        t.onMessage(b);
+        if (k === 'signal') t.onMessage(b);
         return;
     }
     await this.save(c);
@@ -618,10 +631,17 @@ class NaishoClient implements Naisho {
   /** Fetches what is on the group's current route over HTTP and processes it (used after `epoch-closed`). */
   private async catchUp(c: Ctx, g: GroupRec): Promise<void> {
     const route = g.route;
-    for (const m of await this.api.getRoute(route, g.cursor)) {
-      if (!equal(route, g.route) || g.compromised) break;
-      await this.handleGroupMessage(c, g, m.k, m.b);
-      if (equal(route, g.route)) g.cursor = m.s;
+    // Pages are capped (500 messages, ~8 MiB): keep paging until an empty page.
+    for (;;) {
+      const page = await this.api.getRoute(route, g.cursor);
+      if (!page.length) return;
+      for (const m of page) {
+        if (!equal(route, g.route) || g.compromised) return;
+        if (m.s <= g.cursor) continue;
+        await this.handleGroupMessage(c, g, m.k, m.b);
+        if (!equal(route, g.route)) return;
+        g.cursor = m.s;
+      }
     }
   }
 
@@ -983,6 +1003,7 @@ class NaishoClient implements Naisho {
       id: ct.id,
       identityKey: ct.identityKey,
       poolId: ct.poolId,
+      poolSecret: ct.poolSecret,
       trustSecret: ct.trustSecret,
       displayName: ct.displayName,
       state: ct.state,
@@ -997,7 +1018,7 @@ class NaishoClient implements Naisho {
     const c = this.c;
     const s = na();
     const eph = s.crypto_box_keypair();
-    const mine: TrustCode = { identityKey: c.account.identity.pk, eph: eph.publicKey, nonce: randomBytes(16), poolId: c.account.poolId };
+    const mine: TrustCode = { identityKey: c.account.identity.pk, eph: eph.publicKey, nonce: randomBytes(16), poolId: c.account.poolId, poolSecret: c.account.poolSecret };
     let contactId: string | undefined;
     let cancelled = false;
     const self = this;
@@ -1017,6 +1038,7 @@ class NaishoClient implements Naisho {
             id,
             identityKey: theirs.identityKey,
             poolId: theirs.poolId,
+            poolSecret: theirs.poolSecret,
             trustSecret: keys.trustSecret,
             displayName: prev?.displayName ?? '',
             state: 'pending',
@@ -1188,21 +1210,23 @@ class NaishoClient implements Naisho {
   }
 
   /** Claims KeyPackages of an account and keeps only those that really belong to it (and not to `skipDevice`). */
-  private async claimFor(c: Ctx, poolId: Bytes, identityKey: Bytes, skipDevice?: string): Promise<{ kps: Bytes[]; routes: Bytes[] }> {
+  private async claimFor(c: Ctx, poolId: Bytes, poolSecret: Bytes, identityKey: Bytes, skipDevice?: string): Promise<{ kps: Bytes[]; routes: Bytes[] }> {
     const kps: Bytes[] = [];
     const routes: Bytes[] = [];
     for (const k of await this.api.claimKeyPackages(poolId)) {
       if (k.deviceId === skipDevice) continue;
+      const e = await openPoolEntry(poolId, poolSecret, k.deviceId, k.entry);
+      if (!e) continue;
       let info: MemberInfo;
       try {
-        info = c.mls.keyPackageInfo(k.keyPackage) as MemberInfo;
+        info = c.mls.keyPackageInfo(e.keyPackage) as MemberInfo;
       } catch {
         continue;
       }
       const cred = verifyCredential(info.credential, info.sigKey);
       if (!cred || !equal(cred.identityKey, identityKey) || cred.deviceId !== k.deviceId) continue;
-      kps.push(k.keyPackage);
-      routes.push(k.welcomeRoute);
+      kps.push(e.keyPackage);
+      routes.push(e.welcomeRoute);
     }
     return { kps, routes };
   }
@@ -1212,8 +1236,8 @@ class NaishoClient implements Naisho {
     const g: GroupRec = { groupId: gid, kind, name, peer: peer?.id, route: this.routeOf(c, gid), cursor: 0 };
     c.groups.set(hex(gid), g);
     this.watch(c, g.route, { type: 'group', gid: hex(gid) });
-    const own = await this.claimFor(c, c.account.poolId, c.account.identity.pk, c.deviceId);
-    const theirs = peer ? await this.claimFor(c, peer.poolId, peer.identityKey) : { kps: [], routes: [] };
+    const own = await this.claimFor(c, c.account.poolId, c.account.poolSecret, c.account.identity.pk, c.deviceId);
+    const theirs = peer ? await this.claimFor(c, peer.poolId, peer.poolSecret, peer.identityKey) : { kps: [], routes: [] };
     if (peer && !theirs.kps.length) {
       await this.dropGroup(c, g);
       fail('contact-has-no-devices');
@@ -1302,7 +1326,7 @@ class NaishoClient implements Naisho {
     if (!needed.every((a) => pr.votes.get(a) === true)) return;
     const ct = c.contacts.get(pr.candidate);
     if (ct?.state !== 'trusted') return finish(false);
-    const { kps, routes } = await this.claimFor(c, ct.poolId, ct.identityKey);
+    const { kps, routes } = await this.claimFor(c, ct.poolId, ct.poolSecret, ct.identityKey);
     if (!kps.length) return finish(false);
     const ok = await this.groupCommit(c, g, () => c.mls.addMembers(g.groupId, kps) as CommitOut, routes).catch(() => false);
     finish(ok);
@@ -1483,10 +1507,12 @@ class NaishoClient implements Naisho {
     return (await this.api.devices()).map((d) => ({ deviceId: d.deviceId, createdAt: d.createdAt, current: d.deviceId === c.deviceId, pending: d.pending }));
   }
 
-  async removeDevice(deviceId: string): Promise<void> {
+  async removeDevice(deviceId: string, password: string): Promise<void> {
     const c = this.c;
     if (deviceId === c.deviceId) fail('cannot-remove-current-device');
-    await this.api.deleteDevice(deviceId);
+    const { token, exportKey } = await this.reauth(password);
+    wipe(exportKey);
+    await this.api.deleteDevice(deviceId, token);
     await this.run(async () => {
       for (const g of [...c.groups.values()]) {
         if (g.compromised) continue;
@@ -1540,12 +1566,15 @@ class NaishoClient implements Naisho {
         await self.publish(c, k.route, 'signal', answer);
         return { confirmationCode: await confirmationCode(channel, helloCt, answer) };
       },
-      async approve(onProgress) {
+      async approve(password, onProgress) {
         if (cancelled || !channel || !device) fail('link-not-ready');
         const k = await started;
         const ch = channel!;
         const dev = device!;
         try {
+          // The password first: nothing leaves this device for the new one without it.
+          let reauth = await self.reauth(password);
+          wipe(reauth.exportKey);
           const listed = (await self.api.devices()).find((d) => d.deviceId === dev.pendingDeviceId);
           if (!listed || !listed.pending || !listed.devicePublicKey || !equal(listed.devicePublicKey, dev.devicePublicKey)) fail('link-device-mismatch');
 
@@ -1577,7 +1606,13 @@ class NaishoClient implements Naisho {
             }
           }, LINK_TTL_MS);
           const r = decode(open(ch, readyMsg, utf8('naisho/v1/link/ready'))) as { welcomeRoute: Bytes; keyPackages: Bytes[] };
-          await self.api.approveDevice(dev.pendingDeviceId);
+          await self.api.approveDevice(dev.pendingDeviceId, reauth.token).catch(async (e) => {
+            // The token lives 5 minutes; a slow transfer may have outlived it.
+            if (!(e instanceof ApiError && e.status === 403)) throw e;
+            reauth = await self.reauth(password);
+            wipe(reauth.exportKey);
+            await self.api.approveDevice(dev.pendingDeviceId, reauth.token);
+          });
           await self.publish(c, k.route, 'signal', seal(ch, encode({ t: 'approved' }), utf8('naisho/v1/link/approved')));
 
           // Add the new device to the self group and every group of the account.
@@ -1628,7 +1663,7 @@ class NaishoClient implements Naisho {
         keys = await linkKeys(secret);
         const route = b64url(keys.route);
         socket = new RouteSocket(self.wsUrl, () => pending!.token, self.WS, {
-          onMessage: (_r, _s, _k, b) => inbox.push(b),
+          onMessage: (_r, _s, k, b) => k === 'signal' && inbox.push(b),
           onRevoked: () => undefined,
           onConnection: () => undefined,
           cursor: () => 0,
@@ -1722,52 +1757,92 @@ class NaishoClient implements Naisho {
 
   // ---- passwords, duress, Jericho ----
 
+  /** Checks a password locally (never finishes the login on the server). The caller wipes the export key. */
   private async verifyPassword(password: string): Promise<{ slot: 0 | 1; exportKey: Bytes } | null> {
     const remembered = (await this.rememberedLogin()) ?? fail('no-login-name');
     const l = opaqueLogin(password);
     const start = await this.api.loginStart(remembered!.loginName, l.startLoginRequests);
-    // Never finish this login on the server: it only checks the password locally.
     const hit = l.finish(start.loginResponses);
     return hit && { slot: hit.slot, exportKey: hit.exportKey };
+  }
+
+  /**
+   * Re-authentication for sensitive calls (spec §4.4): a full OPAQUE login bound to the current session gives a
+   * single-use token. The duress password here runs Jericho, exactly as at the login screen.
+   */
+  private async reauth(password: string): Promise<{ token: string; exportKey: Bytes }> {
+    this.c;
+    const remembered = (await this.rememberedLogin()) ?? fail('no-login-name');
+    const l = opaqueLogin(password);
+    const start = await this.api.loginStart(remembered!.loginName, l.startLoginRequests);
+    const hit = l.finish(start.loginResponses);
+    if (!hit) fail('wrong-password');
+    const res = await this.api.loginFinish({ loginId: start.loginId, slot: hit!.slot, finishLoginRequest: hit!.finishLoginRequest, reauth: true }).catch((e) => {
+      wipe(hit!.exportKey);
+      if (e instanceof ApiError && e.status === 401) fail('wrong-password');
+      throw e;
+    });
+    if (hit!.slot === 1 || res.jericho) {
+      wipe(hit!.exportKey);
+      await this.wipeLocal();
+      this.emit({ type: 'wiped' });
+      return fail('wiped');
+    }
+    if (typeof res.reauthToken !== 'string') {
+      wipe(hit!.exportKey);
+      return fail('reauth-failed');
+    }
+    return { token: res.reauthToken, exportKey: hit!.exportKey };
   }
 
   async changePassword(oldPassword: string, newPassword: string): Promise<void> {
     const c = this.c;
     if (!newPassword || newPassword === oldPassword) fail('bad-new-password');
-    const old = await this.verifyPassword(oldPassword);
-    if (old?.slot !== 0) fail('wrong-password');
     const candidate = await this.verifyPassword(newPassword);
+    if (candidate) wipe(candidate.exportKey);
     if (candidate?.slot === 1) fail('equals-duress-password');
-    const reg = opaqueRegister(newPassword);
-    const { registrationResponse } = await this.api.opaqueStart(0, reg.registrationRequest);
-    const { registrationRecord, exportKey } = reg.finish(registrationResponse);
-    const keys = new Map((await this.api.devices()).map((d) => [d.deviceId, d.devicePublicKey]));
-    const rewraps = [];
-    for (const w of await this.api.wraps()) {
-      const dk = keys.get(w.deviceId) ?? fail('device-key-missing');
-      rewraps.push({ deviceId: w.deviceId, wrappedMk: await rewrapOuter(w.wrappedMk, old!.exportKey, exportKey, c.accountId, dk!) });
+    const old = await this.reauth(oldPassword);
+    let exportKey: Bytes | undefined;
+    try {
+      const reg = opaqueRegister(newPassword);
+      const { registrationResponse } = await this.api.opaqueStart(0, reg.registrationRequest, old.token);
+      const fin = reg.finish(registrationResponse);
+      exportKey = fin.exportKey;
+      const keys = new Map((await this.api.devices()).map((d) => [d.deviceId, d.devicePublicKey]));
+      const rewraps = [];
+      for (const w of await this.api.wraps()) {
+        const dk = keys.get(w.deviceId) ?? fail('device-key-missing');
+        rewraps.push({ deviceId: w.deviceId, wrappedMk: await rewrapOuter(w.wrappedMk, old.exportKey, exportKey, c.accountId, dk!) });
+      }
+      await this.api.opaqueFinish(0, fin.registrationRecord, old.token, rewraps);
+    } finally {
+      wipe(old.exportKey);
+      wipe(exportKey);
     }
-    await this.api.opaqueFinish(0, registrationRecord, rewraps);
-    wipe(old!.exportKey);
-    wipe(exportKey);
   }
 
   async hasDuressPassword(): Promise<boolean> {
     return this.c.account.hasDuress;
   }
 
+  /** Registers slot 1 anew (a real duress password, or a discarded random one to remove it). */
+  private async registerSlot1(currentPassword: string, newSlot1: string): Promise<void> {
+    const { token, exportKey } = await this.reauth(currentPassword);
+    wipe(exportKey);
+    const reg = opaqueRegister(newSlot1);
+    const { registrationResponse } = await this.api.opaqueStart(1, reg.registrationRequest, token);
+    const fin = reg.finish(registrationResponse);
+    wipe(fin.exportKey);
+    await this.api.opaqueFinish(1, fin.registrationRecord, token);
+  }
+
   async setDuressPassword(currentPassword: string, duressPassword: string): Promise<void> {
     const c = this.c;
     if (!duressPassword || duressPassword === currentPassword) fail('duress-equals-password');
-    const cur = await this.verifyPassword(currentPassword);
-    if (cur?.slot !== 0) fail('wrong-password');
     const candidate = await this.verifyPassword(duressPassword);
+    if (candidate) wipe(candidate.exportKey);
     if (candidate?.slot === 0) fail('duress-equals-password');
-    const reg = opaqueRegister(duressPassword);
-    const { registrationResponse } = await this.api.opaqueStart(1, reg.registrationRequest);
-    const { registrationRecord, exportKey } = reg.finish(registrationResponse);
-    wipe(exportKey);
-    await this.api.opaqueFinish(1, registrationRecord);
+    await this.registerSlot1(currentPassword, duressPassword);
     await this.run(async () => {
       c.account.hasDuress = true;
       await this.save(c);
@@ -1775,9 +1850,10 @@ class NaishoClient implements Naisho {
     });
   }
 
-  async removeDuressPassword(): Promise<void> {
+  /** Slot 1 always has a record (spec §4.4): removing the duress password replaces it with a random one. */
+  async removeDuressPassword(password: string): Promise<void> {
     const c = this.c;
-    await this.api.deleteDuress();
+    await this.registerSlot1(password, b64url(randomBytes(32)));
     await this.run(async () => {
       c.account.hasDuress = false;
       await this.save(c);
@@ -1785,9 +1861,11 @@ class NaishoClient implements Naisho {
     });
   }
 
-  async destroyAccount(): Promise<void> {
+  async destroyAccount(password: string): Promise<void> {
+    const { token, exportKey } = await this.reauth(password);
+    wipe(exportKey);
     await this.sendWipeSignal().catch(() => undefined);
-    await this.api.jericho().catch(() => undefined);
+    await this.api.jericho(token).catch(() => undefined);
     await this.wipeLocal();
   }
 

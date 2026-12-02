@@ -77,10 +77,16 @@ export class FakeServer {
   readonly registrations = new Map<string, { code: string; loginHash: string; accountId: string; expires: number }>();
   readonly logins = new Map<string, { accountId: string | null; states: [string, string] }>();
   readonly routes = new Map<string, { msgs: RouteMsg[]; committed: boolean; seq: number }>();
-  readonly pools = new Map<string, { owner: string; devices: Map<string, { welcomeRoute: string; kps: string[]; lastResort?: string }> }>();
+  readonly pools = new Map<string, { owner: string; devices: Map<string, { entries: string[]; lastResort?: string }> }>();
+  /** Re-authentication tokens: token -> { session token, expiry }. */
+  readonly reauths = new Map<string, { session: string; expires: number }>();
+  /** Lengths of every login/finish body (they must all be the same). */
+  readonly loginFinishSizes: number[] = [];
   readonly ssk = new Map<string, { owner: string; wrap: string }>();
   readonly blobs = new Map<string, { owner: string; size: number; chunkSize: number; chunks: Map<number, Uint8Array>; complete: boolean }>();
   readonly sockets = new Set<FakeSocket>();
+  /** Messages per `GET /routes` page (tests lower it to exercise paging). */
+  routePageMessages = 500;
   /** Every request body, for canary checks. */
   readonly log: string[] = [];
   private readonly opaqueSlotKey = randomBytes(32);
@@ -103,10 +109,12 @@ export class FakeServer {
     const raw = init.body instanceof Uint8Array ? init.body : undefined;
     const body = typeof init.body === 'string' ? (JSON.parse(init.body) as Json) : {};
     if (typeof init.body === 'string') this.log.push(init.body);
-    const auth = (init.headers as Record<string, string> | undefined)?.authorization;
+    const headers = (init.headers as Record<string, string> | undefined) ?? {};
+    const auth = headers.authorization;
     const token = auth?.startsWith('Bearer ') ? auth.slice(7) : undefined;
+    if (url.pathname === '/api/v1/login/finish' && typeof init.body === 'string') this.loginFinishSizes.push(init.body.length);
     try {
-      const result = await this.handle(method, url.pathname, url.searchParams, body, raw, token);
+      const result = await this.handle(method, url.pathname, url.searchParams, body, raw, token, headers['x-naisho-reauth']);
       if (result instanceof Response) return result;
       return result === undefined ? new Response(null, { status: 204 }) : json(200, result);
     } catch (e) {
@@ -156,7 +164,14 @@ export class FakeServer {
     return b64url(na().crypto_generichash(32, utf8(`naisho/v1/login${loginName.toLowerCase()}`), null));
   }
 
-  private async handle(method: string, path: string, q: URLSearchParams, body: Json, raw: Uint8Array | undefined, token?: string): Promise<unknown> {
+  /** Sensitive endpoints need a fresh re-authentication token bound to the calling session (spec §4.4). */
+  private requireReauth(token: string | undefined, reauth: string | undefined, consume: boolean): void {
+    const r = reauth ? this.reauths.get(reauth) : undefined;
+    if (!r || r.session !== token || r.expires < Date.now()) throw new HttpError(403, 'reauth-required');
+    if (consume) this.reauths.delete(reauth!);
+  }
+
+  private async handle(method: string, path: string, q: URLSearchParams, body: Json, raw: Uint8Array | undefined, token?: string, reauth?: string): Promise<unknown> {
     const p = path.split('/').filter(Boolean).slice(2); // drop api/v1
     const route = `${method} /${p.map((x, i) => (i > 0 && x !== 'self' && /^(routes|pools|ssk|blobs|devices|invites|accounts|chunks)$/.test(p[i - 1]!) ? ':' : x)).join('/')}`;
     const arg = (i: number) => decodeURIComponent(p[i]!);
@@ -178,8 +193,10 @@ export class FakeServer {
         const accountId = b64url(randomBytes(16));
         const registrationId = b64url(randomBytes(16));
         this.registrations.set(registrationId, { code, loginHash, accountId, expires: Date.now() + 600e3 });
-        const { registrationResponse } = opaque.server.createRegistrationResponse({ serverSetup: this.serverSetup, userIdentifier: accountId, registrationRequest: body.registrationRequest as string });
-        return { registrationId, accountId, registrationResponse };
+        const reqs = body.registrationRequests as [string, string];
+        if (!Array.isArray(reqs) || reqs.length !== 2) throw new HttpError(400, 'bad-request');
+        const registrationResponses = reqs.map((registrationRequest) => opaque.server.createRegistrationResponse({ serverSetup: this.serverSetup, userIdentifier: accountId, registrationRequest }).registrationResponse);
+        return { registrationId, accountId, registrationResponses };
       }
 
       case 'POST /register/finish': {
@@ -189,7 +206,9 @@ export class FakeServer {
         const inv = this.invites.get(reg.code);
         if (!inv || inv.used) throw new HttpError(400, 'invalid-code');
         inv.used = true;
-        const acc: Account = { accountId: reg.accountId, loginHash: reg.loginHash, records: [body.registrationRecord as string, null], isAdmin: inv.admin, createdAt: Date.now(), disabled: false, quotaBytes: this.settings.defaultQuotaBytes, usageBytes: 0 };
+        const recs = body.registrationRecords as [string, string];
+        if (!Array.isArray(recs) || recs.length !== 2 || typeof recs[0] !== 'string' || typeof recs[1] !== 'string') throw new HttpError(400, 'bad-request');
+        const acc: Account = { accountId: reg.accountId, loginHash: reg.loginHash, records: [recs[0], recs[1]], isAdmin: inv.admin, createdAt: Date.now(), disabled: false, quotaBytes: this.settings.defaultQuotaBytes, usageBytes: 0 };
         this.accounts.set(acc.accountId, acc);
         const deviceId = b64url(randomBytes(16));
         this.devices.set(deviceId, { deviceId, accountId: acc.accountId, publicKey: fromB64url(body.devicePublicKey as string), pending: false, wrap: fromB64url(body.wrappedMk as string), createdAt: Date.now() });
@@ -227,6 +246,13 @@ export class FakeServer {
           this.jericho(acc.accountId);
           return { jericho: true };
         }
+        if (body.reauth === true) {
+          const s = token ? this.sessions.get(token) : undefined;
+          if (!s || s.scope !== 'full' || s.accountId !== acc.accountId) throw new HttpError(401, 'unauthorised');
+          const reauthToken = b64url(randomBytes(32));
+          this.reauths.set(reauthToken, { session: token!, expires: Date.now() + 300e3 });
+          return { reauthToken };
+        }
         const dev = typeof body.deviceId === 'string' ? this.devices.get(body.deviceId) : undefined;
         if (dev && dev.accountId === acc.accountId && !dev.pending && typeof body.deviceSignature === 'string') {
           const ok = na().crypto_sign_verify_detached(fromB64url(body.deviceSignature), concat(utf8('naisho/v1/login'), fromB64url(body.loginId as string)), dev.publicKey);
@@ -248,12 +274,14 @@ export class FakeServer {
 
       case 'POST /account/opaque/start': {
         const s = this.session(token);
+        this.requireReauth(token, reauth, false);
         const { registrationResponse } = opaque.server.createRegistrationResponse({ serverSetup: this.serverSetup, userIdentifier: s.accountId, registrationRequest: body.registrationRequest as string });
         return { registrationResponse };
       }
 
       case 'POST /account/opaque/finish': {
         const s = this.session(token);
+        this.requireReauth(token, reauth, true);
         const acc = this.accounts.get(s.accountId)!;
         const slot = body.slot as 0 | 1;
         if (slot === 0) {
@@ -261,6 +289,7 @@ export class FakeServer {
           const active = [...this.devices.values()].filter((d) => d.accountId === s.accountId && !d.pending);
           if (active.some((d) => !rewraps.find((r) => r.deviceId === d.deviceId))) throw new HttpError(400, 'rewraps-required');
           for (const r of rewraps) this.devices.get(r.deviceId)!.wrap = fromB64url(r.wrappedMk);
+          for (const [t, other] of this.sessions) if (other.accountId === s.accountId && t !== token) this.sessions.delete(t);
         }
         acc.records[slot] = body.registrationRecord as string;
         return undefined;
@@ -271,12 +300,6 @@ export class FakeServer {
         return [...this.devices.values()].filter((d) => d.accountId === s.accountId && !d.pending).map((d) => ({ deviceId: d.deviceId, wrappedMk: b64url(d.wrap!) }));
       }
 
-      case 'DELETE /account/opaque/1': {
-        const s = this.session(token);
-        this.accounts.get(s.accountId)!.records[1] = null;
-        return undefined;
-      }
-
       case 'GET /account': {
         const s = this.session(token);
         const a = this.accounts.get(s.accountId)!;
@@ -285,6 +308,7 @@ export class FakeServer {
 
       case 'POST /account/jericho': {
         const s = this.session(token);
+        this.requireReauth(token, reauth, true);
         this.jericho(s.accountId);
         return { jericho: true };
       }
@@ -293,7 +317,16 @@ export class FakeServer {
         this.session(token, 'any');
         const after = Number(q.get('after') ?? 0);
         const r = this.routes.get(arg(1));
-        return (r?.msgs ?? []).filter((m) => m.s > after).slice(0, 500).map((m) => ({ s: m.s, k: m.k, b: b64url(m.b), at: m.at }));
+        // ≤ 500 messages and about 8 MiB per page (spec §5.1); clients page until an empty answer.
+        const out: { s: number; k: string; b: string; at: number }[] = [];
+        let bytes = 0;
+        for (const m of r?.msgs ?? []) {
+          if (m.s <= after) continue;
+          if (out.length >= this.routePageMessages || (out.length && bytes + m.b.length > 8 << 20)) break;
+          bytes += m.b.length;
+          out.push({ s: m.s, k: m.k, b: b64url(m.b), at: m.at });
+        }
+        return out;
       }
 
       case 'POST /routes/:': {
@@ -315,11 +348,12 @@ export class FakeServer {
         const pool = this.pools.get(arg(1));
         if (!pool || pool.owner !== s.accountId) throw new HttpError(403, 'forbidden');
         if (body.deviceId !== s.deviceId) throw new HttpError(403, 'forbidden');
-        const kps = body.keyPackages as string[];
-        const entry = pool.devices.get(s.deviceId!) ?? { welcomeRoute: body.welcomeRoute as string, kps: [] };
-        entry.welcomeRoute = body.welcomeRoute as string;
-        entry.kps.push(...kps.slice(0, -1));
-        entry.lastResort = kps[kps.length - 1];
+        const entries = body.entries as string[];
+        if (!Array.isArray(entries) || entries.length > 100 || typeof body.lastResort !== 'string' || 'keyPackages' in body || 'welcomeRoute' in body) throw new HttpError(400, 'bad-request');
+        const entry = pool.devices.get(s.deviceId!) ?? { entries: [] };
+        entry.entries.push(...entries);
+        entry.entries.splice(0, Math.max(0, entry.entries.length - 100));
+        entry.lastResort = body.lastResort;
         pool.devices.set(s.deviceId!, entry);
         return undefined;
       }
@@ -332,8 +366,8 @@ export class FakeServer {
         for (const [deviceId, d] of pool.devices) {
           const dev = this.devices.get(deviceId);
           if (!dev || dev.pending) continue;
-          const kp = d.kps.shift() ?? d.lastResort;
-          if (kp) out.push({ deviceId, welcomeRoute: d.welcomeRoute, keyPackage: kp });
+          const entry = d.entries.shift() ?? d.lastResort;
+          if (entry) out.push({ deviceId, entry });
         }
         return out;
       }
@@ -379,6 +413,7 @@ export class FakeServer {
 
       case 'POST /devices/:/approve': {
         const s = this.session(token);
+        this.requireReauth(token, reauth, true);
         const d = this.devices.get(arg(1));
         if (!d || d.accountId !== s.accountId || !d.pending || !d.wrap) throw new HttpError(400, 'bad-request');
         d.pending = false;
@@ -388,6 +423,7 @@ export class FakeServer {
 
       case 'DELETE /devices/:': {
         const s = this.session(token);
+        this.requireReauth(token, reauth, true);
         const d = this.devices.get(arg(1));
         if (!d || d.accountId !== s.accountId) throw new HttpError(404, 'not-found');
         this.devices.delete(d.deviceId);

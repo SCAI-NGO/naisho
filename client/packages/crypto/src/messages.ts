@@ -24,6 +24,7 @@ export interface SyncedContact {
   id: string;
   identityKey: Bytes;
   poolId: Bytes;
+  poolSecret: Bytes;
   trustSecret: Bytes;
   displayName: string;
   state: 'pending' | 'trusted' | 'revoked';

@@ -312,7 +312,7 @@ Byte-based per uploader account, charged with the padded size at `POST /blobs`, 
 
 In person, mutual:
 
-1. Each side shows a QR (also as copy/paste code `naisho-trust:`…): `version(1) ‖ identityKey(32) ‖ ephX25519(32) ‖ nonce(16) ‖ poolId(32)` in Crockford base32, groups of five, with a CRC-32 against typos.
+1. Each side shows a QR (also as copy/paste code `naisho-trust:`…): `version(2) ‖ identityKey(32) ‖ ephX25519(32) ‖ nonce(16) ‖ poolId(32) ‖ poolSecret(32)` in Crockford base32, groups of five, with a CRC-32 against typos. `poolSecret` opens the account's sealed KeyPackage pool entries (§6.1); a pool entry's associated data is `poolId ‖ deviceId` (16 raw bytes), so the server cannot move an entry to another device.
 2. Each side scans the other's (or pastes). Both compute `trustSecret = HKDF(X25519(ephA, ephB) ‖ sorted(nonces), "naisho/v1/trust", sorted(identityKeys))`.
 3. Both show the safety code: 6 groups of 5 digits from `SHA-512(sorted(identityKeys))`; the users compare and confirm.
 4. Over the trust route (encrypted with keys from trustSecret, signed with identity keys) they exchange profile (display name, avatar later) and confirm; each side then stores its SSK wrap for the other and the contact becomes **trusted** on both sides only after both confirmations arrived.
