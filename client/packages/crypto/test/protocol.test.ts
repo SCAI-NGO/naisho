@@ -95,6 +95,21 @@ describe('trust and 1:1 chats', () => {
     expect(server.dump()).not.toContain('hi alice');
   });
 
+  it('reconnects and catches up from its cursors after the connection drops', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await a.n.openDirectChat(t.bId);
+    await until(async () => (await b.n.chats()).length === 1, 'bob has the chat');
+    server.dropConnections();
+    const m = await a.n.sendText(chat, 'after the drop');
+    const got = await until(async () => (await b.n.messages(`d:${t.aId}`)).find((x) => x.id === m.id), 'bob catches up');
+    expect(got.text).toBe('after the drop');
+    expect((await b.n.messages(`d:${t.aId}`)).filter((x) => x.id === m.id)).toHaveLength(1);
+    expect(b.events.some((e) => e.type === 'connection' && !e.online)).toBe(true);
+  });
+
   it('cannot message an untrusted or revoked contact', async () => {
     const server = new FakeServer();
     const a = await registered(server, 'alice');
@@ -272,7 +287,7 @@ describe('device linking', () => {
     await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
     await Promise.all([offer.approve(), join.complete()]);
     // Both devices listen on the account signal route before the destruction (the signal is best effort).
-    const signalRoute = b64url(a2.secure.map.get('signal')!.subarray(0, 32));
+    const signalRoute = b64url((a2.n as unknown as { ctx: { account: { signalRoute: Uint8Array } } }).ctx.account.signalRoute);
     await until(() => [...server.sockets].filter((s) => s.routes.has(signalRoute)).length === 2, 'both devices subscribed');
     await a.n.destroyAccount();
     await until(() => a2.events.find((e) => e.type === 'wiped'), 'a2 wiped');

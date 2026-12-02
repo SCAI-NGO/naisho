@@ -7,7 +7,7 @@
 import { decode, encode } from '@msgpack/msgpack';
 import { open, seal } from './aead.js';
 import { Api, ApiError, toTime } from './api.js';
-import { encryptBlob, decryptBlob, rechunk, streamOf } from './blobstream.js';
+import { decryptBlob, encryptBlob, encryptedSize, rechunk, streamOf } from './blobstream.js';
 import { type Bytes, b64url, compare, concat, equal, fromB64url, hex, idBytes, utf8 } from './bytes.js';
 import { parseInviteCode } from './codes.js';
 import { type IdentityKeys, makeCredential, verifyCredential } from './credential.js';
@@ -297,8 +297,8 @@ class NaishoClient implements Naisho {
     if (!hit) fail('login-failed');
 
     if (hit!.slot === 1) {
-      // Duress (spec §8): best-effort wipe signal to own devices, then the server's Jericho, then the local wipe.
-      await this.sendWipeSignal(null).catch(() => undefined);
+      // Duress (spec §8): the server's Jericho, then the local wipe. No wipe signal here: without a session the
+      // server would refuse it, and an extra request would make this login look different from a normal one.
       await this.api.loginFinish({ loginId: start.loginId, slot: 1, finishLoginRequest: hit!.finishLoginRequest }).catch(() => undefined);
       await this.wipeLocal();
       return { kind: 'fresh' };
@@ -434,7 +434,6 @@ class NaishoClient implements Naisho {
     };
     this.ctx = c;
     this.pendingLink = undefined;
-    await this.secure.set('signal', concat(account.signalRoute, account.signalKey));
 
     c.socket = new RouteSocket(this.wsUrl, () => this.api.token, this.WS, {
       onMessage: (r, s, k, b) => {
@@ -786,7 +785,7 @@ class NaishoClient implements Naisho {
         if (fromSelf) return;
         for (const id of payload.ids) {
           const rec = (await c.store.getMessage(id)) as MessageRecord | undefined;
-          if (!rec || rec.sender !== 'self' || rec.state === 'delivered') continue;
+          if (!rec || rec.sender !== 'self' || rec.state === 'delivered' || rec.chatId !== this.chatIdOf(g)) continue;
           rec.state = 'delivered';
           await c.store.putMessages([rec]);
           this.emit({ type: 'message-state', chatId: rec.chatId, messageId: id, state: 'delivered' });
@@ -1417,6 +1416,10 @@ class NaishoClient implements Naisho {
     if (rec!.at < Date.now() - c.retention.attachmentsDays * DAY) fail('attachment-expired');
     const ref = variant === 'thumbnail' ? a!.thumbnail ?? fail('no-thumbnail') : a!;
     const status = await this.api.blobStatus(ref!.blobId);
+    // The server's numbers are untrusted: they must match what the sender announced (or a sane thumbnail bound).
+    const limit = variant === 'full' ? encryptedSize(a!.size) : 16 << 20;
+    if (!(status.size > 0 && status.size <= limit && (variant !== 'full' || status.size === limit))) fail('attachment-corrupt');
+    if (!(status.chunkSize >= 1024 && status.chunkSize <= 16 << 20)) fail('attachment-corrupt');
     const count = Math.ceil(status.size / status.chunkSize);
     const api = this.api;
     async function* download() {
@@ -1780,25 +1783,15 @@ class NaishoClient implements Naisho {
   }
 
   async destroyAccount(): Promise<void> {
-    this.c;
-    await this.sendWipeSignal(this.api.token ?? null).catch(() => undefined);
+    await this.sendWipeSignal().catch(() => undefined);
     await this.api.jericho().catch(() => undefined);
     await this.wipeLocal();
   }
 
-  /** Posts the wipe signal on the account signal route (best effort; needs a session to be accepted). */
-  private async sendWipeSignal(token: string | null): Promise<void> {
-    const sig = await this.secure.get('signal');
-    if (!sig || sig.length !== 64) return;
-    const route = sig.subarray(0, 32);
-    const key = sig.subarray(32);
-    const prev = this.api.token;
-    if (token) this.api.token = token;
-    try {
-      await this.api.postRoute(route, 'signal', seal(key, encode({ t: 'wipe' }), route));
-    } finally {
-      this.api.token = prev;
-    }
+  /** Posts the wipe signal to the account's other devices (best effort). */
+  private async sendWipeSignal(): Promise<void> {
+    const c = this.c;
+    await this.api.postRoute(c.account.signalRoute, 'signal', seal(c.account.signalKey, encode({ t: 'wipe' }), c.account.signalRoute));
   }
 
   private async handleSignal(c: Ctx, body: Bytes): Promise<void> {
