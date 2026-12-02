@@ -73,7 +73,7 @@ async function page(browser, name, problems) {
 const shot = async (p, name) => shots && (await p.screenshot({ path: join(shots, `${name}.png`) }));
 const tab = (p, name) => p.getByRole('navigation', { name: 'Main' }).getByRole('link', { name, exact: true }).click();
 
-async function register(p, code, loginName, password, displayName) {
+async function register(p, code, loginName, password, displayName, landing = 'No conversations yet') {
   await p.getByRole('button', { name: 'Join with an invite code' }).click();
   await p.getByRole('textbox', { name: 'Code' }).fill(code);
   await p.getByRole('button', { name: 'Continue' }).click();
@@ -82,7 +82,7 @@ async function register(p, code, loginName, password, displayName) {
   await p.getByLabel('Repeat password').fill(password);
   await p.getByLabel('Display name').fill(displayName);
   await p.getByRole('button', { name: 'Create account' }).click();
-  await p.getByText('No conversations yet').waitFor({ timeout: 30_000 });
+  await p.getByText(landing).waitFor({ timeout: 30_000 });
 }
 
 if (shots) mkdirSync(shots, { recursive: true });
@@ -111,31 +111,25 @@ try {
   await shot(ada, '05-invite');
 
   const bob = await page(browser, 'bob', problems);
-  await register(bob, invite, 'bob-login', 'another long password', 'Bob');
+  if (!invite.includes('!')) throw new Error('the invite carries no trust code');
+  await register(bob, invite, 'bob-login', 'another long password', 'Bob', 'Show this to finish');
 
-  // Trust: each pastes the other's text code, both see the same safety code and confirm.
-  await ada.getByRole('link', { name: 'Back' }).click();
-  await tab(ada, 'Trust');
-  await tab(bob, 'Trust');
-  const codeA = (await ada.getByTestId('share-code').innerText()).trim();
-  const codeB = (await bob.getByTestId('share-code').innerText()).trim();
-  await ada.getByRole('textbox', { name: 'Code' }).fill(codeB);
-  await bob.getByRole('textbox', { name: 'Code' }).fill(codeA);
+  // Invite and trust in one: Ada takes Bob's answer, both see the same safety code and confirm.
+  const answer = (await bob.getByTestId('share-code').innerText()).trim();
+  await ada.getByRole('link', { name: 'Scan their answer' }).first().click();
+  await ada.getByRole('textbox', { name: 'Code' }).fill(answer);
   await ada.getByRole('button', { name: 'Use their code' }).click();
-  await bob.getByRole('button', { name: 'Use their code' }).click();
   const [sa, sb] = [await ada.getByTestId('safety-code').innerText(), await bob.getByTestId('safety-code').innerText()];
   if (sa.replace(/\s+/g, ' ') !== sb.replace(/\s+/g, ' ')) throw new Error('the safety codes differ');
-  await shot(ada, '03-trust');
+  await shot(bob, '03-trust');
   await ada.getByRole('button', { name: 'They match — trust' }).click();
   await bob.getByRole('button', { name: 'They match — trust' }).click();
-  await ada.getByText('now trust each other').waitFor({ timeout: 30_000 });
-  await bob.getByText('now trust each other').waitFor({ timeout: 30_000 });
+  await ada.getByRole('heading', { name: 'Bob' }).waitFor({ timeout: 30_000 });
+  await bob.getByRole('heading', { name: 'Ada' }).waitFor({ timeout: 30_000 });
 
   // Markdown with maths one way, text and an image the other.
-  await ada.getByRole('button', { name: 'Start a chat' }).click();
   await ada.locator('#composer').fill('**Hello Bob.** Euler, as promised: $e^{i\\pi}+1=0$\n\n- end-to-end encrypted\n- gone after 30 days');
   await ada.getByRole('button', { name: 'Send' }).click();
-  await bob.getByRole('button', { name: 'Start a chat' }).click();
   await bob.locator('.katex').first().waitFor({ timeout: 30_000 });
   await bob.locator('#composer').fill('Beautiful. And here is the `verdigris` I mentioned:');
   await bob.getByRole('button', { name: 'Send' }).click();
