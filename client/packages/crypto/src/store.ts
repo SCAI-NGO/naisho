@@ -2,8 +2,10 @@
 //
 // Encrypted local database on IndexedDB. Every value is MessagePack, sealed with the local DB key
 // (HKDF(MK, "naisho/v1/local-db", deviceId)) and bound to its record key. Message records carry two index fields
-// in the clear: a keyed tag of the chat id (so a chat can be listed) and the timestamp (for ordering and the
-// retention purge); message ids are keyed tags as well.
+// in the clear: a keyed tag of the chat id (so a chat can be listed) and the UTC day of the message (for the
+// retention purge and coarse ordering; the exact time is inside the sealed value and messages of a day are ordered
+// in memory); message ids are keyed tags as well. So at rest one sees how many messages each (unnamed) chat had per
+// day, nothing finer (audit L3).
 
 import { decode, encode } from '@msgpack/msgpack';
 import { open, seal } from './aead.js';
@@ -12,6 +14,8 @@ import { hkdf } from './kdf.js';
 import { na } from './sodium.js';
 
 const VERSION = 1;
+const DAY = 86_400_000;
+const day = (at: number): number => Math.floor(at / DAY) * DAY;
 
 function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -111,7 +115,7 @@ export class Store {
     const s = tx.objectStore('msgs');
     for (const m of msgs) {
       const k = this.tag('m', m.id);
-      s.put({ k, c: this.tag('c', m.chatId), at: m.at, v: this.sealValue(`m:${k}`, m) } satisfies MessageRow);
+      s.put({ k, c: this.tag('c', m.chatId), at: day(m.at), v: this.sealValue(`m:${k}`, m) } satisfies MessageRow);
     }
     await done(tx);
   }
@@ -123,24 +127,30 @@ export class Store {
     return row && this.openValue<StoredMessage>(`m:${k}`, row.v);
   }
 
-  /** Newest first, older than `before`. */
+  /** Newest first, older than `before`. Rows are read day by day (newest day first) and sorted in memory. */
   async listMessages(chatId: string, before = Infinity, limit = 50): Promise<StoredMessage[]> {
     const c = this.tag('c', chatId);
     const tx = this.db.transaction('msgs', 'readonly');
-    const range = IDBKeyRange.bound([c, -Infinity], [c, before], false, true);
+    const range = IDBKeyRange.bound([c, -Infinity], [c, before === Infinity ? Infinity : day(before)]);
     const out: StoredMessage[] = [];
     await new Promise<void>((resolve, reject) => {
       const cur = tx.objectStore('msgs').index('chat').openCursor(range, 'prev');
+      let lastDay: number | undefined;
       cur.onerror = () => reject(cur.error);
       cur.onsuccess = () => {
         const c2 = cur.result;
-        if (!c2 || out.length >= limit) return resolve();
-        const row = c2.value as MessageRow;
-        out.push(this.openValue<StoredMessage>(`m:${row.k}`, row.v));
+        const row = c2?.value as MessageRow | undefined;
+        // Stop once we have enough and have finished the day we were in (a day's rows are unordered).
+        if (!c2 || (out.length >= limit && row!.at !== lastDay)) return resolve();
+        const m = this.openValue<StoredMessage>(`m:${row!.k}`, row!.v);
+        if (m.at < before) {
+          out.push(m);
+          lastDay = row!.at;
+        }
         c2.continue();
       };
     });
-    return out;
+    return out.sort((x, y) => y.at - x.at).slice(0, limit);
   }
 
   async allMessages(): Promise<StoredMessage[]> {
@@ -160,13 +170,17 @@ export class Store {
     const tx = this.db.transaction('msgs', 'readwrite');
     let n = 0;
     await new Promise<void>((resolve, reject) => {
-      const cur = tx.objectStore('msgs').index('at').openCursor(IDBKeyRange.upperBound(at, true));
+      // Whole days before `at`'s day go unread; rows of that day itself are opened to compare the exact time.
+      const cur = tx.objectStore('msgs').index('at').openCursor(IDBKeyRange.upperBound(day(at)));
       cur.onerror = () => reject(cur.error);
       cur.onsuccess = () => {
         const c = cur.result;
         if (!c) return resolve();
-        c.delete();
-        n++;
+        const row = c.value as MessageRow;
+        if (row.at < day(at) || this.openValue<StoredMessage>(`m:${row.k}`, row.v).at < at) {
+          c.delete();
+          n++;
+        }
         c.continue();
       };
     });

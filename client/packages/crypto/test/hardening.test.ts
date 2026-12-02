@@ -582,3 +582,34 @@ describe('L2: no keys left in memory after logout', () => {
     expect(exportKey.every((x) => x === 0)).toBe(true);
   });
 });
+
+describe('L3: only the day of a message is in the clear at rest', () => {
+  it('stores day buckets and still orders and pages messages exactly', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await a.n.openDirectChat(t.bId);
+    const sent = [];
+    for (let i = 0; i < 5; i++) {
+      sent.push(await a.n.sendText(chat, `n${i}`));
+      await sleep(5);
+    }
+    const rows = await new Promise<Any[]>((resolve, reject) => {
+      const r = indexedDB.open(a.dbName);
+      r.onsuccess = () => {
+        const q = r.result.transaction('msgs').objectStore('msgs').getAll();
+        q.onsuccess = () => {
+          resolve(q.result);
+          r.result.close();
+        };
+        q.onerror = () => reject(q.error);
+      };
+      r.onerror = () => reject(r.error);
+    });
+    expect(rows.length).toBe(5);
+    for (const row of rows) expect(row.at % 86_400_000).toBe(0);
+    expect((await a.n.messages(chat)).map((m) => m.text)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4']);
+    expect((await a.n.messages(chat, sent[3]!.at, 2)).map((m) => m.text)).toEqual(['n1', 'n2']);
+  });
+});

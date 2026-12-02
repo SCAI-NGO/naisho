@@ -66,7 +66,8 @@ needs the server to agree (marked **server**) or the spec to be updated (marked 
     use: the leaf credential must verify, name the expected identity key and the same deviceId the server listed —
     otherwise a server could slip its own device into a group.
 21. **Local database**: values are sealed with the local DB key; message rows keep a keyed tag of the chat id and the
-    timestamp in the clear (for listing and the retention purge).
+    UTC day of the message in the clear (for listing and the retention purge); the exact time is sealed and a day's
+    messages are ordered in memory (audit L3).
 
 ## Facade additions (no existing signature changed incompatibly)
 
