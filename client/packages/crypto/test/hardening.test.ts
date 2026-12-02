@@ -536,7 +536,7 @@ describe('L1: a hostile server cannot destroy local data', () => {
     const A = a.n as Any;
     const g = A.directGroup(A.ctx, t.bId);
     const r = b64url(g.route);
-    const head = server.routes.get(r)!.seq;
+    const head = server.routes.get(r)?.seq ?? 0;
     for (const sock of server.sockets) if (sock.routes.has(r)) sock.deliver({ t: 'msg', r: fromB64url(r), s: head + 1000, k: 'app', b: randomBytes(600), at: Date.now() });
     await sleep(300);
     const next = await b.n.sendText(chat, 'the next one');
