@@ -1,0 +1,4 @@
+# The client: the crypto core (no React, no DOM UI) and the Capacitor app built on it.
+packages:
+  - client/packages/*
+  - client/app
