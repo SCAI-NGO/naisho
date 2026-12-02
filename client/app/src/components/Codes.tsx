@@ -116,6 +116,12 @@ function WebScanner({ onResult, onClose }: { onResult: (text: string) => void; o
   );
 }
 
+/** A scanned QR code: accepted only with the expected prefix, exactly like pasted text. */
+export function checkScanned(raw: string, prefix: string): { ok: true; code: string } | { ok: false; text: string } {
+  const scanned = raw.trim();
+  return scanned.toLowerCase().startsWith(prefix) ? { ok: true, code: scanned } : { ok: false, text: scanned.slice(0, 4096) };
+}
+
 /** Receives a code: scan with the camera, or paste the text. */
 export function CodeInput({
   prefix,
@@ -166,7 +172,10 @@ export function CodeInput({
         <WebScanner
           onResult={(r) => {
             setScanning(false);
-            onCode(r.trim());
+            // A scanned code is checked like a pasted one; a code of another kind lands in the field, with the error.
+            const scanned = checkScanned(r, prefix);
+            if (scanned.ok) onCode(scanned.code);
+            else setText(scanned.text);
           }}
           onClose={() => setScanning(false)}
         />
