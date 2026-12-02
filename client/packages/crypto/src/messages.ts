@@ -30,6 +30,8 @@ export interface SyncedContact {
   state: 'pending' | 'trusted' | 'revoked';
   trustedAt: number;
   trustCursor: number;
+  deviceList?: Bytes; // the contact's signed device list (spec §6.5)
+  sskSalts?: Bytes[]; // the contact's SSK wrap salts by generation (spec §9); absent = generation 0 only
 }
 
 export type Body =
@@ -40,7 +42,17 @@ export type Body =
   | { type: 'add-vote'; proposalId: string; trust: boolean }
   | { type: 'group-meta'; kind: 'self' | 'direct' | 'group'; name?: string }
   | { type: 'profile'; displayName: string }
-  | { type: 'self-sync'; contact?: SyncedContact; displayName?: string; hasDuress?: boolean };
+  | { type: 'device-list'; list: Bytes }
+  | { type: 'ssk-rekey'; salt: Bytes }
+  | {
+      type: 'self-sync';
+      contact?: SyncedContact;
+      displayName?: string;
+      hasDuress?: boolean;
+      deviceList?: Bytes;
+      ssk?: { key: Bytes; salt: Bytes };
+      signal?: { route: Bytes; key: Bytes };
+    };
 
 export type Payload = { v: 1; id: string; at: number } & Body;
 
@@ -80,6 +92,10 @@ export function decodePayload(bytes: Bytes): Payload | null {
       return (p.kind === 'self' || p.kind === 'direct' || p.kind === 'group') && (p.name === undefined || str(p.name, 200)) ? (p as Payload) : null;
     case 'profile':
       return str(p.displayName, 200) ? (p as Payload) : null;
+    case 'device-list':
+      return bin(p.list) && p.list.length <= 8192 ? (p as Payload) : null;
+    case 'ssk-rekey':
+      return bin(p.salt, 32) ? (p as Payload) : null;
     case 'self-sync':
       return p as Payload; // only accepted from own devices; validated where used
     default:

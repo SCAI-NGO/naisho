@@ -236,6 +236,14 @@ New devices of existing members are added without a vote (their cert is signed b
 
 The devices of one account form a self group. It carries: new/revoked contacts (with their key material), new groups, profile changes, device list changes. Its group id is **pinned** in the account state at registration and moves with the device link (§7); a device accepts exactly one self-group Welcome (the pinned id, own devices only) and applies `self-sync` only from that group. Every synced field is validated strictly (32-byte keys, `id = hex(identityKey)`, known state, integer counters; never the own identity). Reason: any device holding the identity key — a seized one — could otherwise create a second "self" group and push fake trusted contacts. The device link (§7) adds the new device to the self group and the new device then appears in all of the account's groups through Adds committed by any existing own device.
 
+### 6.5 Signed device list
+
+Each account keeps a **device list**, signed with its identity key: `{ l, sig }` with `l = encode({ identityKey, version, devices: [{ deviceId, sigKey }] })` (`sigKey` = the device's MLS signature key) and `sig = Ed25519(identityKey, "naisho/v1/device-list" ‖ l)`. `version` starts at 1 and only grows.
+
+- Distribution: to own devices as `self-sync { deviceList }` in the self group (accepted only from a device on the current list, only if it still lists the receiving device, and only with a higher version); to contacts in the trust `confirm` (§11), as app message `device-list { list }` in every group, sent **before** any commit that adds a device of the account, and inside every Welcome's sealed metadata (`lists`, the members' lists the inviter knows). Contacts accept any correctly signed list of a known, non-revoked contact with a higher version (the signature is what counts, so relaying is fine).
+- Use: a group leaf (Welcome, added or updated in a commit) and a claimed KeyPackage are accepted only if its `(deviceId, sigKey)` is on its account's current list. Reason: the server's device list is not trusted; without this a seized, removed device plus a compelled server could get the removed device re-added (auditor finding H2).
+- **Residual risk** (documented in README): a removed device still holds the identity key, the trust secrets and the master key. It can sign a newer device list that contacts would accept if a malicious member relays it, and it can post a forged `revoke` on a trust route. Own devices never take an own list from outside the self group. Rotating the identity key is a later step.
+
 ---
 
 ## 7. Device linking (decision 8, decision 11)
@@ -250,9 +258,9 @@ A `pending-device` session may use routes (HTTP and WebSocket: the link channel)
 4. A verifies `pendingDeviceId`/`devicePublicKey` against `GET /api/v1/devices` → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]` (own account, pending devices included), then sends over the channel: MK, account state, and local history (≤ retention), chunked (≤ 128 KiB per part).
 5. B computes its MK wrap and calls `PUT /api/v1/devices/self/wrap` `{ wrappedMk }` (pending scope).
 6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve` (with a re-authentication token, §4.5); the server activates the device and upgrades B's session to full scope.
-7. B uploads KeyPackages; A adds B to the self group and to every group of the account.
+7. A signs a new device list with B's `(deviceId, sigKey)` (taken from B's KeyPackages in `ready`, which must all carry the same key), publishes it (§6.5) and sends it to B in `approved { deviceList }`; B checks that it names B and is newer than the transferred one. Then A adds B to the self group and to every group of the account.
 
-`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, push registration. Own devices then remove its leaves from all groups.
+`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, push registration. The removing device then (1) publishes a device list without it (§6.5), (2) removes its leaves from all groups, (3) once the self group no longer contains it, rotates: a new SSK generation (§9) and a new account signal route and key, sent to own devices as `self-sync { ssk: { key, salt }, signal: { route, key } }`; new SSK wraps for every trusted contact; and `ssk-rekey { salt }` in every group the removed device has left. Nothing new goes into a group that still contains the removed device.
 
 ---
 
@@ -281,12 +289,13 @@ The duress client must not show anything distinguishing during the event: the sa
 - Recipients store each received message as `AEAD(HKDF(SSK_sender, "naisho/v1/msg/" ‖ messageId), message)` in the local DB. The sender's SSK is fetched at session start, held in memory only, and dropped on `revoked`.
 - Own sent messages are stored under the own SSK.
 - Revoking trust deletes the wrap for that contact, so the contact loses access to the history at once.
+- **Generations.** A device removal rotates the SSK (§7). Generation *g* > 0 has a random 32-byte `salt_g`, and its wrap uses `HKDF(trustSecret, "naisho/v1/ssk-wrap-key/" ‖ ownerIdentityKey ‖ salt_g)` at `wrapId = HKDF(trustSecret, "naisho/v1/ssk-wrap-id/" ‖ ownerIdentityKey ‖ salt_g)` (generation 0: empty salt, the formulas above). The salt reaches contacts only over MLS (`ssk-rekey { salt }`, after the removal commit), and a new contact in the trust `confirm` (`sskSalt`), so a removed device that knows the trust secret can neither find nor open the new wrap. Older wraps stay, so history stored under older generations stays readable; a revoke deletes every generation's wrap. Stored messages record their generation.
 
 ---
 
 ## 10. Messages and attachments
 
-Application payload inside MLS (MessagePack): `{ v: 1, id, type, at, … }`, `type ∈ { text, attachment, delivered, add-proposal, add-vote, profile, self-sync }`. Text ≤ 64 KiB. Envelope padded to buckets 512 B, 2 KiB, 8 KiB, 32 KiB, 128 KiB, 256 KiB before MLS encryption.
+Application payload inside MLS (MessagePack): `{ v: 1, id, type, at, … }`, `type ∈ { text, attachment, delivered, add-proposal, add-vote, profile, self-sync, device-list, ssk-rekey }`. Text ≤ 64 KiB. Envelope padded to buckets 512 B, 2 KiB, 8 KiB, 32 KiB, 128 KiB, 256 KiB before MLS encryption.
 
 Delivery state: *sent* = server ack; *delivered* = first `delivered` from another account's device (no read receipts). Every receiving device sends `delivered { ids }`, batched per group within 200 ms.
 
@@ -315,7 +324,7 @@ In person, mutual:
 1. Each side shows a QR (also as copy/paste code `naisho-trust:`…): `version(2) ‖ identityKey(32) ‖ ephX25519(32) ‖ nonce(16) ‖ poolId(32) ‖ poolSecret(32)` in Crockford base32, groups of five, with a CRC-32 against typos. `poolSecret` opens the account's sealed KeyPackage pool entries (§6.1); a pool entry's associated data is `poolId ‖ deviceId` (16 raw bytes), so the server cannot move an entry to another device.
 2. Each side scans the other's (or pastes). Both compute `trustSecret = HKDF(X25519(ephA, ephB) ‖ sorted(nonces), "naisho/v1/trust", sorted(identityKeys))`.
 3. Both show the safety code: 6 groups of 5 digits from `SHA-512(sorted(identityKeys))`; the users compare and confirm.
-4. Over the trust route (encrypted with keys from trustSecret, signed with identity keys) they exchange profile (display name, avatar later) and confirm; each side then stores its SSK wrap for the other and the contact becomes **trusted** on both sides only after both confirmations arrived.
+4. Over the trust route (encrypted with keys from trustSecret, signed with identity keys) they exchange profile (display name, avatar later), the signed device list (§6.5) and the current SSK salt (§9, absent for generation 0) and confirm; each side then stores its SSK wrap for the other and the contact becomes **trusted** on both sides only after both confirmations arrived.
 5. Revoke: delete own SSK wrap for the contact, post `revoke` on the trust route, remove from 1:1 group, mark contact revoked; the other side does the same on receipt.
 
 The server sees two posts to a random route and two SSK wrap uploads; nothing names the parties.

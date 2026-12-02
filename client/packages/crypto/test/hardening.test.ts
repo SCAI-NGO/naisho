@@ -5,9 +5,10 @@
 import { encode } from '@msgpack/msgpack';
 import { describe, expect, it } from 'vitest';
 import { seal } from '../src/aead.js';
-import { b64url, hex } from '../src/bytes.js';
+import { b64url, equal as equalBytes, hex } from '../src/bytes.js';
 import { encodePayload } from '../src/messages.js';
-import { openPoolEntry } from '../src/pool.js';
+import { openPoolEntry, sealPoolEntry } from '../src/pool.js';
+import { sskWrapId } from '../src/ssk.js';
 import { na, randomBytes } from '../src/sodium.js';
 import { FakeServer } from './fake-server.js';
 import { device, linkDevice, registered, sleep, trust, until } from './helpers.js';
@@ -158,5 +159,77 @@ describe('H1: only the pinned self group syncs account state', () => {
     });
     await until(async () => (await a.n.contacts()).find((x) => x.displayName === 'well-formed'), 'the well-formed one arrives');
     expect((await a.n.contacts()).map((x) => x.displayName)).toEqual(['well-formed']);
+  });
+});
+
+describe('H2: removing a device revokes it', () => {
+  async function setup() {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await a.n.openDirectChat(t.bId);
+    await until(async () => (await b.n.chats()).length === 1, 'bob joins');
+    const a2 = await linkDevice(server, a, 'alice');
+    await until(async () => (await a2.n.chats()).find((x) => x.id === chat), 'a2 in the 1:1');
+    const seized = (a2.n as Any).ctx;
+    const a2id = seized.deviceId as string;
+    await a.n.removeDevice(a2id, 'pw-alice');
+    return { server, a, b, a2, t, chat, seized, a2id };
+  }
+
+  it('refuses the removed device even when a compelled server lists it again', async () => {
+    const { server, a, b, t, seized, a2id } = await setup();
+    // The server re-activates the removed device and serves fresh KeyPackages of it from the pool.
+    server.devices.set(a2id, { deviceId: a2id, accountId: (a.n as Any).ctx.accountId, publicKey: randomBytes(32), pending: false, createdAt: Date.now() });
+    const kp = seized.mls.keyPackages(1, false)[0];
+    const entry = await sealPoolEntry(seized.account.poolId, seized.account.poolSecret, a2id, kp, seized.device.welcomeRoute);
+    server.pools.get(b64url(seized.account.poolId))!.devices.set(a2id, { entries: [b64url(entry), b64url(entry), b64url(entry)] });
+    // Alice's other device and bob both skip it when they claim alice's pool.
+    const A = a.n as Any;
+    const own = await A.run(() => A.claimFor(A.ctx, A.ctx.account.poolId, A.ctx.account.poolSecret, A.ctx.account.identity.pk, A.ctx.deviceId));
+    expect(own.kps).toHaveLength(0);
+    const B = b.n as Any;
+    const alice = B.ctx.contacts.get(t.aId);
+    const theirs = await B.run(() => B.claimFor(B.ctx, alice.poolId, alice.poolSecret, alice.identityKey));
+    expect(theirs.kps).toHaveLength(1); // alice's remaining device only
+  });
+
+  it('refuses Welcomes from the removed device', async () => {
+    const { b, seized } = await setup();
+    // The removed device builds a group with bob (it can claim bob's pool through any session) and invites him.
+    const B = b.n as Any;
+    const bobInSeized = [...seized.contacts.values()][0] as Any;
+    const claimed = await B.api.claimKeyPackages(bobInSeized.poolId);
+    const e = (await openPoolEntry(bobInSeized.poolId, bobInSeized.poolSecret, claimed[0].deviceId, claimed[0].entry))!;
+    const gid = seized.mls.createGroup();
+    const out = seized.mls.addMembers(gid, [e.keyPackage]);
+    seized.mls.mergePending(gid);
+    const metaKey = seized.mls.exportSecret(gid, 'naisho/v1/group-meta', gid, 32);
+    await B.api.postRoute(e.welcomeRoute, 'welcome', encode({ w: out.welcome, m: seal(metaKey, encode({ kind: 'group', name: 'trap', lists: [seized.account.deviceList] }), gid) }));
+    await sleep(500);
+    expect((await b.n.chats()).find((x) => x.title === 'trap')).toBeUndefined();
+  });
+
+  it('rotates the SSK and the signal route; history stays readable, the removed device learns neither', async () => {
+    const { server, a, b, t, chat, seized } = await setup();
+    const A = a.n as Any;
+    expect(A.ctx.account.sskSalts).toHaveLength(2);
+    expect(seized.account.sskSalts).toHaveLength(1);
+    expect(equalBytes(A.ctx.account.signalRoute, seized.account.signalRoute)).toBe(false);
+    expect(equalBytes(A.ctx.account.ssk, seized.account.ssk)).toBe(false);
+    // Bob learns the new salt over MLS and can read new messages; the old ones stay readable.
+    await until(() => (b.n as Any).ctx.contacts.get(t.aId).sskSalts?.length === 2, 'bob has the new salt');
+    const m = await a.n.sendText(chat, 'after the removal');
+    await until(async () => (await b.n.messages(`d:${t.aId}`)).find((x) => x.id === m.id && x.text === 'after the removal'), 'bob reads it');
+    expect((await b.n.messages(`d:${t.aId}`)).every((x) => !x.unreadable)).toBe(true);
+    // The removed device knows the trust secret, but finds only the old wrap.
+    const bob = [...seized.contacts.values()][0] as Any;
+    const oldId = b64url(await sskWrapId(bob.trustSecret, seized.account.identity.pk));
+    expect([...server.ssk.keys()].filter((id) => id !== oldId && server.ssk.get(id)!.owner === A.ctx.accountId).length).toBe(1);
+    // Its wipe signal on the old route is ignored.
+    await (b.n as Any).api.postRoute(seized.account.signalRoute, 'signal', seal(seized.account.signalKey, encode({ t: 'wipe' }), seized.account.signalRoute));
+    await sleep(300);
+    expect(a.events.find((e) => e.type === 'wiped')).toBeUndefined();
   });
 });

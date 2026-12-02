@@ -52,11 +52,11 @@ export async function trustKeysFrom(trustSecret: Bytes): Promise<TrustKeys> {
   return { trustSecret, route: await hkdf(trustSecret, 'naisho/v1/trust-route'), key: await hkdf(trustSecret, 'naisho/v1/trust-key') };
 }
 
-export type TrustMessage = { type: 'confirm'; displayName: string } | { type: 'revoke' };
+export type TrustMessage = { type: 'confirm'; displayName: string; deviceList?: Bytes; sskSalt?: Bytes } | { type: 'revoke' };
 
 /** Encrypted under the trust key and signed with the sender's identity key; bound to the route. */
 export function sealTrustMessage(keys: TrustKeys, identity: IdentityKeys, msg: TrustMessage): Bytes {
-  const m = encode(msg);
+  const m = encode(msg, { ignoreUndefined: true });
   const sig = na().crypto_sign_detached(concat(utf8('naisho/v1/trust-msg'), keys.route, m), identity.sk);
   return seal(keys.key, encode({ from: identity.pk, m, sig }), keys.route);
 }
@@ -67,7 +67,12 @@ export function openTrustMessage(keys: TrustKeys, body: Bytes): { from: Bytes; m
     if (!(o.from instanceof Uint8Array) || !(o.m instanceof Uint8Array) || !(o.sig instanceof Uint8Array)) return null;
     if (!na().crypto_sign_verify_detached(o.sig, concat(utf8('naisho/v1/trust-msg'), keys.route, o.m), o.from)) return null;
     const msg = decode(o.m) as TrustMessage;
-    if (msg.type === 'confirm' && typeof msg.displayName === 'string') return { from: o.from, msg: { type: 'confirm', displayName: msg.displayName.slice(0, 200) } };
+    if (msg.type === 'confirm' && typeof msg.displayName === 'string') {
+      const out: TrustMessage = { type: 'confirm', displayName: msg.displayName.slice(0, 200) };
+      if (msg.deviceList instanceof Uint8Array && msg.deviceList.length <= 8192) out.deviceList = msg.deviceList;
+      if (msg.sskSalt instanceof Uint8Array && msg.sskSalt.length === 32) out.sskSalt = msg.sskSalt;
+      return { from: o.from, msg: out };
+    }
     if (msg.type === 'revoke') return { from: o.from, msg };
     return null;
   } catch {

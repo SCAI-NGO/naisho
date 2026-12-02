@@ -29,6 +29,7 @@ import type {
   Session,
   TrustExchange,
 } from './facade.js';
+import { type DeviceEntry, type DeviceList, listed, openDeviceList, signDeviceList } from './devicelist.js';
 import { hkdf } from './kdf.js';
 import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChannel, linkKeys } from './link.js';
 import { type AttachmentRef, MAX_TEXT, MAX_THUMBNAIL, type Payload, type SyncedContact, decodePayload, encodePayload } from './messages.js';
@@ -55,7 +56,13 @@ interface AccountState {
   accountId: string;
   isAdmin: boolean;
   identity: IdentityKeys;
-  ssk: Bytes;
+  ssk: Bytes; // the current SSK (= sskKeys at the last generation)
+  /** Every SSK generation (spec §9): a device removal rotates the SSK; older ones still open stored history. */
+  sskKeys: Bytes[];
+  /** The wrap salt of each generation (generation 0: empty). New salts reach contacts over MLS only. */
+  sskSalts: Bytes[];
+  /** Signed, versioned list of this account's devices (spec §6.5). */
+  deviceList: Bytes;
   poolId: Bytes;
   poolSecret: Bytes; // seals the pool entries (KeyPackage + welcome route); shared with contacts in the trust code
   displayName: string;
@@ -102,6 +109,7 @@ interface MessageContent {
 
 interface MessageRecord extends StoredMessage {
   sender: string; // 'self' or a contact id
+  gen?: number; // SSK generation the body is sealed under (absent: 0)
   state: ChatMessage['state'];
   body?: Bytes; // sealed under the sender's SSK; dropped when the sender revokes
 }
@@ -131,7 +139,7 @@ interface Ctx {
   groups: Map<string, GroupRec>;
   chats: Map<string, ChatMeta>;
   trustKeys: Map<string, TrustKeys>;
-  ssks: Map<string, Bytes>;
+  ssks: Map<string, Bytes>; // `${contactId}:${generation}` -> that contact's SSK
   theirWraps: Map<string, string>; // wrapId (b64url) -> contact id
   socket: RouteSocket;
   routes: Map<string, RouteTarget>;
@@ -276,7 +284,10 @@ class NaishoClient implements Naisho {
       accountId: fin.accountId,
       isAdmin: !!fin.isAdmin,
       identity: { pk: idk.publicKey, sk: idk.privateKey },
-      ssk: randomBytes(32),
+      ssk: new Uint8Array(0), // set right below
+      sskKeys: [],
+      sskSalts: [new Uint8Array(0)],
+      deviceList: new Uint8Array(0), // set right below
       poolId: randomBytes(32),
       poolSecret: randomBytes(32),
       displayName: displayName.trim().slice(0, 200),
@@ -290,6 +301,9 @@ class NaishoClient implements Naisho {
     mls.setCredential(makeCredential(account.identity, fin.deviceId, mls.signaturePublicKey()));
     const selfGid = mls.createGroup();
     account.selfGroupId = selfGid;
+    account.ssk = randomBytes(32);
+    account.sskKeys = [account.ssk];
+    account.deviceList = signDeviceList(account.identity, 1, [{ deviceId: fin.deviceId, sigKey: mls.signaturePublicKey() }]);
     const selfGroup: GroupRec = { groupId: selfGid, kind: 'self', name: '', route: mls.exportSecret(selfGid, 'naisho/v1/route', selfGid, 32), cursor: 0 };
     this.api.token = fin.session;
     await this.api.claimPool(account.poolId);
@@ -478,7 +492,7 @@ class NaishoClient implements Naisho {
       if (ct.state === 'revoked') continue;
       this.watch(c, (await this.trustKeysOf(c, ct)).route, { type: 'trust', cid: ct.id });
     }
-    await Promise.all([...c.contacts.values()].filter((x) => x.state === 'trusted').map((x) => this.loadSsk(c, x).catch(() => undefined)));
+    await Promise.all([...c.contacts.values()].filter((x) => x.state === 'trusted').map((x) => this.loadSsks(c, x)));
     for (const g of c.groups.values()) if (!g.awaitingTrust && !g.compromised) this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
 
     await this.run(async () => {
@@ -591,25 +605,39 @@ class NaishoClient implements Naisho {
     return k;
   }
 
-  private async loadSsk(c: Ctx, ct: ContactRec): Promise<Bytes | undefined> {
-    const cached = c.ssks.get(ct.id);
+  private async loadSsk(c: Ctx, ct: ContactRec, gen = contactGen(ct)): Promise<Bytes | undefined> {
+    const cached = c.ssks.get(`${ct.id}:${gen}`);
     if (cached) return cached;
-    const wrapId = await sskWrapId(ct.trustSecret, ct.identityKey);
+    const salt = contactSalt(ct, gen);
+    if (!salt) return undefined;
+    const wrapId = await sskWrapId(ct.trustSecret, ct.identityKey, salt);
     c.theirWraps.set(b64url(wrapId), ct.id);
     c.socket.watch([b64url(wrapId)]);
     const wrap = await this.api.getSsk(wrapId);
     if (!wrap) return undefined;
-    const ssk = await unwrapSsk(ct.trustSecret, ct.identityKey, wrap);
+    const ssk = await unwrapSsk(ct.trustSecret, ct.identityKey, wrap, salt);
     if (c.closed) return undefined;
-    c.ssks.set(ct.id, ssk);
+    c.ssks.set(`${ct.id}:${gen}`, ssk);
     return ssk;
+  }
+
+  /** Every SSK generation of a contact (best effort). */
+  private async loadSsks(c: Ctx, ct: ContactRec): Promise<void> {
+    for (let gen = 0; gen <= contactGen(ct); gen++) await this.loadSsk(c, ct, gen).catch(() => undefined);
+  }
+
+  private dropSsks(c: Ctx, cid: string): void {
+    for (const [k, v] of [...c.ssks]) {
+      if (!k.startsWith(`${cid}:`)) continue;
+      wipe(v);
+      c.ssks.delete(k);
+    }
   }
 
   private async onRevoked(c: Ctx, w: string): Promise<void> {
     const cid = c.theirWraps.get(w);
     if (!cid) return;
-    wipe(c.ssks.get(cid));
-    c.ssks.delete(cid);
+    this.dropSsks(c, cid);
     // The sender revoked our access to their history: drop what we stored under their key.
     const gone = (await c.store.allMessages()).filter((m) => (m as MessageRecord).sender === cid && (m as MessageRecord).body);
     await c.store.putMessages(gone.map((m) => ({ ...m, body: undefined })));
@@ -618,6 +646,59 @@ class NaishoClient implements Naisho {
 
   private memberIdentity(m: MemberInfo): Bytes | null {
     return verifyCredential(m.credential, m.sigKey)?.identityKey ?? null;
+  }
+
+  /** The current device list of an account (self or a contact), verified. */
+  private deviceListOf(c: Ctx, identityKey: Bytes): DeviceList | null {
+    if (equal(identityKey, c.account.identity.pk)) return cachedList(c.account.deviceList, identityKey);
+    const ct = c.contacts.get(hex(identityKey));
+    return ct?.deviceList ? cachedList(ct.deviceList, identityKey) : null;
+  }
+
+  /**
+   * A group leaf or KeyPackage is acceptable only for a device on its account's signed list (spec §6.5), and the
+   * account must be self or trusted ('pending' while a trust exchange is still settling; checked again later).
+   */
+  private checkMember(c: Ctx, m: MemberInfo): 'ok' | 'pending' | 'bad' {
+    const cred = verifyCredential(m.credential, m.sigKey);
+    if (!cred) return 'bad';
+    const cls = this.classify(c, cred.identityKey);
+    if (cls === 'untrusted') return 'bad';
+    if (cls === 'pending') return 'pending';
+    return listed(this.deviceListOf(c, cred.identityKey), cred.deviceId, cred.deviceSigKey) ? 'ok' : 'bad';
+  }
+
+  /** Takes a newer signed list of a contact (relayed by anyone: the identity signature is what counts). */
+  private acceptContactList(c: Ctx, raw: unknown): void {
+    const l = openDeviceList(raw);
+    if (!l || equal(l.identityKey, c.account.identity.pk)) return;
+    const ct = c.contacts.get(hex(l.identityKey));
+    if (!ct || ct.state === 'revoked') return;
+    const cur = ct.deviceList ? cachedList(ct.deviceList, ct.identityKey) : null;
+    if (cur && cur.version >= l.version) return;
+    ct.deviceList = (raw as Bytes).slice();
+  }
+
+  /** Takes a newer own list, but only one that still lists this device (a stale or hostile list is ignored). */
+  private acceptOwnList(c: Ctx, raw: unknown): void {
+    const l = openDeviceList(raw, c.account.identity.pk);
+    const cur = cachedList(c.account.deviceList, c.account.identity.pk);
+    if (!l || (cur && cur.version >= l.version)) return;
+    if (!listed(l, c.deviceId, c.mls.signaturePublicKey())) return;
+    c.account.deviceList = (raw as Bytes).slice();
+  }
+
+  /** Signs and sends a new own device list: the self group first, then every group (before any add commit). */
+  private async publishOwnList(c: Ctx, devices: DeviceEntry[]): Promise<void> {
+    const cur = cachedList(c.account.deviceList, c.account.identity.pk);
+    c.account.deviceList = signDeviceList(c.account.identity, (cur?.version ?? 0) + 1, devices);
+    await this.save(c);
+    const self = this.selfGroup(c);
+    if (self) await this.groupSend(c, self, { v: 1, id: newId(), at: Date.now(), type: 'self-sync', deviceList: c.account.deviceList });
+    for (const g of [...c.groups.values()]) {
+      if (g === self || !this.sendable(c, g)) continue;
+      await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'device-list', list: c.account.deviceList }).catch(() => undefined);
+    }
   }
 
   // ---- groups ----
@@ -678,7 +759,12 @@ class NaishoClient implements Naisho {
   private async welcomeEnvelope(c: Ctx, g: GroupRec, welcome: Bytes): Promise<Bytes> {
     // The group's kind and name ride along, sealed under a key only members of the new epoch can derive.
     const key = c.mls.exportSecret(g.groupId, 'naisho/v1/group-meta', g.groupId, 32);
-    return encode({ w: welcome, m: seal(key, encode({ kind: g.kind, name: g.name }), g.groupId) });
+    const lists = [c.account.deviceList];
+    for (const id of this.otherAccounts(c, g)) {
+      const l = c.contacts.get(id)?.deviceList;
+      if (l) lists.push(l);
+    }
+    return encode({ w: welcome, m: seal(key, encode({ kind: g.kind, name: g.name, lists }), g.groupId) });
   }
 
   private async groupCommit(c: Ctx, g: GroupRec, make: () => CommitOut, welcomeRoutes: Bytes[] = [], retry = true): Promise<boolean> {
@@ -738,15 +824,14 @@ class NaishoClient implements Naisho {
     let ok = true;
     for (const m of p.added) {
       const id = this.memberIdentity(m);
-      const cls = id && this.classify(c, id);
-      if (cls !== 'self' && cls !== 'trusted') ok = false;
-      if (g.kind === 'self' && cls !== 'self') ok = false;
+      if (this.checkMember(c, m) !== 'ok') ok = false;
+      if (g.kind === 'self' && (!id || this.classify(c, id) !== 'self')) ok = false;
     }
     for (const m of p.updated) {
       const id = this.memberIdentity(m);
       const prev = before.find((x) => x.index === m.index);
       const prevId = prev && this.memberIdentity(prev);
-      if (!id || !prevId || !equal(id, prevId)) ok = false;
+      if (!id || !prevId || !equal(id, prevId) || this.checkMember(c, m) !== 'ok') ok = false;
     }
     if (!ok) {
       // Someone this device does not trust was added: never merge, stop using the group (spec §6).
@@ -843,8 +928,21 @@ class NaishoClient implements Naisho {
         return;
       }
       case 'self-sync':
-        if (fromSelf && this.isSelfGroup(c, g)) await this.applySelfSync(c, payload);
+        // Only from the pinned self group, and only from a device on the current own list.
+        if (fromSelf && this.isSelfGroup(c, g) && listed(this.deviceListOf(c, sender.identityKey), sender.deviceId, sender.deviceSigKey)) await this.applySelfSync(c, payload);
         return;
+      case 'device-list':
+        if (!fromSelf) this.acceptContactList(c, payload.list);
+        return;
+      case 'ssk-rekey': {
+        const ct = c.contacts.get(senderId);
+        if (fromSelf || !ct || ct.state !== 'trusted') return;
+        const salts = ct.sskSalts ?? [new Uint8Array(0)];
+        if (salts.length >= 64 || salts.some((x) => equal(x, payload.salt))) return;
+        ct.sskSalts = [...salts, payload.salt.slice()];
+        await this.loadSsk(c, ct).catch(() => undefined);
+        return;
+      }
     }
   }
 
@@ -867,22 +965,25 @@ class NaishoClient implements Naisho {
   }
 
   private async storeMessage(c: Ctx, chatId: string, id: string, at: number, sender: string, state: ChatMessage['state'], content: MessageContent): Promise<MessageRecord | null> {
-    const ssk = sender === 'self' ? c.account.ssk : await this.sskOf(c, sender);
+    const ct = sender === 'self' ? undefined : c.contacts.get(sender);
+    const gen = ct ? contactGen(ct) : c.account.sskKeys.length - 1;
+    const ssk = sender === 'self' ? c.account.ssk : await this.sskOf(c, sender, gen);
     if (!ssk) return null;
-    const rec: MessageRecord = { id, chatId, at, sender, state, body: await sealStored(ssk, id, encode(content, { ignoreUndefined: true })) };
+    const rec: MessageRecord = { id, chatId, at, sender, gen, state, body: await sealStored(ssk, id, encode(content, { ignoreUndefined: true })) };
     await c.store.putMessages([rec]);
     return rec;
   }
 
-  private async sskOf(c: Ctx, cid: string): Promise<Bytes | undefined> {
+  private async sskOf(c: Ctx, cid: string, gen: number): Promise<Bytes | undefined> {
     const ct = c.contacts.get(cid);
     if (!ct) return undefined;
-    return c.ssks.get(cid) ?? (ct.state === 'trusted' ? this.loadSsk(c, ct).catch(() => undefined) : undefined);
+    return c.ssks.get(`${cid}:${gen}`) ?? (ct.state === 'trusted' ? this.loadSsk(c, ct, gen).catch(() => undefined) : undefined);
   }
 
   private async contentOf(c: Ctx, rec: MessageRecord): Promise<MessageContent | null> {
     if (!rec.body) return null;
-    const ssk = rec.sender === 'self' ? c.account.ssk : c.ssks.get(rec.sender);
+    const gen = rec.gen ?? 0;
+    const ssk = rec.sender === 'self' ? c.account.sskKeys[gen] : c.ssks.get(`${rec.sender}:${gen}`);
     if (!ssk) return null;
     try {
       return decode(await openStored(ssk, rec.id, rec.body)) as MessageContent;
@@ -915,27 +1016,32 @@ class NaishoClient implements Naisho {
     } catch {
       return;
     }
-    const ids: Bytes[] = [];
-    let pending = false;
-    for (const m of info.members) {
-      const id = this.memberIdentity(m);
-      const cls = id ? this.classify(c, id) : 'untrusted';
-      if (cls === 'untrusted') {
-        c.mls.rejectWelcome(info.groupId);
-        return;
-      }
-      if (cls === 'pending') pending = true;
-      ids.push(id!);
-    }
-    c.mls.acceptWelcome(info.groupId);
     const gid = info.groupId;
+    if (c.groups.has(hex(gid)) || info.members.some((m) => this.memberIdentity(m) === null)) {
+      c.mls.rejectWelcome(gid);
+      return;
+    }
+    c.mls.acceptWelcome(gid);
     let meta: { kind: GroupRec['kind']; name: string } = { kind: 'group', name: '' };
     try {
       const key = c.mls.exportSecret(gid, 'naisho/v1/group-meta', gid, 32);
-      const m = decode(open(key, env.m, gid)) as { kind: string; name?: string };
+      const m = decode(open(key, env.m, gid)) as { kind: string; name?: string; lists?: unknown };
       if (m.kind === 'self' || m.kind === 'direct' || m.kind === 'group') meta = { kind: m.kind, name: String(m.name ?? '').slice(0, 200) };
+      // The inviter passes on the members' signed device lists, so a joiner with an older copy can check the leaves.
+      if (Array.isArray(m.lists)) for (const l of m.lists.slice(0, 64)) this.acceptContactList(c, l);
     } catch {
       // keep the default
+    }
+    const ids: Bytes[] = [];
+    let pending = false;
+    for (const m of info.members) {
+      const check = this.checkMember(c, m);
+      if (check === 'bad') {
+        this.forgetMlsGroup(c, gid);
+        return;
+      }
+      if (check === 'pending') pending = true;
+      ids.push(this.memberIdentity(m)!);
     }
     const accounts = [...new Set(ids.map(hex))];
     const others = accounts.filter((a) => a !== hex(c.account.identity.pk));
@@ -960,11 +1066,8 @@ class NaishoClient implements Naisho {
   private recheckAwaiting(c: Ctx): void {
     for (const g of c.groups.values()) {
       if (!g.awaitingTrust) continue;
-      const classes = (c.mls.members(g.groupId) as MemberInfo[]).map((m) => {
-        const id = this.memberIdentity(m);
-        return id ? this.classify(c, id) : 'untrusted';
-      });
-      if (classes.includes('untrusted')) {
+      const classes = (c.mls.members(g.groupId) as MemberInfo[]).map((m) => this.checkMember(c, m));
+      if (classes.includes('bad')) {
         g.awaitingTrust = false;
         g.compromised = true;
       } else if (!classes.includes('pending')) {
@@ -995,7 +1098,7 @@ class NaishoClient implements Naisho {
     }
   }
 
-  private async selfSync(c: Ctx, body: { contact?: SyncedContact; displayName?: string; hasDuress?: boolean }): Promise<void> {
+  private async selfSync(c: Ctx, body: { contact?: SyncedContact; displayName?: string; hasDuress?: boolean; deviceList?: Bytes }): Promise<void> {
     const g = this.selfGroup(c);
     if (!g) return;
     await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'self-sync', ...body }).catch(() => undefined);
@@ -1005,18 +1108,31 @@ class NaishoClient implements Naisho {
     if (typeof p.displayName === 'string') c.account.displayName = p.displayName.slice(0, 200);
     // (the sender is one of this account's devices in the pinned self group; still, take nothing unchecked)
     if (typeof p.hasDuress === 'boolean') c.account.hasDuress = p.hasDuress;
+    if (p.deviceList !== undefined) this.acceptOwnList(c, p.deviceList);
+    const key32 = (x: unknown): x is Bytes => x instanceof Uint8Array && x.length === 32;
+    if (p.ssk && key32(p.ssk.key) && key32(p.ssk.salt) && !c.account.sskSalts.some((x) => equal(x, p.ssk!.salt)) && c.account.sskSalts.length < 64) {
+      c.account.sskKeys = [...c.account.sskKeys, p.ssk.key.slice()];
+      c.account.sskSalts = [...c.account.sskSalts, p.ssk.salt.slice()];
+      c.account.ssk = c.account.sskKeys[c.account.sskKeys.length - 1]!;
+    }
+    if (p.signal && key32(p.signal.route) && key32(p.signal.key) && !equal(p.signal.route, c.account.signalRoute)) {
+      this.unwatch(c, c.account.signalRoute);
+      c.account.signalRoute = p.signal.route.slice();
+      c.account.signalKey = p.signal.key.slice();
+      c.device.signalCursor = 0;
+      this.watch(c, c.account.signalRoute, { type: 'signal' });
+    }
     const s = p.contact === undefined ? undefined : validSyncedContact(p.contact);
     if (s && !equal(s.identityKey, c.account.identity.pk)) {
       const prev = c.contacts.get(s.id);
       const ct: ContactRec = { ...prev, ...s, safetyCode: safetyCode(c.account.identity.pk, s.identityKey) };
       c.contacts.set(ct.id, ct);
       if (ct.state === 'revoked') {
-        wipe(c.ssks.get(ct.id));
-        c.ssks.delete(ct.id);
+        this.dropSsks(c, ct.id);
         this.unwatch(c, (await this.trustKeysOf(c, ct)).route);
       } else {
         this.watch(c, (await this.trustKeysOf(c, ct)).route, { type: 'trust', cid: ct.id });
-        if (ct.state === 'trusted') await this.loadSsk(c, ct).catch(() => undefined);
+        if (ct.state === 'trusted') await this.loadSsks(c, ct);
       }
       this.recheckAwaiting(c);
       this.emit({ type: 'contacts-changed' });
@@ -1035,6 +1151,8 @@ class NaishoClient implements Naisho {
       state: ct.state,
       trustedAt: ct.trustedAt,
       trustCursor: ct.trustCursor,
+      deviceList: ct.deviceList,
+      sskSalts: ct.sskSalts,
     };
   }
 
@@ -1087,10 +1205,11 @@ class NaishoClient implements Naisho {
         await self.run(async () => {
           const ct = c.contacts.get(id) ?? fail('unknown-contact');
           const keys = await self.trustKeysOf(c, ct!);
-          const { wrapId, wrap } = await wrapSsk(ct!.trustSecret, c.account.identity.pk, c.account.ssk);
+          const { wrapId, wrap } = await wrapSsk(ct!.trustSecret, c.account.identity.pk, c.account.ssk, ownSalt(c.account));
           await self.api.putSsk(wrapId, wrap);
           if (displayNameForThem?.trim()) ct!.displayName = displayNameForThem.trim().slice(0, 200);
-          await self.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'confirm', displayName: c.account.displayName }));
+          const sskSalt = ownSalt(c.account);
+          await self.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'confirm', displayName: c.account.displayName, deviceList: c.account.deviceList, sskSalt: sskSalt.length ? sskSalt : undefined }));
           await self.save(c);
         });
         await done;
@@ -1113,11 +1232,19 @@ class NaishoClient implements Naisho {
       else {
         ct.theirConfirmed = true;
         if (!ct.displayName) ct.displayName = r.msg.displayName;
+        if (r.msg.deviceList) this.acceptContactListFor(c, ct, r.msg.deviceList);
+        if (r.msg.sskSalt && !ct.sskSalts) ct.sskSalts = [r.msg.sskSalt.slice()];
       }
       if (ct.myConfirmed && ct.theirConfirmed && ct.state === 'pending') await this.finishTrust(c, ct);
     } else if (r.msg.type === 'revoke' && !fromMe && ct.state !== 'revoked') {
       await this.revokeLocal(c, ct, false);
     }
+  }
+
+  private acceptContactListFor(c: Ctx, ct: ContactRec, raw: Bytes): void {
+    const l = openDeviceList(raw, ct.identityKey);
+    const cur = ct.deviceList ? cachedList(ct.deviceList, ct.identityKey) : null;
+    if (l && (!cur || l.version > cur.version)) ct.deviceList = raw.slice();
   }
 
   private async finishTrust(c: Ctx, ct: ContactRec): Promise<void> {
@@ -1146,10 +1273,12 @@ class NaishoClient implements Naisho {
 
   private async revokeLocal(c: Ctx, ct: ContactRec, notify: boolean): Promise<void> {
     const keys = await this.trustKeysOf(c, ct);
-    const { wrapId } = await wrapSsk(ct.trustSecret, c.account.identity.pk, c.account.ssk);
-    await this.api.deleteSsk(wrapId).catch((e) => {
-      if (!(e instanceof ApiError && e.status === 404)) throw e;
-    });
+    for (const salt of c.account.sskSalts) {
+      const wrapId = await sskWrapId(ct.trustSecret, c.account.identity.pk, salt);
+      await this.api.deleteSsk(wrapId).catch((e) => {
+        if (!(e instanceof ApiError && e.status === 404)) throw e;
+      });
+    }
     if (notify) await this.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'revoke' })).catch(() => undefined);
     ct.state = 'revoked';
     for (const g of [...c.groups.values()]) {
@@ -1251,6 +1380,7 @@ class NaishoClient implements Naisho {
       }
       const cred = verifyCredential(info.credential, info.sigKey);
       if (!cred || !equal(cred.identityKey, identityKey) || cred.deviceId !== k.deviceId) continue;
+      if (!listed(this.deviceListOf(c, identityKey), cred.deviceId, cred.deviceSigKey)) continue; // removed or never linked
       kps.push(e.keyPackage);
       routes.push(e.welcomeRoute);
     }
@@ -1540,10 +1670,45 @@ class NaishoClient implements Naisho {
     wipe(exportKey);
     await this.api.deleteDevice(deviceId, token);
     await this.run(async () => {
+      // 1. A new signed device list without it: contacts and own devices refuse its leaves and KeyPackages from now.
+      const list = cachedList(c.account.deviceList, c.account.identity.pk);
+      if (list?.devices.some((d) => d.deviceId === deviceId)) await this.publishOwnList(c, list.devices.filter((d) => d.deviceId !== deviceId));
+      // 2. Remove its leaves everywhere.
+      const leavesOf = (g: GroupRec) =>
+        (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => {
+          const cred = verifyCredential(m.credential, m.sigKey);
+          return cred?.deviceId === deviceId && equal(cred.identityKey, c.account.identity.pk);
+        });
       for (const g of [...c.groups.values()]) {
         if (g.compromised) continue;
-        const leaves = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => verifyCredential(m.credential, m.sigKey)?.deviceId === deviceId && equal(verifyCredential(m.credential, m.sigKey)!.identityKey, c.account.identity.pk));
+        const leaves = leavesOf(g);
         if (leaves.length) await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(leaves.map((l) => l.index))) as CommitOut).catch(() => false);
+      }
+      // 3. Rotate what it knew and what can be rotated without the identity key: the SSK (a new generation, its salt
+      //    sent over MLS only) and the account signal route and key. Only into groups it has really left.
+      const clean = [...c.groups.values()].filter((g) => !g.compromised && !leavesOf(g).length);
+      const self = this.selfGroup(c);
+      if (!self || !clean.includes(self)) fail('device-removal-incomplete');
+      const ssk = randomBytes(32);
+      const salt = randomBytes(32);
+      const signal = { route: randomBytes(32), key: randomBytes(32) };
+      await this.groupSend(c, self!, { v: 1, id: newId(), at: Date.now(), type: 'self-sync', ssk: { key: ssk, salt }, signal });
+      c.account.sskKeys = [...c.account.sskKeys, ssk];
+      c.account.sskSalts = [...c.account.sskSalts, salt];
+      c.account.ssk = ssk;
+      this.unwatch(c, c.account.signalRoute);
+      c.account.signalRoute = signal.route;
+      c.account.signalKey = signal.key;
+      c.device.signalCursor = 0;
+      this.watch(c, signal.route, { type: 'signal' });
+      await this.save(c);
+      for (const ct of c.contacts.values()) {
+        if (ct.state !== 'trusted') continue;
+        const { wrapId, wrap } = await wrapSsk(ct.trustSecret, c.account.identity.pk, ssk, salt);
+        await this.api.putSsk(wrapId, wrap).catch(() => undefined);
+      }
+      for (const g of clean) {
+        if (g !== self && this.sendable(c, g)) await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'ssk-rekey', salt }).catch(() => undefined);
       }
     });
   }
@@ -1632,6 +1797,23 @@ class NaishoClient implements Naisho {
             }
           }, LINK_TTL_MS);
           const r = decode(open(ch, readyMsg, utf8('naisho/v1/link/ready'))) as { welcomeRoute: Bytes; keyPackages: Bytes[] };
+          // The new device's MLS signature key, from its own KeyPackages, goes onto a new signed device list.
+          let newSigKey: Bytes | undefined;
+          const kps = (Array.isArray(r.keyPackages) ? r.keyPackages : []).filter((kp) => {
+            try {
+              const info = c.mls.keyPackageInfo(kp) as MemberInfo;
+              const cred = verifyCredential(info.credential, info.sigKey);
+              if (!cred || !equal(cred.identityKey, c.account.identity.pk) || cred.deviceId !== dev.pendingDeviceId) return false;
+              if (newSigKey && !equal(newSigKey, cred.deviceSigKey)) return false;
+              newSigKey = cred.deviceSigKey;
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!newSigKey || !(r.welcomeRoute instanceof Uint8Array) || r.welcomeRoute.length !== 32) fail('link-bad-data');
+          const cur = cachedList(c.account.deviceList, c.account.identity.pk);
+          const devices = [...(cur?.devices ?? []).filter((d) => d.deviceId !== dev.pendingDeviceId), { deviceId: dev.pendingDeviceId, sigKey: newSigKey! }];
           await self.api.approveDevice(dev.pendingDeviceId, reauth.token).catch(async (e) => {
             // The token lives 5 minutes; a slow transfer may have outlived it.
             if (!(e instanceof ApiError && e.status === 403)) throw e;
@@ -1639,19 +1821,10 @@ class NaishoClient implements Naisho {
             wipe(reauth.exportKey);
             await self.api.approveDevice(dev.pendingDeviceId, reauth.token);
           });
-          await self.publish(c, k.route, 'signal', seal(ch, encode({ t: 'approved' }), utf8('naisho/v1/link/approved')));
-
-          // Add the new device to the self group and every group of the account.
+          // Add the new device to the self group and every group of the account, after the new list went out.
           await self.run(async () => {
-            const kps = r.keyPackages.filter((kp) => {
-              try {
-                const info = c.mls.keyPackageInfo(kp) as MemberInfo;
-                const cred = verifyCredential(info.credential, info.sigKey);
-                return !!cred && equal(cred.identityKey, c.account.identity.pk) && cred.deviceId === dev.pendingDeviceId;
-              } catch {
-                return false;
-              }
-            });
+            await self.publishOwnList(c, devices);
+            await self.publish(c, k.route, 'signal', seal(ch, encode({ t: 'approved', deviceList: c.account.deviceList }), utf8('naisho/v1/link/approved')));
             const groups = [...c.groups.values()].filter((g) => !g.compromised).sort((a) => (a.kind === 'self' ? -1 : 1));
             for (const g of groups) {
               const kp = kps.shift();
@@ -1749,7 +1922,7 @@ class NaishoClient implements Naisho {
           const device: DeviceState = { welcomeRoute: randomBytes(32), welcomeCursor: 0, signalCursor: 0 };
           const keyPackages = mls.keyPackages(t.groupCount + 2, false) as Bytes[];
           await socket!.publish(route, 'signal', seal(ch, encode({ t: 'ready', welcomeRoute: device.welcomeRoute, keyPackages }), utf8('naisho/v1/link/ready')));
-          await inbox.next((b) => {
+          const approved = await inbox.next((b) => {
             try {
               return (decode(open(ch, b, utf8('naisho/v1/link/approved'))) as { t?: string }).t === 'approved';
             } catch {
@@ -1757,6 +1930,12 @@ class NaishoClient implements Naisho {
             }
           }, LINK_TTL_MS);
           close();
+          // The new signed device list, which must name this device with its signature key.
+          const list = (decode(open(ch, approved, utf8('naisho/v1/link/approved'))) as { deviceList?: unknown }).deviceList;
+          const l = openDeviceList(list, t.account.identity.pk);
+          const prev = openDeviceList(t.account.deviceList, t.account.identity.pk);
+          if (!l || !listed(l, deviceId, mls.signaturePublicKey()) || (prev && l.version <= prev.version)) fail('link-bad-data');
+          t.account.deviceList = (list as Bytes).slice();
 
           await self.secure.set('device-id', utf8(deviceId));
           await self.startSession(pending!.token, t.mk, t.accountId, deviceId, {
@@ -1948,6 +2127,22 @@ class NaishoClient implements Naisho {
 
 // ---- small helpers ----
 
+const EMPTY = new Uint8Array(0);
+
+/** The newest SSK generation of a contact (index into its salts). */
+const contactGen = (ct: { sskSalts?: Bytes[] }): number => (ct.sskSalts?.length ?? 1) - 1;
+
+const contactSalt = (ct: { sskSalts?: Bytes[] }, gen: number): Bytes | undefined => (ct.sskSalts ? ct.sskSalts[gen] : gen === 0 ? EMPTY : undefined);
+
+const ownSalt = (a: AccountState): Bytes => a.sskSalts[a.sskSalts.length - 1] ?? EMPTY;
+
+const listCache = new WeakMap<Bytes, DeviceList | null>();
+
+function cachedList(raw: Bytes, identityKey: Bytes): DeviceList | null {
+  if (!listCache.has(raw)) listCache.set(raw, openDeviceList(raw, identityKey));
+  return listCache.get(raw) ?? null;
+}
+
 /** Strict shape check of a contact arriving over the self group: every field, no extras taken over. */
 function validSyncedContact(v: unknown): SyncedContact | null {
   if (!v || typeof v !== 'object') return null;
@@ -1959,6 +2154,8 @@ function validSyncedContact(v: unknown): SyncedContact | null {
   if (o.state !== 'pending' && o.state !== 'trusted' && o.state !== 'revoked') return null;
   if (!Number.isSafeInteger(o.trustedAt) || (o.trustedAt as number) < 0) return null;
   if (!Number.isSafeInteger(o.trustCursor) || (o.trustCursor as number) < 0) return null;
+  if (o.deviceList !== undefined && !openDeviceList(o.deviceList, o.identityKey)) return null;
+  if (o.sskSalts !== undefined && (!Array.isArray(o.sskSalts) || o.sskSalts.length < 1 || o.sskSalts.length > 64 || !o.sskSalts.every((x, i) => x instanceof Uint8Array && (x.length === 32 || (i === 0 && x.length === 0))))) return null;
   return {
     id: o.id,
     identityKey: o.identityKey.slice(),
@@ -1969,6 +2166,8 @@ function validSyncedContact(v: unknown): SyncedContact | null {
     state: o.state,
     trustedAt: o.trustedAt as number,
     trustCursor: o.trustCursor as number,
+    deviceList: o.deviceList === undefined ? undefined : (o.deviceList as Bytes).slice(),
+    sskSalts: o.sskSalts === undefined ? undefined : (o.sskSalts as Bytes[]).map((x) => x.slice()),
   };
 }
 
