@@ -5,7 +5,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Naisho, Session } from '@naisho/crypto/facade';
 import { connect as defaultConnect, instanceFromInvite, type Connect } from './naisho';
-import { createSecureStore, type PlatformSecureStore } from '../platform/secureStore';
+import { createSecureStore, withReliableClear, type PlatformSecureStore } from '../platform/secureStore';
 import { onResume, purgeOpenedFiles, wipeWebViewData } from '../platform/native';
 
 // rememberedLogin() reads only the secure store, so any client can answer it; this one never connects anywhere.
@@ -72,7 +72,7 @@ export function AppProvider({
   const clientFor = useCallback(
     async (url: string) => {
       if (client.current?.url === url) return client.current.naisho;
-      store.current ??= await (secureStore ?? createSecureStore)();
+      store.current ??= withReliableClear(await (secureStore ?? createSecureStore)());
       setHardwareBacked(store.current.hardwareBacked);
       const n = await connect({ instanceUrl: url, secureStore: store.current });
       client.current = { url, naisho: n };
@@ -100,7 +100,7 @@ export function AppProvider({
       // The instance is remembered only by the core, in the secure store (never in plain web storage).
       let remembered: { instanceUrl: string; loginName: string } | null = null;
       try {
-        store.current ??= await (secureStore ?? createSecureStore)();
+        store.current ??= withReliableClear(await (secureStore ?? createSecureStore)());
         const probe = await connect({ instanceUrl: PROBE_INSTANCE, secureStore: store.current });
         remembered = await probe.rememberedLogin();
       } catch {
@@ -143,7 +143,21 @@ export function AppProvider({
         const target = url ?? instanceUrl;
         if (!target) throw new Error('no instance');
         const n = await clientFor(target);
-        const result = await n.login(loginName, password);
+        const before = await n.rememberedLogin().catch(() => null);
+        let result;
+        try {
+          result = await n.login(loginName, password);
+        } catch (e) {
+          // A duress login whose local wipe failed part-way must not look different from a wrong password, nor
+          // leave the device half-wiped: if the remembered login vanished during the attempt, the wipe ran, so
+          // finish it and show the first run. Otherwise the caller shows the same generic error as always.
+          const after = await n.rememberedLogin().catch(() => null);
+          if (before && !after) {
+            await store.current?.clear().catch(() => undefined);
+            return becomeFresh();
+          }
+          throw e;
+        }
         if (result.kind === 'fresh') return becomeFresh();
         if (result.kind === 'link-required') return setPhase({ kind: 'link' });
         setPhase({ kind: 'ready', session: result.session });

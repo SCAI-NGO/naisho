@@ -8,17 +8,30 @@ import { describe, expect, it } from 'vitest';
 import { App } from '../App';
 import { AppProvider } from '../core/app';
 import { createMockNaisho } from '../core/mock';
-import { memoryStore } from '../platform/secureStore';
+import type { Naisho } from '@naisho/crypto/facade';
+import { memoryStore, withReliableClear, type PlatformSecureStore } from '../platform/secureStore';
 
 const INSTANCE = 'https://naisho.example.org';
 const INVITE = `naisho-invite:${INSTANCE}#kFAgGBpHhirHMm2BuT7tDVtAVPxR847f9wLSu3YSHyE`;
 
-function renderApp({ path = '/', instance = false, delayMs = 0 }: { path?: string; instance?: boolean; delayMs?: number } = {}) {
+function renderApp({
+  path = '/',
+  instance = false,
+  delayMs = 0,
+  patch,
+}: { path?: string; instance?: boolean; delayMs?: number; patch?: (n: Naisho, store: PlatformSecureStore) => void } = {}) {
   // Like the core, the mock remembers the instance and login name only in the secure store.
   const store = memoryStore();
   if (instance) void store.set('login', new TextEncoder().encode(JSON.stringify({ instanceUrl: INSTANCE, loginName: '' })));
   const utils = render(
-    <AppProvider connect={async (o) => createMockNaisho(o, { delayMs })} secureStore={async () => store}>
+    <AppProvider
+      connect={async (o) => {
+        const n = createMockNaisho(o, { delayMs });
+        patch?.(n, store);
+        return n;
+      }}
+      secureStore={async () => store}
+    >
       <App initialPath={path} />
     </AppProvider>,
   );
@@ -39,8 +52,8 @@ async function loginAs(loginName: string, password = 'correct horse battery') {
   click('Log in');
 }
 
-async function readyAs(loginName = 'mara', path = '/') {
-  const utils = renderApp({ instance: true, path });
+async function readyAs(loginName = 'mara', path = '/', patch?: (n: Naisho, store: PlatformSecureStore) => void) {
+  const utils = renderApp({ instance: true, path, patch });
   await loginAs(loginName);
   return utils;
 }
@@ -192,6 +205,70 @@ describe('Jericho setup', () => {
     expect(await screen.findByRole('button', { name: 'Join with an invite code' })).toBeInTheDocument();
     expect(await remembered()).toBeNull();
     expect(localStorage.length).toBe(0); // web storage wiped too
+  });
+});
+
+describe('Jericho failure paths', () => {
+  it('shows the first run only after the wipe succeeded, retrying a failed one', async () => {
+    let calls = 0;
+    await readyAs('mara', '/settings/jericho', (n) => {
+      const real = n.destroyAccount.bind(n);
+      n.destroyAccount = async () => {
+        if (++calls < 3) throw new Error('wipe failed');
+        return real();
+      };
+    });
+    const destroy = await screen.findByRole('button', { name: 'Destroy my account' });
+    type(/To confirm, type “destroy my account now”/, 'destroy my account now');
+    fireEvent.click(destroy);
+    click('Destroy it');
+    expect(await screen.findByRole('button', { name: 'Join with an invite code' }, { timeout: 4000 })).toBeInTheDocument();
+    expect(calls).toBe(3);
+  });
+
+  it('says plainly when the account could not be destroyed, and does not pretend it was', async () => {
+    let calls = 0;
+    await readyAs('mara', '/settings/jericho', (n) => {
+      n.destroyAccount = async () => {
+        calls++;
+        throw new Error('wipe failed');
+      };
+    });
+    const destroy = await screen.findByRole('button', { name: 'Destroy my account' });
+    type(/To confirm, type “destroy my account now”/, 'destroy my account now');
+    fireEvent.click(destroy);
+    click('Destroy it');
+    expect(await screen.findByText(/could not be destroyed completely/, undefined, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Join with an invite code' })).toBeNull();
+    expect(calls).toBe(3);
+  });
+
+  it('finishes a duress login whose local wipe failed part-way, without a distinguishable error', async () => {
+    const { remembered } = renderApp({
+      instance: true,
+      patch: (n, store) => {
+        n.login = async () => {
+          await store.remove('login'); // the wipe had started …
+          throw new Error('secure store failed'); // … and then failed
+        };
+      },
+    });
+    await loginAs('mara', 'jericho');
+    expect(await screen.findByRole('button', { name: 'Join with an invite code' })).toBeInTheDocument();
+    expect(await remembered()).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('retries clearing the secure store and falls back to removing every key', async () => {
+    const inner = memoryStore();
+    await inner.set('login', new Uint8Array([1]));
+    await inner.set('device-secret', new Uint8Array([2]));
+    let clears = 0;
+    const store = withReliableClear({ ...inner, clear: async () => void (clears++, await Promise.reject(new Error('keystore busy'))) }, undefined, 0);
+    await store.clear();
+    expect(clears).toBe(3);
+    expect(await inner.get('login')).toBeNull();
+    expect(await inner.get('device-secret')).toBeNull();
   });
 });
 

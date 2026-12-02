@@ -64,6 +64,7 @@ Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 - **Session ↔ mailbox correlation in RAM** (above). Unlinkable access tokens (RFC 9474 blind signatures) are planned.
 - **A password alone opens a link session.** Someone who knows your password can start linking a device. That device stays pending (it cannot read your messages or keys) until one of your existing devices approves it after you compare a confirmation code; it disappears after an hour. Its session can only reach mailboxes whose ids it already knows.
 - **Document metadata** (PDF and Office author names etc.) is not stripped; the app says so when you attach one.
+- **What Jericho cannot erase.** After Jericho the app looks freshly installed, but Android still remembers that Naisho is installed, whether it was granted the camera permission, and the app's storage size in the system settings. Flash storage may keep deleted blocks until they are overwritten.
 - **Push wake-ups** (UnifiedPush) are supported by the server; the Android client integration follows. Until then the app fetches messages when opened.
 - **iOS** later (APNs without payload).
 
