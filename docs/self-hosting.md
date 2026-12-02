@@ -14,10 +14,10 @@ Naisho is meant to be boring to run. One instance serves one closed group of peo
 git clone https://github.com/SCAI-NGO/naisho && cd naisho/deploy
 cp .env.example .env            # set NAISHO_HOST
 docker compose -f compose.yaml -f compose.caddy.yaml up -d
-docker compose logs naisho      # prints the one-time setup token
+docker compose logs naisho      # prints the one-time setup code: naisho-invite:https://<host>#…
 ```
 
-Install the Naisho app on your phone, choose **Set up a new instance**, enter `https://<your host>` and the setup token, and register: that account is the instance's admin. From **Settings → Admin → Invitations** you create an invitation per person; each is shown as a QR code and as a text code to copy.
+Install the Naisho app on your phone, choose **Join with an invitation**, paste the setup code, and register: that account is the instance's admin. The setup code works once and is printed at every start until it has been used. From **Settings → Admin → Invitations** you create an invitation per person; each is shown as a QR code and as a text code to copy.
 
 ### Behind an existing Traefik (e.g. Komodo)
 
