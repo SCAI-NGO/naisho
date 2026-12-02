@@ -240,6 +240,13 @@ impl Client {
         Ok(out)
     }
 
+    /// Validates a KeyPackage and returns its leaf credential and signature key, so the caller can check whose it is
+    /// before adding it.
+    pub fn key_package_info(&self, key_package: &[u8]) -> Result<MemberInfo> {
+        let kp = validate_key_package(&self.provider, key_package)?;
+        Ok(MemberInfo::from_leaf(0, kp.leaf_node()))
+    }
+
     fn group(&self, group_id: &[u8]) -> Result<MlsGroup> {
         MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
             .map_err(err("group load"))?
@@ -263,12 +270,7 @@ impl Client {
         let mut group = self.group(group_id)?;
         let mut kps = Vec::with_capacity(key_packages.len());
         for kp in key_packages {
-            let kp_in = KeyPackageIn::tls_deserialize_exact(kp).map_err(err("key package decode"))?;
-            let kp = kp_in.validate(self.provider.crypto(), ProtocolVersion::Mls10).map_err(err("key package invalid"))?;
-            if kp.ciphersuite() != CIPHERSUITE {
-                return Err("key package: wrong ciphersuite".into());
-            }
-            kps.push(kp);
+            kps.push(validate_key_package(&self.provider, kp)?);
         }
         let (commit, welcome, _) = group.add_members(&self.provider, &self.signer, &kps).map_err(err("add"))?;
         Ok(CommitOut { commit: to_bytes(&commit)?, welcome: Some(to_bytes(&welcome)?) })
@@ -473,6 +475,15 @@ impl Client {
     }
 }
 
+fn validate_key_package(provider: &Provider, bytes: &[u8]) -> Result<KeyPackage> {
+    let kp_in = KeyPackageIn::tls_deserialize_exact(bytes).map_err(err("key package decode"))?;
+    let kp = kp_in.validate(provider.crypto(), ProtocolVersion::Mls10).map_err(err("key package invalid"))?;
+    if kp.ciphersuite() != CIPHERSUITE {
+        return Err("key package: wrong ciphersuite".into());
+    }
+    Ok(kp)
+}
+
 fn to_bytes(m: &MlsMessageOut) -> Result<Vec<u8>> {
     m.tls_serialize_detached().map_err(err("encode"))
 }
@@ -552,6 +563,11 @@ impl MlsClient {
     #[wasm_bindgen(js_name = keyPackages)]
     pub fn key_packages(&self, n: u32, last_resort: bool) -> std::result::Result<js_sys::Array, JsError> {
         Ok(bytes_list(self.inner.key_packages(n, last_resort).map_err(js_err)?))
+    }
+
+    #[wasm_bindgen(js_name = keyPackageInfo)]
+    pub fn key_package_info(&self, key_package: &[u8]) -> std::result::Result<JsValue, JsError> {
+        to_js(&self.inner.key_package_info(key_package).map_err(js_err)?)
     }
 
     #[wasm_bindgen(js_name = createGroup)]

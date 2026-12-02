@@ -16,7 +16,7 @@ beforeAll(async () => {
 });
 
 const acct = b64url(new Uint8Array(16).fill(1));
-const dev = b64url(new Uint8Array(16).fill(2));
+const dev = new Uint8Array(32).fill(2);
 
 describe('kdf and aead', () => {
   it('matches the RFC 5869 test vector 1', async () => {
@@ -48,7 +48,7 @@ describe('MK wrap', () => {
       expect(await unwrapMk(w, ds, ek, acct, dev)).toEqual(mk);
       await expect(unwrapMk(w, randomBytes(32), ek, acct, dev)).rejects.toThrow();
       await expect(unwrapMk(w, ds, randomBytes(64), acct, dev)).rejects.toThrow();
-      await expect(unwrapMk(w, ds, ek, acct, b64url(randomBytes(16)))).rejects.toThrow();
+      await expect(unwrapMk(w, ds, ek, acct, randomBytes(32))).rejects.toThrow();
       await expect(unwrapMk(w, ds, ek, b64url(randomBytes(16)), dev)).rejects.toThrow();
       const flipped = w.slice();
       flipped[30 + (i % 40)]! ^= 1;

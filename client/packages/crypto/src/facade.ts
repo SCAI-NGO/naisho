@@ -48,6 +48,7 @@ export interface Attachment {
   size: number;
   isImage: boolean;
   thumbnail?: string; // object URL of the decrypted thumbnail, if loaded
+  hasThumbnail?: boolean; // a thumbnail exists: openAttachment(id, undefined, 'thumbnail')
   expired?: boolean;
 }
 
@@ -172,9 +173,14 @@ export interface Naisho {
   leaveGroup(chatId: string): Promise<void>;
   messages(chatId: string, before?: number, limit?: number): Promise<ChatMessage[]>;
   sendText(chatId: string, markdown: string): Promise<ChatMessage>;
-  sendFile(chatId: string, file: File | Blob, name: string, onProgress?: (fraction: number) => void): Promise<ChatMessage>;
-  /** Decrypts an attachment into memory and returns an object URL (the app revokes it when done). */
-  openAttachment(messageId: string, onProgress?: (fraction: number) => void): Promise<{ url: string; name: string; mime: string }>;
+  /** `thumbnail`: an optional preview the app made (≤ 320 px, metadata already stripped); sent as its own blob. */
+  sendFile(chatId: string, file: File | Blob, name: string, onProgress?: (fraction: number) => void, thumbnail?: Blob): Promise<ChatMessage>;
+  /**
+   * Decrypts an attachment (or its thumbnail) into memory and returns an object URL (the app revokes it when done).
+   * Only well-known image, audio, video and PDF types keep their MIME type on the object URL; everything else is
+   * `application/octet-stream`, so a blob URL can never render as active content in the app's origin.
+   */
+  openAttachment(messageId: string, onProgress?: (fraction: number) => void, variant?: 'full' | 'thumbnail'): Promise<{ url: string; name: string; mime: string }>;
   markRead(chatId: string): Promise<void>;
 
   // Devices, security, storage
@@ -208,6 +214,20 @@ export interface NaishoOptions {
   instanceUrl: string;
   /** Secure storage for the device secret and device auth key (Capacitor secure storage on Android). */
   secureStore: SecureStore;
+  /** Name of the local IndexedDB database (default `naisho`). Tests run several devices in one process. */
+  dbName?: string;
+  /** Transport overrides for tests (default: global `fetch` and `WebSocket`). */
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+  WebSocket?: new (url: string) => {
+    binaryType: string;
+    readyState: number;
+    onopen: ((ev: unknown) => void) | null;
+    onmessage: ((ev: { data: unknown }) => void) | null;
+    onclose: ((ev: unknown) => void) | null;
+    onerror: ((ev: unknown) => void) | null;
+    send(data: Uint8Array): void;
+    close(): void;
+  };
 }
 
 export interface SecureStore {

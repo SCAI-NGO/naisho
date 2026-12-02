@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// In-person trust exchange (spec §11).
+
+import { decode, encode } from '@msgpack/msgpack';
+import { open, seal } from './aead.js';
+import { type Bytes, compare, concat, equal, utf8 } from './bytes.js';
+import { decodeCode, encodeCode } from './codes.js';
+import type { IdentityKeys } from './credential.js';
+import { hkdf } from './kdf.js';
+import { na } from './sodium.js';
+
+export interface TrustCode {
+  identityKey: Bytes; // 32
+  eph: Bytes; // X25519 public, 32
+  nonce: Bytes; // 16
+  poolId: Bytes; // 16
+}
+
+const VERSION = 1;
+const LEN = 1 + 32 + 32 + 16 + 16;
+
+export function encodeTrustCode(c: TrustCode): string {
+  return encodeCode('naisho-trust', concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId));
+}
+
+export function decodeTrustCode(text: string): TrustCode {
+  const b = decodeCode('naisho-trust', text);
+  if (b.length !== LEN || b[0] !== VERSION) throw new Error('trust: unsupported code');
+  return { identityKey: b.slice(1, 33), eph: b.slice(33, 65), nonce: b.slice(65, 81), poolId: b.slice(81, 97) };
+}
+
+export interface TrustKeys {
+  trustSecret: Bytes;
+  route: Bytes;
+  key: Bytes;
+}
+
+const sorted = (a: Bytes, b: Bytes): Bytes => (compare(a, b) <= 0 ? concat(a, b) : concat(b, a));
+
+export async function deriveTrust(myEphSk: Bytes, mine: TrustCode, theirs: TrustCode): Promise<TrustKeys> {
+  if (equal(mine.identityKey, theirs.identityKey)) throw new Error('trust: that is your own code');
+  const shared = na().crypto_scalarmult(myEphSk, theirs.eph);
+  if (shared.every((b) => b === 0)) throw new Error('trust: bad key');
+  const trustSecret = await hkdf(concat(shared, sorted(mine.nonce, theirs.nonce)), 'naisho/v1/trust', sorted(mine.identityKey, theirs.identityKey));
+  shared.fill(0);
+  return trustKeysFrom(trustSecret);
+}
+
+export async function trustKeysFrom(trustSecret: Bytes): Promise<TrustKeys> {
+  return { trustSecret, route: await hkdf(trustSecret, 'naisho/v1/trust-route'), key: await hkdf(trustSecret, 'naisho/v1/trust-key') };
+}
+
+export type TrustMessage = { type: 'confirm'; displayName: string } | { type: 'revoke' };
+
+/** Encrypted under the trust key and signed with the sender's identity key; bound to the route. */
+export function sealTrustMessage(keys: TrustKeys, identity: IdentityKeys, msg: TrustMessage): Bytes {
+  const m = encode(msg);
+  const sig = na().crypto_sign_detached(concat(utf8('naisho/v1/trust-msg'), keys.route, m), identity.sk);
+  return seal(keys.key, encode({ from: identity.pk, m, sig }), keys.route);
+}
+
+export function openTrustMessage(keys: TrustKeys, body: Bytes): { from: Bytes; msg: TrustMessage } | null {
+  try {
+    const o = decode(open(keys.key, body, keys.route)) as { from: Bytes; m: Bytes; sig: Bytes };
+    if (!(o.from instanceof Uint8Array) || !(o.m instanceof Uint8Array) || !(o.sig instanceof Uint8Array)) return null;
+    if (!na().crypto_sign_verify_detached(o.sig, concat(utf8('naisho/v1/trust-msg'), keys.route, o.m), o.from)) return null;
+    const msg = decode(o.m) as TrustMessage;
+    if (msg.type === 'confirm' && typeof msg.displayName === 'string') return { from: o.from, msg: { type: 'confirm', displayName: msg.displayName.slice(0, 200) } };
+    if (msg.type === 'revoke') return { from: o.from, msg };
+    return null;
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,1900 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// The app-facing client (facade.ts): accounts, devices, trust, chats and groups on top of OpenMLS, libsodium and
+// OPAQUE. All state-changing work runs through one serial queue per session, so MLS state, cursors and the local
+// database never race. Nothing leaves this module unencrypted.
+
+import { decode, encode } from '@msgpack/msgpack';
+import { open, seal } from './aead.js';
+import { Api, ApiError, toTime } from './api.js';
+import { encryptBlob, decryptBlob, rechunk, streamOf } from './blobstream.js';
+import { type Bytes, b64url, compare, concat, equal, fromB64url, hex, idBytes, utf8 } from './bytes.js';
+import { parseInviteCode } from './codes.js';
+import { type IdentityKeys, makeCredential, verifyCredential } from './credential.js';
+import type {
+  AdminInvite,
+  Attachment,
+  ChatMessage,
+  ChatSummary,
+  Contact,
+  DeviceInfo,
+  DeviceLinkJoin,
+  DeviceLinkOffer,
+  InstanceInfo,
+  LoginResult,
+  Naisho,
+  NaishoEvent,
+  NaishoOptions,
+  SecureStore,
+  Session,
+  TrustExchange,
+} from './facade.js';
+import { hkdf } from './kdf.js';
+import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChannel, linkKeys } from './link.js';
+import { type AttachmentRef, MAX_TEXT, type Payload, type SyncedContact, decodePayload, encodePayload } from './messages.js';
+import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
+import { opaqueLogin, opaqueReady, opaqueRegister } from './opaque.js';
+import { safetyCode } from './safety.js';
+import { na, randomBytes, ready, wipe } from './sodium.js';
+import { openStored, sealStored, sskWrapId, unwrapSsk, wrapSsk } from './ssk.js';
+import { type StoredMessage, Store } from './store.js';
+import { type TrustCode, type TrustKeys, decodeTrustCode, deriveTrust, encodeTrustCode, openTrustMessage, sealTrustMessage, trustKeysFrom } from './trust.js';
+import { rewrapOuter, unwrapMk, wrapMk } from './wrap.js';
+import { PublishError, RouteSocket, type WebSocketCtor } from './ws.js';
+
+const DAY = 86_400_000;
+const TRANSPORT_CHUNK = 1 << 20;
+const LINK_PART = 128 * 1024;
+const KEY_PACKAGES_PER_LOGIN = 5;
+const SAFE_MIME = /^(image\/(jpeg|png|webp|gif|avif)|audio\/(mpeg|ogg|mp4|aac|webm|wav)|video\/(mp4|webm|ogg)|application\/pdf)$/;
+
+// ---- persisted state ----
+
+interface AccountState {
+  accountId: string;
+  isAdmin: boolean;
+  identity: IdentityKeys;
+  ssk: Bytes;
+  poolId: Bytes;
+  displayName: string;
+  signalRoute: Bytes;
+  signalKey: Bytes;
+  hasDuress: boolean;
+}
+
+interface DeviceState {
+  welcomeRoute: Bytes;
+  welcomeCursor: number;
+  signalCursor: number;
+}
+
+interface ContactRec extends SyncedContact {
+  safetyCode: string;
+  myConfirmed?: boolean;
+  theirConfirmed?: boolean;
+}
+
+interface GroupRec {
+  groupId: Bytes;
+  kind: 'self' | 'direct' | 'group';
+  name: string;
+  peer?: string; // direct groups: the contact id
+  route: Bytes;
+  cursor: number;
+  awaitingTrust?: boolean;
+  compromised?: boolean;
+}
+
+interface ChatMeta {
+  unread: number;
+  last?: { preview: string; at: number; fromSelf: boolean };
+}
+
+interface MessageContent {
+  text?: string;
+  attachment?: AttachmentRef;
+}
+
+interface MessageRecord extends StoredMessage {
+  sender: string; // 'self' or a contact id
+  state: ChatMessage['state'];
+  body?: Bytes; // sealed under the sender's SSK; dropped when the sender revokes
+}
+
+type RouteTarget =
+  | { type: 'group'; gid: string }
+  | { type: 'welcome' }
+  | { type: 'trust'; cid: string }
+  | { type: 'signal' }
+  | { type: 'link'; onMessage: (body: Bytes) => void };
+
+interface Proposal {
+  gid: string;
+  candidate: string;
+  votes: Map<string, boolean>;
+}
+
+interface Ctx {
+  accountId: string;
+  deviceId: string;
+  mk: Bytes;
+  store: Store;
+  mls: MlsClient;
+  account: AccountState;
+  device: DeviceState;
+  contacts: Map<string, ContactRec>;
+  groups: Map<string, GroupRec>;
+  chats: Map<string, ChatMeta>;
+  trustKeys: Map<string, TrustKeys>;
+  ssks: Map<string, Bytes>;
+  theirWraps: Map<string, string>; // wrapId (b64url) -> contact id
+  socket: RouteSocket;
+  routes: Map<string, RouteTarget>;
+  queue: Promise<unknown>;
+  retention: { messagesDays: number; attachmentsDays: number };
+  timers: ReturnType<typeof setInterval>[];
+  proposals: Map<string, Proposal>;
+  delivered: Map<string, Set<string>>;
+  deliveredTimer?: ReturnType<typeof setTimeout>;
+  trustWaiters: Map<string, () => void>;
+  closed: boolean;
+}
+
+interface PendingLink {
+  token: string;
+  accountId: string;
+  pendingDeviceId: string;
+  exportKey: Bytes;
+}
+
+interface LinkTransfer {
+  mk: Bytes;
+  accountId: string;
+  account: AccountState;
+  contacts: ContactRec[];
+  chats: [string, ChatMeta][];
+  history: MessageRecord[];
+  groupCount: number;
+}
+
+export class NaishoError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
+}
+
+const fail = (code: string): never => {
+  throw new NaishoError(code);
+};
+
+export function createNaisho(options: NaishoOptions): Naisho {
+  return new NaishoClient(options);
+}
+
+class NaishoClient implements Naisho {
+  private readonly api: Api;
+  private readonly secure: SecureStore;
+  private readonly dbName: string;
+  private readonly wsUrl: string;
+  private readonly WS: WebSocketCtor;
+  private readonly listeners = new Set<(e: NaishoEvent) => void>();
+  private ctx: Ctx | undefined;
+  private pendingLink: PendingLink | undefined;
+
+  constructor(private readonly options: NaishoOptions) {
+    const base = options.instanceUrl.replace(/\/+$/, '');
+    const u = new URL(base);
+    if (u.protocol !== 'https:' && u.hostname !== 'localhost' && u.hostname !== '127.0.0.1') fail('instance-must-use-https');
+    this.api = new Api(base, options.fetch);
+    this.secure = options.secureStore;
+    this.dbName = options.dbName ?? 'naisho';
+    this.wsUrl = `${base.replace(/^http/, 'ws')}/api/v1/ws`;
+    this.WS = (options.WebSocket ?? (globalThis as unknown as { WebSocket: WebSocketCtor }).WebSocket) as WebSocketCtor;
+  }
+
+  private emit(e: NaishoEvent): void {
+    for (const l of this.listeners) {
+      try {
+        l(e);
+      } catch {
+        // a listener's failure is the app's problem
+      }
+    }
+  }
+
+  on(listener: (event: NaishoEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private get c(): Ctx {
+    if (!this.ctx || this.ctx.closed) fail('not-logged-in');
+    return this.ctx!;
+  }
+
+  /** Runs `fn` after everything queued before it; the queue survives failures. */
+  private run<T>(fn: () => Promise<T>): Promise<T> {
+    const c = this.c;
+    const p = c.queue.then(fn);
+    c.queue = p.catch(() => undefined);
+    return p;
+  }
+
+  private static async init(): Promise<void> {
+    await ready();
+    await opaqueReady();
+    await ensureMls();
+  }
+
+  // ---- instance ----
+
+  async instance(): Promise<InstanceInfo> {
+    return this.api.instance();
+  }
+
+  // ---- registration and login ----
+
+  async register(inviteCode: string, loginName: string, password: string, displayName: string): Promise<Session> {
+    await NaishoClient.init();
+    const invite = parseInviteCode(inviteCode);
+    if (invite.instanceUrl !== this.api.base) fail('invite-for-another-instance');
+    if (!loginName.trim() || !password) fail('missing-credentials');
+    const reg = opaqueRegister(password);
+    const start = await this.api.registerStart(invite.secret, loginName.trim(), reg.registrationRequest);
+    const { registrationRecord, exportKey } = reg.finish(start.registrationResponse);
+
+    const s = na();
+    const mk = randomBytes(32);
+    const deviceSecret = randomBytes(32);
+    const deviceAuth = s.crypto_sign_keypair();
+    const idk = s.crypto_sign_keypair();
+    const wrappedMk = await wrapMk(mk, deviceSecret, exportKey, start.accountId, deviceAuth.publicKey);
+    wipe(exportKey);
+    const fin = await this.api.registerFinish(start.registrationId, registrationRecord, deviceAuth.publicKey, wrappedMk);
+
+    await this.secure.set('device-secret', deviceSecret);
+    await this.secure.set('device-auth-sk', deviceAuth.privateKey);
+    await this.secure.set('device-auth-pk', deviceAuth.publicKey);
+    await this.secure.set('device-id', utf8(fin.deviceId));
+    await this.secure.set('login', utf8(JSON.stringify({ instanceUrl: this.api.base, loginName: loginName.trim() })));
+
+    const account: AccountState = {
+      accountId: fin.accountId,
+      isAdmin: !!fin.isAdmin,
+      identity: { pk: idk.publicKey, sk: idk.privateKey },
+      ssk: randomBytes(32),
+      poolId: randomBytes(16),
+      displayName: displayName.trim().slice(0, 200),
+      signalRoute: randomBytes(32),
+      signalKey: randomBytes(32),
+      hasDuress: false,
+    };
+    const device: DeviceState = { welcomeRoute: randomBytes(32), welcomeCursor: 0, signalCursor: 0 };
+    const mls = MlsClient.generate();
+    mls.setCredential(makeCredential(account.identity, fin.deviceId, mls.signaturePublicKey()));
+    const selfGid = mls.createGroup();
+    const selfGroup: GroupRec = { groupId: selfGid, kind: 'self', name: '', route: mls.exportSecret(selfGid, 'naisho/v1/route', selfGid, 32), cursor: 0 };
+    this.api.token = fin.session;
+    await this.api.claimPool(account.poolId);
+    await this.startSession(fin.session, mk, fin.accountId, fin.deviceId, {
+      account,
+      device,
+      mls,
+      groups: [selfGroup],
+      contacts: [],
+      chats: [],
+      history: [],
+    });
+    return { accountId: fin.accountId, deviceId: fin.deviceId, isAdmin: account.isAdmin };
+  }
+
+  async login(loginName: string, password: string): Promise<LoginResult> {
+    await NaishoClient.init();
+    if (this.ctx) await this.logout();
+    const l = opaqueLogin(password);
+    const start = await this.api.loginStart(loginName.trim(), l.startLoginRequests);
+    const hit = l.finish(start.loginResponses);
+    if (!hit) fail('login-failed');
+
+    if (hit!.slot === 1) {
+      // Duress (spec §8): best-effort wipe signal to own devices, then the server's Jericho, then the local wipe.
+      await this.sendWipeSignal(null).catch(() => undefined);
+      await this.api.loginFinish({ loginId: start.loginId, slot: 1, finishLoginRequest: hit!.finishLoginRequest }).catch(() => undefined);
+      await this.wipeLocal();
+      return { kind: 'fresh' };
+    }
+
+    const s = na();
+    let deviceIdRaw = await this.secure.get('device-id');
+    let authSk = await this.secure.get('device-auth-sk');
+    let authPk = await this.secure.get('device-auth-pk');
+    if (!authSk || !authPk) {
+      const kp = s.crypto_sign_keypair();
+      authSk = kp.privateKey;
+      authPk = kp.publicKey;
+      await this.secure.set('device-auth-sk', authSk);
+      await this.secure.set('device-auth-pk', authPk);
+      await this.secure.set('device-secret', randomBytes(32));
+      deviceIdRaw = null;
+    }
+    const deviceId = deviceIdRaw ? new TextDecoder().decode(deviceIdRaw) : undefined;
+    const res = await this.api.loginFinish({
+      loginId: start.loginId,
+      slot: 0,
+      finishLoginRequest: hit!.finishLoginRequest,
+      deviceId,
+      deviceSignature: deviceId ? s.crypto_sign_detached(concat(utf8('naisho/v1/login'), utf8(start.loginId)), authSk) : undefined,
+      devicePublicKey: authPk,
+    });
+    await this.secure.set('login', utf8(JSON.stringify({ instanceUrl: this.api.base, loginName: loginName.trim() })));
+
+    if (res.wrappedMk && res.session && res.accountId && res.deviceId) {
+      const deviceSecret = (await this.secure.get('device-secret')) ?? fail('device-secret-missing');
+      const mk = await unwrapMk(fromB64url(res.wrappedMk), deviceSecret!, hit!.exportKey, res.accountId, authPk);
+      wipe(hit!.exportKey);
+      await this.startSession(res.session, mk, res.accountId, res.deviceId);
+      return { kind: 'ok', session: { accountId: res.accountId, deviceId: res.deviceId, isAdmin: !!res.isAdmin } };
+    }
+    if (res.session && res.pendingDeviceId && res.accountId) {
+      if (deviceId) {
+        // This device was removed from the account: its old local data can never open again.
+        await Store.destroy(this.dbName);
+        await this.secure.remove('device-id');
+        await this.secure.set('device-secret', randomBytes(32));
+      }
+      this.pendingLink = { token: res.session, accountId: res.accountId, pendingDeviceId: res.pendingDeviceId, exportKey: hit!.exportKey };
+      return { kind: 'link-required' };
+    }
+    return fail('login-failed');
+  }
+
+  async logout(): Promise<void> {
+    const c = this.ctx;
+    if (!c) return;
+    await this.api.logout().catch(() => undefined);
+    this.closeCtx(c);
+  }
+
+  private closeCtx(c: Ctx): void {
+    c.closed = true;
+    c.socket.close();
+    for (const t of c.timers) clearInterval(t);
+    clearTimeout(c.deliveredTimer);
+    c.store.close();
+    wipe(c.mk);
+    c.mls.free();
+    if (this.ctx === c) this.ctx = undefined;
+    this.api.token = undefined;
+  }
+
+  async rememberedLogin(): Promise<{ instanceUrl: string; loginName: string } | null> {
+    const v = await this.secure.get('login');
+    if (!v) return null;
+    try {
+      const o = JSON.parse(new TextDecoder().decode(v)) as { instanceUrl: string; loginName: string };
+      return typeof o.instanceUrl === 'string' && typeof o.loginName === 'string' ? o : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---- session ----
+
+  private async startSession(
+    token: string,
+    mk: Bytes,
+    accountId: string,
+    deviceId: string,
+    initial?: { account: AccountState; device: DeviceState; mls: MlsClient; groups: GroupRec[]; contacts: ContactRec[]; chats: [string, ChatMeta][]; history: MessageRecord[] },
+  ): Promise<void> {
+    this.api.token = token;
+    const store = await Store.open(this.dbName, await hkdf(mk, 'naisho/v1/local-db', idBytes(deviceId)));
+    if (initial) {
+      await store.put({
+        account: initial.account,
+        device: initial.device,
+        mls: initial.mls.save(),
+        groups: initial.groups,
+        contacts: initial.contacts,
+        chats: initial.chats,
+      });
+      await store.putMessages(initial.history);
+      initial.mls.free();
+    }
+    const account = await store.get<AccountState>('account');
+    const device = await store.get<DeviceState>('device');
+    const mlsState = await store.get<Bytes>('mls');
+    if (!account || !device || !mlsState || account.accountId !== accountId) {
+      store.close();
+      return fail('local-state-missing');
+    }
+    const c: Ctx = {
+      accountId,
+      deviceId,
+      mk,
+      store,
+      mls: MlsClient.load(mlsState),
+      account,
+      device,
+      contacts: new Map((await store.get<ContactRec[]>('contacts'))?.map((x) => [x.id, x]) ?? []),
+      groups: new Map((await store.get<GroupRec[]>('groups'))?.map((g) => [hex(g.groupId), g]) ?? []),
+      chats: new Map((await store.get<[string, ChatMeta][]>('chats')) ?? []),
+      trustKeys: new Map(),
+      ssks: new Map(),
+      theirWraps: new Map(),
+      socket: undefined as unknown as RouteSocket,
+      routes: new Map(),
+      queue: Promise.resolve(),
+      retention: { messagesDays: 30, attachmentsDays: 30 },
+      timers: [],
+      proposals: new Map(),
+      delivered: new Map(),
+      trustWaiters: new Map(),
+      closed: false,
+    };
+    this.ctx = c;
+    this.pendingLink = undefined;
+    await this.secure.set('signal', concat(account.signalRoute, account.signalKey));
+
+    c.socket = new RouteSocket(this.wsUrl, () => this.api.token, this.WS, {
+      onMessage: (r, s, k, b) => {
+        if (c.closed) return;
+        void this.run(() => this.onRouteMessage(c, r, s, k, b)).catch(() => undefined);
+      },
+      onRevoked: (w) => {
+        if (c.closed) return;
+        void this.run(() => this.onRevoked(c, w)).catch(() => undefined);
+      },
+      onConnection: (online, retention) => {
+        if (retention && retention.messagesDays > 0 && retention.attachmentsDays > 0) {
+          const changed = retention.messagesDays !== c.retention.messagesDays;
+          c.retention = retention;
+          if (changed) void this.run(() => this.purge(c)).catch(() => undefined);
+        }
+        this.emit({ type: 'connection', online });
+      },
+      cursor: (r) => this.cursorOf(c, r),
+    });
+
+    this.watch(c, account.signalRoute, { type: 'signal' });
+    this.watch(c, device.welcomeRoute, { type: 'welcome' });
+    for (const ct of c.contacts.values()) {
+      if (ct.state === 'revoked') continue;
+      this.watch(c, (await this.trustKeysOf(c, ct)).route, { type: 'trust', cid: ct.id });
+    }
+    await Promise.all([...c.contacts.values()].filter((x) => x.state === 'trusted').map((x) => this.loadSsk(c, x).catch(() => undefined)));
+    for (const g of c.groups.values()) if (!g.awaitingTrust && !g.compromised) this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
+
+    await this.run(async () => {
+      const kps = c.mls.keyPackages(KEY_PACKAGES_PER_LOGIN, true) as Bytes[];
+      await this.api.uploadKeyPackages(account.poolId, deviceId, device.welcomeRoute, kps);
+      await this.save(c);
+      await this.purge(c);
+    });
+    c.timers.push(setInterval(() => void this.run(() => this.purge(c)).catch(() => undefined), 3_600_000));
+  }
+
+  private cursorOf(c: Ctx, r: string): number {
+    const t = c.routes.get(r);
+    if (!t) return 0;
+    switch (t.type) {
+      case 'group': {
+        const g = c.groups.get(t.gid);
+        return g && b64url(g.route) === r ? g.cursor : 0;
+      }
+      case 'welcome':
+        return c.device.welcomeCursor;
+      case 'signal':
+        return c.device.signalCursor;
+      case 'trust':
+        return c.contacts.get(t.cid)?.trustCursor ?? 0;
+      case 'link':
+        return 0;
+    }
+  }
+
+  private watch(c: Ctx, route: Bytes, target: RouteTarget): void {
+    const r = b64url(route);
+    c.routes.set(r, target);
+    c.socket.subscribe([r]);
+  }
+
+  private unwatch(c: Ctx, route: Bytes): void {
+    const r = b64url(route);
+    c.routes.delete(r);
+    c.socket.unsubscribe([r]);
+  }
+
+  private async save(c: Ctx): Promise<void> {
+    if (c.closed) return;
+    await c.store.put({
+      account: c.account,
+      device: c.device,
+      mls: c.mls.save(),
+      groups: [...c.groups.values()],
+      contacts: [...c.contacts.values()],
+      chats: [...c.chats.entries()],
+    });
+  }
+
+  private async publish(c: Ctx, route: Bytes, kind: string, body: Bytes): Promise<number> {
+    return c.socket.publish(b64url(route), kind, body);
+  }
+
+  private async onRouteMessage(c: Ctx, r: string, s: number, k: string, b: Bytes): Promise<void> {
+    if (c.closed) return;
+    const t = c.routes.get(r);
+    if (!t || s <= this.cursorOf(c, r)) return;
+    switch (t.type) {
+      case 'group': {
+        const g = c.groups.get(t.gid);
+        if (!g) return;
+        await this.handleGroupMessage(c, g, k, b);
+        if (b64url(g.route) === r) g.cursor = s;
+        break;
+      }
+      case 'welcome':
+        c.device.welcomeCursor = s;
+        if (k === 'welcome') await this.handleWelcome(c, b);
+        break;
+      case 'trust': {
+        const ct = c.contacts.get(t.cid);
+        if (!ct) return;
+        ct.trustCursor = s;
+        await this.handleTrust(c, ct, b);
+        break;
+      }
+      case 'signal':
+        c.device.signalCursor = s;
+        await this.handleSignal(c, b);
+        return;
+      case 'link':
+        t.onMessage(b);
+        return;
+    }
+    await this.save(c);
+  }
+
+  // ---- identity and trust helpers ----
+
+  private classify(c: Ctx, identityKey: Bytes): 'self' | 'trusted' | 'pending' | 'untrusted' {
+    if (equal(identityKey, c.account.identity.pk)) return 'self';
+    const ct = c.contacts.get(hex(identityKey));
+    if (ct?.state === 'trusted') return 'trusted';
+    if (ct?.state === 'pending') return 'pending';
+    return 'untrusted';
+  }
+
+  private async trustKeysOf(c: Ctx, ct: ContactRec): Promise<TrustKeys> {
+    let k = c.trustKeys.get(ct.id);
+    if (!k) {
+      k = await trustKeysFrom(ct.trustSecret);
+      c.trustKeys.set(ct.id, k);
+    }
+    return k;
+  }
+
+  private async loadSsk(c: Ctx, ct: ContactRec): Promise<Bytes | undefined> {
+    const cached = c.ssks.get(ct.id);
+    if (cached) return cached;
+    const wrapId = await sskWrapId(ct.trustSecret, ct.identityKey);
+    c.theirWraps.set(b64url(wrapId), ct.id);
+    c.socket.watch([b64url(wrapId)]);
+    const wrap = await this.api.getSsk(wrapId);
+    if (!wrap) return undefined;
+    const ssk = await unwrapSsk(ct.trustSecret, ct.identityKey, wrap);
+    if (c.closed) return undefined;
+    c.ssks.set(ct.id, ssk);
+    return ssk;
+  }
+
+  private async onRevoked(c: Ctx, w: string): Promise<void> {
+    const cid = c.theirWraps.get(w);
+    if (!cid) return;
+    wipe(c.ssks.get(cid));
+    c.ssks.delete(cid);
+    // The sender revoked our access to their history: drop what we stored under their key.
+    const gone = (await c.store.allMessages()).filter((m) => (m as MessageRecord).sender === cid && (m as MessageRecord).body);
+    await c.store.putMessages(gone.map((m) => ({ ...m, body: undefined })));
+    this.emit({ type: 'chats-changed' });
+  }
+
+  private memberIdentity(m: MemberInfo): Bytes | null {
+    return verifyCredential(m.credential, m.sigKey)?.identityKey ?? null;
+  }
+
+  // ---- groups ----
+
+  private routeOf(c: Ctx, gid: Bytes): Bytes {
+    return c.mls.exportSecret(gid, 'naisho/v1/route', gid, 32);
+  }
+
+  private advanceEpoch(c: Ctx, g: GroupRec): void {
+    this.unwatch(c, g.route);
+    g.route = this.routeOf(c, g.groupId);
+    g.cursor = 0;
+    this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
+  }
+
+  /** Fetches what is on the group's current route over HTTP and processes it (used after `epoch-closed`). */
+  private async catchUp(c: Ctx, g: GroupRec): Promise<void> {
+    const route = g.route;
+    for (const m of await this.api.getRoute(route, g.cursor)) {
+      if (!equal(route, g.route) || g.compromised) break;
+      await this.handleGroupMessage(c, g, m.k, m.b);
+      if (equal(route, g.route)) g.cursor = m.s;
+    }
+  }
+
+  private sendable(c: Ctx, g: GroupRec): boolean {
+    if (g.compromised || g.awaitingTrust || !c.groups.has(hex(g.groupId))) return false;
+    if (g.kind === 'direct' && c.contacts.get(g.peer ?? '')?.state !== 'trusted') return false;
+    return true;
+  }
+
+  private async groupSend(c: Ctx, g: GroupRec, payload: Payload): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      if (!this.sendable(c, g)) fail('chat-not-sendable');
+      const ct = c.mls.encrypt(g.groupId, encodePayload(payload));
+      try {
+        await this.publish(c, g.route, 'app', ct);
+        await this.save(c);
+        return;
+      } catch (e) {
+        if (!(e instanceof PublishError && e.code === 'epoch-closed') || attempt >= 4) throw e;
+        await this.catchUp(c, g);
+      }
+    }
+  }
+
+  private async welcomeEnvelope(c: Ctx, g: GroupRec, welcome: Bytes): Promise<Bytes> {
+    // The group's kind and name ride along, sealed under a key only members of the new epoch can derive.
+    const key = c.mls.exportSecret(g.groupId, 'naisho/v1/group-meta', g.groupId, 32);
+    return encode({ w: welcome, m: seal(key, encode({ kind: g.kind, name: g.name }), g.groupId) });
+  }
+
+  private async groupCommit(c: Ctx, g: GroupRec, make: () => CommitOut, welcomeRoutes: Bytes[] = [], retry = true): Promise<boolean> {
+    for (let attempt = 0; ; attempt++) {
+      if (g.compromised || !c.groups.has(hex(g.groupId))) return false;
+      const out = make();
+      try {
+        await this.publish(c, g.route, 'commit', out.commit);
+      } catch (e) {
+        c.mls.clearPending(g.groupId);
+        if (e instanceof PublishError && e.code === 'epoch-closed') {
+          await this.catchUp(c, g);
+          if (retry && attempt < 4) continue;
+          return false;
+        }
+        throw e;
+      }
+      c.mls.mergePending(g.groupId);
+      this.advanceEpoch(c, g);
+      if (out.welcome && welcomeRoutes.length) {
+        const env = await this.welcomeEnvelope(c, g, out.welcome);
+        for (const r of welcomeRoutes) await this.publish(c, r, 'welcome', env);
+      }
+      await this.save(c);
+      this.emit({ type: 'chats-changed' });
+      return true;
+    }
+  }
+
+  private async handleGroupMessage(c: Ctx, g: GroupRec, kind: string, body: Bytes): Promise<void> {
+    if (g.compromised || (kind !== 'app' && kind !== 'commit')) return;
+    let p: Processed;
+    try {
+      p = c.mls.processMessage(body) as Processed;
+    } catch {
+      return; // not decryptable for us (e.g. sent before we joined)
+    }
+    switch (p.kind) {
+      case 'app':
+        return this.handleApp(c, g, p);
+      case 'commit':
+        return this.handleCommit(c, g, p);
+      case 'proposal': {
+        // A member leaves; the remaining member with the lowest leaf index commits the removal.
+        const leaver = p.removed[0]?.index;
+        const others = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => m.index !== leaver).map((m) => m.index);
+        if (others.length && Math.min(...others) === c.mls.ownIndex(g.groupId)) {
+          await this.groupCommit(c, g, () => c.mls.commitPending(g.groupId) as CommitOut, [], false);
+        }
+        return;
+      }
+    }
+  }
+
+  private async handleCommit(c: Ctx, g: GroupRec, p: Processed): Promise<void> {
+    const before = c.mls.members(g.groupId) as MemberInfo[];
+    let ok = true;
+    for (const m of p.added) {
+      const id = this.memberIdentity(m);
+      const cls = id && this.classify(c, id);
+      if (cls !== 'self' && cls !== 'trusted') ok = false;
+      if (g.kind === 'self' && cls !== 'self') ok = false;
+    }
+    for (const m of p.updated) {
+      const id = this.memberIdentity(m);
+      const prev = before.find((x) => x.index === m.index);
+      const prevId = prev && this.memberIdentity(prev);
+      if (!id || !prevId || !equal(id, prevId)) ok = false;
+    }
+    if (!ok) {
+      // Someone this device does not trust was added: never merge, stop using the group (spec §6).
+      c.mls.discardStaged(g.groupId);
+      g.compromised = true;
+      this.unwatch(c, g.route);
+      this.emit({ type: 'chats-changed' });
+      return;
+    }
+    c.mls.mergeStaged(g.groupId);
+    if (p.selfRemoved) {
+      await this.dropGroup(c, g);
+      return;
+    }
+    this.advanceEpoch(c, g);
+    if (p.added.length || p.removed.length) this.emit({ type: 'chats-changed' });
+  }
+
+  private async dropGroup(c: Ctx, g: GroupRec): Promise<void> {
+    this.unwatch(c, g.route);
+    c.groups.delete(hex(g.groupId));
+    try {
+      c.mls.deleteGroup(g.groupId);
+    } catch {
+      // already gone
+    }
+    this.emit({ type: 'chats-changed' });
+  }
+
+  private chatIdOf(g: GroupRec): string | null {
+    if (g.kind === 'direct' && g.peer) return `d:${g.peer}`;
+    if (g.kind === 'group') return `g:${hex(g.groupId)}`;
+    return null;
+  }
+
+  private async handleApp(c: Ctx, g: GroupRec, p: Processed): Promise<void> {
+    if (!p.sender || !p.plaintext) return;
+    const sender = verifyCredential(p.sender.credential, p.sender.sigKey);
+    if (!sender) return;
+    const payload = decodePayload(p.plaintext);
+    if (!payload) return;
+    const fromSelf = equal(sender.identityKey, c.account.identity.pk);
+    const senderId = fromSelf ? 'self' : hex(sender.identityKey);
+
+    switch (payload.type) {
+      case 'text':
+      case 'attachment': {
+        const chatId = this.chatIdOf(g);
+        if (!chatId) return;
+        if (await c.store.getMessage(payload.id)) return;
+        const content: MessageContent = payload.type === 'text' ? { text: payload.text } : { attachment: payload.attachment };
+        const at = Math.min(payload.at, Date.now());
+        const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', content);
+        if (!rec) return;
+        const meta = c.chats.get(chatId) ?? { unread: 0 };
+        if (!fromSelf) meta.unread++;
+        meta.last = { preview: preview(content), at, fromSelf };
+        c.chats.set(chatId, meta);
+        if (!fromSelf) this.queueDelivered(c, g, payload.id);
+        this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
+        this.emit({ type: 'chats-changed' });
+        return;
+      }
+      case 'delivered': {
+        if (fromSelf) return;
+        for (const id of payload.ids) {
+          const rec = (await c.store.getMessage(id)) as MessageRecord | undefined;
+          if (!rec || rec.sender !== 'self' || rec.state === 'delivered') continue;
+          rec.state = 'delivered';
+          await c.store.putMessages([rec]);
+          this.emit({ type: 'message-state', chatId: rec.chatId, messageId: id, state: 'delivered' });
+        }
+        return;
+      }
+      case 'add-proposal': {
+        if (fromSelf || g.kind !== 'group') return;
+        const trust = this.classify(c, payload.candidateIdentityKey) === 'trusted';
+        await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'add-vote', proposalId: payload.proposalId, trust });
+        return;
+      }
+      case 'add-vote': {
+        const pr = c.proposals.get(payload.proposalId);
+        if (!pr || fromSelf || pr.gid !== hex(g.groupId)) return;
+        pr.votes.set(senderId, (pr.votes.get(senderId) ?? true) && payload.trust);
+        await this.checkProposal(c, payload.proposalId);
+        return;
+      }
+      case 'profile': {
+        const ct = c.contacts.get(senderId);
+        if (!ct || fromSelf) return;
+        ct.displayName = payload.displayName;
+        this.emit({ type: 'contacts-changed' });
+        this.emit({ type: 'chats-changed' });
+        return;
+      }
+      case 'self-sync':
+        if (fromSelf && g.kind === 'self') await this.applySelfSync(c, payload);
+        return;
+    }
+  }
+
+  private queueDelivered(c: Ctx, g: GroupRec, id: string): void {
+    const gid = hex(g.groupId);
+    const set = c.delivered.get(gid) ?? new Set();
+    set.add(id);
+    c.delivered.set(gid, set);
+    c.deliveredTimer ??= setTimeout(() => {
+      c.deliveredTimer = undefined;
+      const batch = [...c.delivered.entries()];
+      c.delivered.clear();
+      void this.run(async () => {
+        for (const [gid2, ids] of batch) {
+          const g2 = c.groups.get(gid2);
+          if (g2 && this.sendable(c, g2)) await this.groupSend(c, g2, { v: 1, id: newId(), at: Date.now(), type: 'delivered', ids: [...ids] }).catch(() => undefined);
+        }
+      }).catch(() => undefined);
+    }, 200);
+  }
+
+  private async storeMessage(c: Ctx, chatId: string, id: string, at: number, sender: string, state: ChatMessage['state'], content: MessageContent): Promise<MessageRecord | null> {
+    const ssk = sender === 'self' ? c.account.ssk : await this.sskOf(c, sender);
+    if (!ssk) return null;
+    const rec: MessageRecord = { id, chatId, at, sender, state, body: await sealStored(ssk, id, encode(content, { ignoreUndefined: true })) };
+    await c.store.putMessages([rec]);
+    return rec;
+  }
+
+  private async sskOf(c: Ctx, cid: string): Promise<Bytes | undefined> {
+    const ct = c.contacts.get(cid);
+    if (!ct) return undefined;
+    return c.ssks.get(cid) ?? (ct.state === 'trusted' ? this.loadSsk(c, ct).catch(() => undefined) : undefined);
+  }
+
+  private async contentOf(c: Ctx, rec: MessageRecord): Promise<MessageContent | null> {
+    if (!rec.body) return null;
+    const ssk = rec.sender === 'self' ? c.account.ssk : c.ssks.get(rec.sender);
+    if (!ssk) return null;
+    try {
+      return decode(await openStored(ssk, rec.id, rec.body)) as MessageContent;
+    } catch {
+      return null;
+    }
+  }
+
+  private async toChatMessage(c: Ctx, rec: MessageRecord): Promise<ChatMessage> {
+    const content = await this.contentOf(c, rec);
+    const msg: ChatMessage = { id: rec.id, chatId: rec.chatId, senderId: rec.sender, at: rec.at, state: rec.state };
+    if (!content) return { ...msg, unreadable: true };
+    if (content.text !== undefined) msg.text = content.text;
+    if (content.attachment) {
+      const a = content.attachment;
+      const att: Attachment = { blobId: a.blobId, name: a.name, mime: a.mime, size: a.size, isImage: /^image\//.test(a.mime) };
+      if (a.thumbnail) att.hasThumbnail = true;
+      if (rec.at < Date.now() - c.retention.attachmentsDays * DAY) att.expired = true;
+      msg.attachment = att;
+    }
+    return msg;
+  }
+
+  private async handleWelcome(c: Ctx, body: Bytes): Promise<void> {
+    let env: { w: Bytes; m: Bytes };
+    let info: WelcomeInfo;
+    try {
+      env = decode(body) as { w: Bytes; m: Bytes };
+      info = c.mls.stageWelcome(env.w) as WelcomeInfo;
+    } catch {
+      return;
+    }
+    const ids: Bytes[] = [];
+    let pending = false;
+    for (const m of info.members) {
+      const id = this.memberIdentity(m);
+      const cls = id ? this.classify(c, id) : 'untrusted';
+      if (cls === 'untrusted') {
+        c.mls.rejectWelcome(info.groupId);
+        return;
+      }
+      if (cls === 'pending') pending = true;
+      ids.push(id!);
+    }
+    c.mls.acceptWelcome(info.groupId);
+    const gid = info.groupId;
+    let meta: { kind: GroupRec['kind']; name: string } = { kind: 'group', name: '' };
+    try {
+      const key = c.mls.exportSecret(gid, 'naisho/v1/group-meta', gid, 32);
+      const m = decode(open(key, env.m, gid)) as { kind: string; name?: string };
+      if (m.kind === 'self' || m.kind === 'direct' || m.kind === 'group') meta = { kind: m.kind, name: String(m.name ?? '').slice(0, 200) };
+    } catch {
+      // keep the default
+    }
+    const accounts = [...new Set(ids.map(hex))];
+    const others = accounts.filter((a) => a !== hex(c.account.identity.pk));
+    const g: GroupRec = { groupId: gid, kind: meta.kind, name: meta.name, route: this.routeOf(c, gid), cursor: 0 };
+    if (g.kind === 'self' && others.length) g.compromised = true;
+    if (g.kind === 'direct') {
+      if (others.length !== 1) g.kind = 'group';
+      else g.peer = others[0];
+    }
+    if (pending) g.awaitingTrust = true;
+    c.groups.set(hex(gid), g);
+    if (!g.awaitingTrust && !g.compromised) this.watch(c, g.route, { type: 'group', gid: hex(gid) });
+    this.emit({ type: 'chats-changed' });
+  }
+
+  /** Groups joined while a member was still pending trust: open them once trust settled, or flag them. */
+  private recheckAwaiting(c: Ctx): void {
+    for (const g of c.groups.values()) {
+      if (!g.awaitingTrust) continue;
+      const classes = (c.mls.members(g.groupId) as MemberInfo[]).map((m) => {
+        const id = this.memberIdentity(m);
+        return id ? this.classify(c, id) : 'untrusted';
+      });
+      if (classes.includes('untrusted')) {
+        g.awaitingTrust = false;
+        g.compromised = true;
+      } else if (!classes.includes('pending')) {
+        g.awaitingTrust = false;
+        this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
+      }
+    }
+  }
+
+  // ---- self group ----
+
+  private selfGroup(c: Ctx): GroupRec | undefined {
+    return [...c.groups.values()].find((g) => g.kind === 'self' && !g.compromised);
+  }
+
+  private async selfSync(c: Ctx, body: { contact?: SyncedContact; displayName?: string; hasDuress?: boolean }): Promise<void> {
+    const g = this.selfGroup(c);
+    if (!g) return;
+    await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'self-sync', ...body }).catch(() => undefined);
+  }
+
+  private async applySelfSync(c: Ctx, p: Payload & { type: 'self-sync' }): Promise<void> {
+    if (typeof p.displayName === 'string') c.account.displayName = p.displayName.slice(0, 200);
+    if (typeof p.hasDuress === 'boolean') c.account.hasDuress = p.hasDuress;
+    const s = p.contact;
+    if (s && s.identityKey instanceof Uint8Array && s.trustSecret instanceof Uint8Array && s.id === hex(s.identityKey)) {
+      const prev = c.contacts.get(s.id);
+      const ct: ContactRec = { ...prev, ...s, safetyCode: safetyCode(c.account.identity.pk, s.identityKey) };
+      c.contacts.set(ct.id, ct);
+      if (ct.state === 'revoked') {
+        wipe(c.ssks.get(ct.id));
+        c.ssks.delete(ct.id);
+        this.unwatch(c, (await this.trustKeysOf(c, ct)).route);
+      } else {
+        this.watch(c, (await this.trustKeysOf(c, ct)).route, { type: 'trust', cid: ct.id });
+        if (ct.state === 'trusted') await this.loadSsk(c, ct).catch(() => undefined);
+      }
+      this.recheckAwaiting(c);
+      this.emit({ type: 'contacts-changed' });
+    }
+    this.emit({ type: 'chats-changed' });
+  }
+
+  private syncedContact(ct: ContactRec): SyncedContact {
+    return {
+      id: ct.id,
+      identityKey: ct.identityKey,
+      poolId: ct.poolId,
+      trustSecret: ct.trustSecret,
+      displayName: ct.displayName,
+      state: ct.state,
+      trustedAt: ct.trustedAt,
+      trustCursor: ct.trustCursor,
+    };
+  }
+
+  // ---- trust ----
+
+  async startTrustExchange(): Promise<TrustExchange> {
+    const c = this.c;
+    const s = na();
+    const eph = s.crypto_box_keypair();
+    const mine: TrustCode = { identityKey: c.account.identity.pk, eph: eph.publicKey, nonce: randomBytes(16), poolId: c.account.poolId };
+    let contactId: string | undefined;
+    let cancelled = false;
+    const self = this;
+    return {
+      myCode: { text: encodeTrustCode(mine) },
+      async acceptTheirCode(text: string) {
+        if (cancelled) fail('cancelled');
+        const theirs = decodeTrustCode(text);
+        const keys = await deriveTrust(eph.privateKey, mine, theirs);
+        wipe(eph.privateKey);
+        const id = hex(theirs.identityKey);
+        const code = safetyCode(mine.identityKey, theirs.identityKey);
+        await self.run(async () => {
+          const prev = c.contacts.get(id);
+          if (prev?.state === 'trusted') fail('already-trusted');
+          const ct: ContactRec = {
+            id,
+            identityKey: theirs.identityKey,
+            poolId: theirs.poolId,
+            trustSecret: keys.trustSecret,
+            displayName: prev?.displayName ?? '',
+            state: 'pending',
+            trustedAt: 0,
+            trustCursor: 0,
+            safetyCode: code,
+          };
+          c.contacts.set(id, ct);
+          c.trustKeys.set(id, keys);
+          self.watch(c, keys.route, { type: 'trust', cid: id });
+          await self.save(c);
+        });
+        contactId = id;
+        return { safetyCode: code, contactId: id };
+      },
+      async confirm(displayNameForThem?: string) {
+        if (cancelled || !contactId) fail('no-code-yet');
+        const id = contactId!;
+        const done = new Promise<void>((resolve) => c.trustWaiters.set(id, resolve));
+        await self.run(async () => {
+          const ct = c.contacts.get(id) ?? fail('unknown-contact');
+          const keys = await self.trustKeysOf(c, ct!);
+          const { wrapId, wrap } = await wrapSsk(ct!.trustSecret, c.account.identity.pk, c.account.ssk);
+          await self.api.putSsk(wrapId, wrap);
+          if (displayNameForThem?.trim()) ct!.displayName = displayNameForThem.trim().slice(0, 200);
+          await self.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'confirm', displayName: c.account.displayName }));
+          await self.save(c);
+        });
+        await done;
+        return self.toContact(c.contacts.get(id)!);
+      },
+      cancel() {
+        cancelled = true;
+        wipe(eph.privateKey);
+      },
+    };
+  }
+
+  private async handleTrust(c: Ctx, ct: ContactRec, body: Bytes): Promise<void> {
+    const r = openTrustMessage(await this.trustKeysOf(c, ct), body);
+    if (!r) return;
+    const fromMe = equal(r.from, c.account.identity.pk);
+    if (!fromMe && !equal(r.from, ct.identityKey)) return;
+    if (r.msg.type === 'confirm') {
+      if (fromMe) ct.myConfirmed = true;
+      else {
+        ct.theirConfirmed = true;
+        if (!ct.displayName) ct.displayName = r.msg.displayName;
+      }
+      if (ct.myConfirmed && ct.theirConfirmed && ct.state === 'pending') await this.finishTrust(c, ct);
+    } else if (r.msg.type === 'revoke' && !fromMe && ct.state !== 'revoked') {
+      await this.revokeLocal(c, ct, false);
+    }
+  }
+
+  private async finishTrust(c: Ctx, ct: ContactRec): Promise<void> {
+    ct.state = 'trusted';
+    ct.trustedAt = Date.now();
+    await this.loadSsk(c, ct).catch(() => undefined);
+    this.recheckAwaiting(c);
+    await this.save(c);
+    await this.selfSync(c, { contact: this.syncedContact(ct) });
+    this.emit({ type: 'contacts-changed' });
+    c.trustWaiters.get(ct.id)?.();
+    c.trustWaiters.delete(ct.id);
+    // One side creates the 1:1 chat right away, so both find it without a race.
+    if (compare(c.account.identity.pk, ct.identityKey) < 0) {
+      setTimeout(() => void this.openDirectChat(ct.id).catch(() => undefined), 0);
+    }
+  }
+
+  async revokeTrust(contactId: string): Promise<void> {
+    const c = this.c;
+    await this.run(async () => {
+      const ct = c.contacts.get(contactId) ?? fail('unknown-contact');
+      await this.revokeLocal(c, ct!, true);
+    });
+  }
+
+  private async revokeLocal(c: Ctx, ct: ContactRec, notify: boolean): Promise<void> {
+    const keys = await this.trustKeysOf(c, ct);
+    const { wrapId } = await wrapSsk(ct.trustSecret, c.account.identity.pk, c.account.ssk);
+    await this.api.deleteSsk(wrapId).catch((e) => {
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+    });
+    if (notify) await this.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'revoke' })).catch(() => undefined);
+    ct.state = 'revoked';
+    for (const g of [...c.groups.values()]) {
+      if (g.kind !== 'direct' || g.peer !== ct.id || g.compromised) continue;
+      const leaves = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => {
+        const id = this.memberIdentity(m);
+        return id && equal(id, ct.identityKey);
+      });
+      if (leaves.length) await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(leaves.map((l) => l.index))) as CommitOut).catch(() => false);
+    }
+    this.unwatch(c, keys.route);
+    await this.save(c);
+    await this.selfSync(c, { contact: this.syncedContact(ct) });
+    this.emit({ type: 'contacts-changed' });
+    this.emit({ type: 'chats-changed' });
+  }
+
+  private toContact(ct: ContactRec): Contact {
+    return { id: ct.id, displayName: ct.displayName, safetyCode: ct.safetyCode, trustedAt: ct.trustedAt, state: ct.state };
+  }
+
+  async contacts(): Promise<Contact[]> {
+    return [...this.c.contacts.values()].map((x) => this.toContact(x));
+  }
+
+  // ---- profile ----
+
+  async profile(): Promise<{ displayName: string }> {
+    return { displayName: this.c.account.displayName };
+  }
+
+  async setDisplayName(name: string): Promise<void> {
+    const c = this.c;
+    const displayName = name.trim().slice(0, 200);
+    await this.run(async () => {
+      c.account.displayName = displayName;
+      await this.save(c);
+      await this.selfSync(c, { displayName });
+      for (const g of c.groups.values()) {
+        if (g.kind === 'direct' && this.sendable(c, g)) await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'profile', displayName }).catch(() => undefined);
+      }
+    });
+  }
+
+  // ---- chats ----
+
+  private directGroup(c: Ctx, contactId: string): GroupRec | undefined {
+    const gs = [...c.groups.values()].filter((g) => g.kind === 'direct' && g.peer === contactId && !g.compromised);
+    gs.sort((a, b) => compare(a.groupId, b.groupId));
+    return gs.find((g) => !g.awaitingTrust) ?? gs[0];
+  }
+
+  private groupOfChat(c: Ctx, chatId: string): GroupRec {
+    if (chatId.startsWith('d:')) return this.directGroup(c, chatId.slice(2)) ?? fail('unknown-chat');
+    if (chatId.startsWith('g:')) return c.groups.get(chatId.slice(2)) ?? fail('unknown-chat');
+    return fail('unknown-chat');
+  }
+
+  async chats(): Promise<ChatSummary[]> {
+    const c = this.c;
+    const out = new Map<string, ChatSummary>();
+    for (const g of c.groups.values()) {
+      const id = this.chatIdOf(g);
+      if (!id || out.has(id)) continue;
+      const meta = c.chats.get(id) ?? { unread: 0 };
+      const members = new Set<string>();
+      for (const m of c.mls.members(g.groupId) as MemberInfo[]) {
+        const idk = this.memberIdentity(m);
+        if (idk && !equal(idk, c.account.identity.pk)) members.add(hex(idk));
+      }
+      const g2 = g.kind === 'direct' ? this.directGroup(c, g.peer!) ?? g : g;
+      const title = g.kind === 'direct' ? c.contacts.get(g.peer!)?.displayName ?? '' : g.name;
+      out.set(id, {
+        id,
+        kind: g.kind === 'direct' ? 'direct' : 'group',
+        title,
+        memberIds: g.kind === 'direct' ? [g.peer!] : [...members],
+        lastMessage: meta.last,
+        unread: meta.unread,
+        compromised: g2.compromised || undefined,
+      });
+    }
+    return [...out.values()].sort((a, b) => (b.lastMessage?.at ?? 0) - (a.lastMessage?.at ?? 0));
+  }
+
+  /** Claims KeyPackages of an account and keeps only those that really belong to it (and not to `skipDevice`). */
+  private async claimFor(c: Ctx, poolId: Bytes, identityKey: Bytes, skipDevice?: string): Promise<{ kps: Bytes[]; routes: Bytes[] }> {
+    const kps: Bytes[] = [];
+    const routes: Bytes[] = [];
+    for (const k of await this.api.claimKeyPackages(poolId)) {
+      if (k.deviceId === skipDevice) continue;
+      let info: MemberInfo;
+      try {
+        info = c.mls.keyPackageInfo(k.keyPackage) as MemberInfo;
+      } catch {
+        continue;
+      }
+      const cred = verifyCredential(info.credential, info.sigKey);
+      if (!cred || !equal(cred.identityKey, identityKey) || cred.deviceId !== k.deviceId) continue;
+      kps.push(k.keyPackage);
+      routes.push(k.welcomeRoute);
+    }
+    return { kps, routes };
+  }
+
+  private async createMlsGroup(c: Ctx, kind: GroupRec['kind'], name: string, peer?: ContactRec): Promise<GroupRec> {
+    const gid = c.mls.createGroup();
+    const g: GroupRec = { groupId: gid, kind, name, peer: peer?.id, route: this.routeOf(c, gid), cursor: 0 };
+    c.groups.set(hex(gid), g);
+    this.watch(c, g.route, { type: 'group', gid: hex(gid) });
+    const own = await this.claimFor(c, c.account.poolId, c.account.identity.pk, c.deviceId);
+    const theirs = peer ? await this.claimFor(c, peer.poolId, peer.identityKey) : { kps: [], routes: [] };
+    if (peer && !theirs.kps.length) {
+      await this.dropGroup(c, g);
+      fail('contact-has-no-devices');
+    }
+    const kps = [...own.kps, ...theirs.kps];
+    if (kps.length) {
+      const ok = await this.groupCommit(c, g, () => c.mls.addMembers(gid, kps) as CommitOut, [...own.routes, ...theirs.routes]);
+      if (!ok) fail('group-create-failed');
+    } else await this.save(c);
+    return g;
+  }
+
+  async openDirectChat(contactId: string): Promise<string> {
+    const c = this.c;
+    return this.run(async () => {
+      const ct = c.contacts.get(contactId);
+      if (ct?.state !== 'trusted') fail('contact-not-trusted');
+      if (this.directGroup(c, contactId)) return `d:${contactId}`;
+      await this.createMlsGroup(c, 'direct', '', ct);
+      this.emit({ type: 'chats-changed' });
+      return `d:${contactId}`;
+    });
+  }
+
+  async createGroup(name: string, contactIds: string[]): Promise<string> {
+    const c = this.c;
+    for (const id of contactIds) if (c.contacts.get(id)?.state !== 'trusted') fail('contact-not-trusted');
+    const g = await this.run(() => this.createMlsGroup(c, 'group', name.trim().slice(0, 200)));
+    const chatId = `g:${hex(g.groupId)}`;
+    this.emit({ type: 'chats-changed' });
+    // Adds go one by one through the vote; results arrive as events.
+    void (async () => {
+      for (const id of contactIds) {
+        const result = new Promise<void>((resolve) => {
+          const off = this.on((e) => {
+            if (e.type === 'group-add-result' && e.chatId === chatId && e.contactId === id) {
+              off();
+              resolve();
+            }
+          });
+        });
+        await this.addToGroup(chatId, id).catch(() => this.emit({ type: 'group-add-result', chatId, contactId: id, ok: false }));
+        await result;
+      }
+    })();
+    return chatId;
+  }
+
+  async addToGroup(chatId: string, contactId: string): Promise<void> {
+    const c = this.c;
+    await this.run(async () => {
+      const g = this.groupOfChat(c, chatId);
+      if (g.kind !== 'group' || !this.sendable(c, g)) fail('chat-not-sendable');
+      const ct = c.contacts.get(contactId);
+      if (ct?.state !== 'trusted') fail('contact-not-trusted');
+      const proposalId = newId();
+      c.proposals.set(proposalId, { gid: hex(g.groupId), candidate: contactId, votes: new Map() });
+      if (this.otherAccounts(c, g, contactId).length) {
+        await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'add-proposal', candidateIdentityKey: ct!.identityKey, proposalId });
+      }
+      await this.checkProposal(c, proposalId);
+    });
+  }
+
+  private otherAccounts(c: Ctx, g: GroupRec, exclude?: string): string[] {
+    const out = new Set<string>();
+    for (const m of c.mls.members(g.groupId) as MemberInfo[]) {
+      const id = this.memberIdentity(m);
+      if (id && !equal(id, c.account.identity.pk) && hex(id) !== exclude) out.add(hex(id));
+    }
+    return [...out];
+  }
+
+  private async checkProposal(c: Ctx, proposalId: string): Promise<void> {
+    const pr = c.proposals.get(proposalId);
+    if (!pr) return;
+    const g = c.groups.get(pr.gid);
+    const chatId = `g:${pr.gid}`;
+    const finish = (ok: boolean) => {
+      c.proposals.delete(proposalId);
+      this.emit({ type: 'group-add-result', chatId, contactId: pr.candidate, ok });
+    };
+    if (!g) return finish(false);
+    const needed = this.otherAccounts(c, g, pr.candidate);
+    if (needed.some((a) => pr.votes.get(a) === false)) return finish(false);
+    if (!needed.every((a) => pr.votes.get(a) === true)) return;
+    const ct = c.contacts.get(pr.candidate);
+    if (ct?.state !== 'trusted') return finish(false);
+    const { kps, routes } = await this.claimFor(c, ct.poolId, ct.identityKey);
+    if (!kps.length) return finish(false);
+    const ok = await this.groupCommit(c, g, () => c.mls.addMembers(g.groupId, kps) as CommitOut, routes).catch(() => false);
+    finish(ok);
+  }
+
+  async leaveGroup(chatId: string): Promise<void> {
+    const c = this.c;
+    await this.run(async () => {
+      const g = this.groupOfChat(c, chatId);
+      const ownOthers = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => {
+        const id = this.memberIdentity(m);
+        return id && equal(id, c.account.identity.pk) && m.index !== c.mls.ownIndex(g.groupId);
+      });
+      if (!g.compromised && ownOthers.length) {
+        await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(ownOthers.map((m) => m.index))) as CommitOut).catch(() => false);
+      }
+      if (!g.compromised && c.groups.has(hex(g.groupId))) {
+        await this.publish(c, g.route, 'app', c.mls.leaveProposal(g.groupId)).catch(() => undefined);
+      }
+      await this.dropGroup(c, g);
+      const msgs = (await c.store.allMessages()).filter((m) => m.chatId === chatId).map((m) => m.id);
+      await c.store.deleteMessages(msgs);
+      c.chats.delete(chatId);
+      await this.save(c);
+    });
+  }
+
+  async messages(chatId: string, before?: number, limit = 50): Promise<ChatMessage[]> {
+    const c = this.c;
+    const recs = (await c.store.listMessages(chatId, before ?? Infinity, Math.min(Math.max(limit, 1), 500))) as MessageRecord[];
+    const out: ChatMessage[] = [];
+    for (const r of recs) out.push(await this.toChatMessage(c, r));
+    return out.reverse();
+  }
+
+  private async sendContent(chatId: string, content: MessageContent): Promise<ChatMessage> {
+    const c = this.c;
+    return this.run(async () => {
+      const g = this.groupOfChat(c, chatId);
+      if (!this.sendable(c, g)) fail('chat-not-sendable');
+      const id = newId();
+      const at = Date.now();
+      const rec = (await this.storeMessage(c, chatId, id, at, 'self', 'sending', content))!;
+      const payload: Payload = content.text !== undefined ? { v: 1, id, at, type: 'text', text: content.text } : { v: 1, id, at, type: 'attachment', attachment: content.attachment! };
+      try {
+        await this.groupSend(c, g, payload);
+        rec.state = 'sent';
+      } catch {
+        rec.state = 'failed';
+      }
+      await c.store.putMessages([rec]);
+      const meta = c.chats.get(chatId) ?? { unread: 0 };
+      meta.last = { preview: preview(content), at, fromSelf: true };
+      c.chats.set(chatId, meta);
+      await this.save(c);
+      this.emit({ type: 'message-state', chatId, messageId: id, state: rec.state });
+      this.emit({ type: 'chats-changed' });
+      return this.toChatMessage(c, rec);
+    });
+  }
+
+  async sendText(chatId: string, markdown: string): Promise<ChatMessage> {
+    if (utf8(markdown).length > MAX_TEXT) fail('text-too-long');
+    if (!markdown.trim()) fail('empty-message');
+    return this.sendContent(chatId, { text: markdown });
+  }
+
+  private async uploadBlob(c: Ctx, source: AsyncIterable<Bytes>, size: number, onProgress?: (f: number) => void): Promise<{ blobId: string; key: Bytes; sha256: Bytes }> {
+    const enc = encryptBlob(source, size);
+    const { blobId } = await this.api.createBlob(enc.size, TRANSPORT_CHUNK);
+    let n = 0;
+    let sent = 0;
+    for await (const piece of rechunk(enc.chunks, TRANSPORT_CHUNK)) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this.api.putBlobChunk(blobId, n, piece);
+          break;
+        } catch (e) {
+          if (attempt >= 5 || (e instanceof ApiError && e.status < 500 && e.status !== 429)) throw e;
+          await sleep(500 * 2 ** attempt);
+        }
+      }
+      n++;
+      sent += piece.length;
+      onProgress?.(sent / enc.size);
+    }
+    await this.api.completeBlob(blobId);
+    if (c.closed) fail('not-logged-in');
+    return { blobId, key: enc.key, sha256: enc.sha256() };
+  }
+
+  async sendFile(chatId: string, file: File | Blob, name: string, onProgress?: (fraction: number) => void, thumbnail?: Blob): Promise<ChatMessage> {
+    const c = this.c;
+    const g = this.groupOfChat(c, chatId);
+    if (!this.sendable(c, g)) fail('chat-not-sendable');
+    const main = await this.uploadBlob(c, streamOf(file), file.size, onProgress);
+    const thumb = thumbnail ? await this.uploadBlob(c, streamOf(thumbnail), thumbnail.size) : undefined;
+    const attachment: AttachmentRef = {
+      blobId: main.blobId,
+      key: main.key,
+      name: name.slice(0, 1024),
+      mime: (file.type || 'application/octet-stream').slice(0, 256),
+      size: file.size,
+      sha256: main.sha256,
+      thumbnail: thumb && { blobId: thumb.blobId, key: thumb.key },
+    };
+    return this.sendContent(chatId, { attachment });
+  }
+
+  async openAttachment(messageId: string, onProgress?: (fraction: number) => void, variant: 'full' | 'thumbnail' = 'full'): Promise<{ url: string; name: string; mime: string }> {
+    const c = this.c;
+    const rec = (await c.store.getMessage(messageId)) as MessageRecord | undefined;
+    const a = rec && (await this.contentOf(c, rec))?.attachment;
+    if (!a) fail('no-attachment');
+    if (rec!.at < Date.now() - c.retention.attachmentsDays * DAY) fail('attachment-expired');
+    const ref = variant === 'thumbnail' ? a!.thumbnail ?? fail('no-thumbnail') : a!;
+    const status = await this.api.blobStatus(ref!.blobId);
+    const count = Math.ceil(status.size / status.chunkSize);
+    const api = this.api;
+    async function* download() {
+      for (let n = 0; n < count; n++) {
+        yield await api.getBlobChunk(ref!.blobId, n);
+        onProgress?.((n + 1) / count);
+      }
+    }
+    const parts: Bytes[] = [];
+    let digest: Bytes | undefined;
+    let total = 0;
+    for await (const p of decryptBlob(ref!.key, download(), (d) => (digest = d))) {
+      parts.push(p);
+      total += p.length;
+    }
+    if (variant === 'full' && (!digest || !equal(digest, a!.sha256) || total !== a!.size)) fail('attachment-corrupt');
+    const mime = variant === 'thumbnail' ? 'image/jpeg' : a!.mime;
+    const blob = new Blob(parts as BlobPart[], { type: SAFE_MIME.test(mime) ? mime : 'application/octet-stream' });
+    return { url: URL.createObjectURL(blob), name: a!.name, mime: a!.mime };
+  }
+
+  async markRead(chatId: string): Promise<void> {
+    const c = this.c;
+    await this.run(async () => {
+      const meta = c.chats.get(chatId);
+      if (meta && meta.unread) {
+        meta.unread = 0;
+        await this.save(c);
+        this.emit({ type: 'chats-changed' });
+      }
+    });
+  }
+
+  // ---- retention ----
+
+  private async purge(c: Ctx): Promise<void> {
+    if (c.closed) return;
+    const cutoff = Date.now() - c.retention.messagesDays * DAY;
+    const n = await c.store.deleteMessagesBefore(cutoff);
+    let changed = n > 0;
+    for (const [id, meta] of c.chats) {
+      if (meta.last && meta.last.at < cutoff) {
+        meta.last = undefined;
+        changed = true;
+      }
+      if (!meta.last && !meta.unread) c.chats.delete(id);
+    }
+    if (changed) {
+      await this.save(c);
+      this.emit({ type: 'chats-changed' });
+    }
+  }
+
+  // ---- devices ----
+
+  async devices(): Promise<DeviceInfo[]> {
+    const c = this.c;
+    return (await this.api.devices()).map((d) => ({ deviceId: d.deviceId, createdAt: d.createdAt, current: d.deviceId === c.deviceId, pending: d.pending }));
+  }
+
+  async removeDevice(deviceId: string): Promise<void> {
+    const c = this.c;
+    if (deviceId === c.deviceId) fail('cannot-remove-current-device');
+    await this.api.deleteDevice(deviceId);
+    await this.run(async () => {
+      for (const g of [...c.groups.values()]) {
+        if (g.compromised) continue;
+        const leaves = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => verifyCredential(m.credential, m.sigKey)?.deviceId === deviceId && equal(verifyCredential(m.credential, m.sigKey)!.identityKey, c.account.identity.pk));
+        if (leaves.length) await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(leaves.map((l) => l.index))) as CommitOut).catch(() => false);
+      }
+    });
+  }
+
+  startDeviceLink(): DeviceLinkOffer {
+    const c = this.c;
+    const secret = randomBytes(32);
+    const expiresAt = Date.now() + LINK_TTL_MS;
+    const inbox = new Inbox();
+    const keysP = linkKeys(secret);
+    let route: Bytes | undefined;
+    let channel: Bytes | undefined;
+    let device: { pendingDeviceId: string; devicePublicKey: Bytes } | undefined;
+    let cancelled = false;
+    const self = this;
+
+    const started = keysP.then((k) => {
+      route = k.route;
+      this.watch(c, k.route, { type: 'link', onMessage: (b) => inbox.push(b) });
+      return k;
+    });
+    const cleanup = () => {
+      if (route && !c.closed) this.unwatch(c, route);
+      wipe(secret);
+      wipe(channel);
+    };
+
+    return {
+      code: { text: encodeLinkCode(secret), expiresAt },
+      async waitForDevice() {
+        const k = await started;
+        const helloCt = await inbox.next((b) => {
+          try {
+            const h = decode(open(k.key, b, utf8('naisho/v1/link/hello'))) as Record<string, unknown>;
+            return typeof h.pendingDeviceId === 'string' && h.devicePublicKey instanceof Uint8Array && h.eph instanceof Uint8Array;
+          } catch {
+            return false;
+          }
+        }, expiresAt - Date.now());
+        const h = decode(open(k.key, helloCt, utf8('naisho/v1/link/hello'))) as { pendingDeviceId: string; devicePublicKey: Bytes; eph: Bytes };
+        device = { pendingDeviceId: h.pendingDeviceId, devicePublicKey: h.devicePublicKey };
+        const eph = na().crypto_box_keypair();
+        channel = await linkChannel(secret, eph.privateKey, h.eph);
+        wipe(eph.privateKey);
+        const answer = seal(k.key, encode({ eph: eph.publicKey }), utf8('naisho/v1/link/answer'));
+        await self.publish(c, k.route, 'signal', answer);
+        return { confirmationCode: await confirmationCode(channel, helloCt, answer) };
+      },
+      async approve(onProgress) {
+        if (cancelled || !channel || !device) fail('link-not-ready');
+        const k = await started;
+        const ch = channel!;
+        const dev = device!;
+        try {
+          const listed = (await self.api.devices()).find((d) => d.deviceId === dev.pendingDeviceId);
+          if (!listed || !listed.pending || !listed.devicePublicKey || !equal(listed.devicePublicKey, dev.devicePublicKey)) fail('link-device-mismatch');
+
+          const transfer = await self.run(async (): Promise<Bytes> => {
+            const t: LinkTransfer = {
+              mk: c.mk,
+              accountId: c.accountId,
+              account: c.account,
+              contacts: [...c.contacts.values()].map((x) => ({ ...x, myConfirmed: undefined, theirConfirmed: undefined })),
+              chats: [...c.chats.entries()],
+              history: (await c.store.allMessages()) as MessageRecord[],
+              groupCount: [...c.groups.values()].filter((g) => !g.compromised).length,
+            };
+            return encode(t, { ignoreUndefined: true });
+          });
+          const n = Math.max(1, Math.ceil(transfer.length / LINK_PART));
+          for (let i = 0; i < n; i++) {
+            const part = transfer.subarray(i * LINK_PART, (i + 1) * LINK_PART);
+            await self.publish(c, k.route, 'signal', seal(ch, encode({ t: 'data', i, n, part }), utf8('naisho/v1/link/data')));
+            onProgress?.((i + 1) / (n + 1));
+          }
+          transfer.fill(0);
+
+          const readyMsg = await inbox.next((b) => {
+            try {
+              return (decode(open(ch, b, utf8('naisho/v1/link/ready'))) as { t?: string }).t === 'ready';
+            } catch {
+              return false;
+            }
+          }, LINK_TTL_MS);
+          const r = decode(open(ch, readyMsg, utf8('naisho/v1/link/ready'))) as { welcomeRoute: Bytes; keyPackages: Bytes[] };
+          await self.api.approveDevice(dev.pendingDeviceId);
+          await self.publish(c, k.route, 'signal', seal(ch, encode({ t: 'approved' }), utf8('naisho/v1/link/approved')));
+
+          // Add the new device to the self group and every group of the account.
+          await self.run(async () => {
+            const kps = r.keyPackages.filter((kp) => {
+              try {
+                const info = c.mls.keyPackageInfo(kp) as MemberInfo;
+                const cred = verifyCredential(info.credential, info.sigKey);
+                return !!cred && equal(cred.identityKey, c.account.identity.pk) && cred.deviceId === dev.pendingDeviceId;
+              } catch {
+                return false;
+              }
+            });
+            const groups = [...c.groups.values()].filter((g) => !g.compromised).sort((a) => (a.kind === 'self' ? -1 : 1));
+            for (const g of groups) {
+              const kp = kps.shift();
+              if (!kp) break;
+              await self.groupCommit(c, g, () => c.mls.addMembers(g.groupId, [kp]) as CommitOut, [r.welcomeRoute]).catch(() => false);
+            }
+          });
+          onProgress?.(1);
+        } finally {
+          cleanup();
+        }
+      },
+      cancel() {
+        cancelled = true;
+        inbox.close();
+        cleanup();
+      },
+    };
+  }
+
+  joinDeviceLink(): DeviceLinkJoin {
+    const pending = this.pendingLink ?? fail('no-pending-link');
+    const inbox = new Inbox();
+    let socket: RouteSocket | undefined;
+    let channel: Bytes | undefined;
+    let keys: { route: Bytes; key: Bytes } | undefined;
+    const self = this;
+    const close = () => {
+      socket?.close();
+      socket = undefined;
+    };
+    return {
+      async useCode(text: string) {
+        const secret = decodeLinkCode(text);
+        keys = await linkKeys(secret);
+        const route = b64url(keys.route);
+        socket = new RouteSocket(self.wsUrl, () => pending!.token, self.WS, {
+          onMessage: (_r, _s, _k, b) => inbox.push(b),
+          onRevoked: () => undefined,
+          onConnection: () => undefined,
+          cursor: () => 0,
+        });
+        socket.subscribe([route]);
+        const eph = na().crypto_box_keypair();
+        const authPk = (await self.secure.get('device-auth-pk')) ?? fail('device-key-missing');
+        const hello = seal(keys.key, encode({ pendingDeviceId: pending!.pendingDeviceId, devicePublicKey: authPk, eph: eph.publicKey }), utf8('naisho/v1/link/hello'));
+        await socket.publish(route, 'signal', hello);
+        const k = keys;
+        const answer = await inbox.next((b) => {
+          try {
+            return (decode(open(k.key, b, utf8('naisho/v1/link/answer'))) as { eph?: unknown }).eph instanceof Uint8Array;
+          } catch {
+            return false;
+          }
+        }, LINK_TTL_MS);
+        const a = decode(open(keys.key, answer, utf8('naisho/v1/link/answer'))) as { eph: Bytes };
+        channel = await linkChannel(secret, eph.privateKey, a.eph);
+        wipe(eph.privateKey);
+        wipe(secret);
+        return { confirmationCode: await confirmationCode(channel, hello, answer) };
+      },
+      async complete(onProgress) {
+        if (!channel || !keys || !socket) fail('link-not-ready');
+        const ch = channel!;
+        const route = b64url(keys!.route);
+        try {
+          const parts: Bytes[] = [];
+          let total = 0;
+          while (total === 0 || parts.filter(Boolean).length < total) {
+            const m = await inbox.next((b) => {
+              try {
+                return (decode(open(ch, b, utf8('naisho/v1/link/data'))) as { t?: string }).t === 'data';
+              } catch {
+                return false;
+              }
+            }, LINK_TTL_MS);
+            const d = decode(open(ch, m, utf8('naisho/v1/link/data'))) as { i: number; n: number; part: Bytes };
+            if (!Number.isInteger(d.n) || d.n < 1 || d.n > 100_000 || !Number.isInteger(d.i) || d.i < 0 || d.i >= d.n) fail('link-bad-data');
+            total = d.n;
+            parts[d.i] = d.part;
+            onProgress?.(parts.filter(Boolean).length / (total + 1));
+          }
+          const t = decode(concat(...parts)) as LinkTransfer;
+          if (t.accountId !== pending!.accountId || !(t.mk instanceof Uint8Array) || t.mk.length !== 32) fail('link-bad-data');
+
+          const deviceSecret = (await self.secure.get('device-secret')) ?? fail('device-secret-missing');
+          const authPk = (await self.secure.get('device-auth-pk')) ?? fail('device-key-missing');
+          self.api.token = pending!.token;
+          await self.api.putOwnWrap(await wrapMk(t.mk, deviceSecret!, pending!.exportKey, t.accountId, authPk!));
+          wipe(pending!.exportKey);
+
+          const deviceId = pending!.pendingDeviceId;
+          const mls = MlsClient.generate();
+          mls.setCredential(makeCredential(t.account.identity, deviceId, mls.signaturePublicKey()));
+          const device: DeviceState = { welcomeRoute: randomBytes(32), welcomeCursor: 0, signalCursor: 0 };
+          const keyPackages = mls.keyPackages(t.groupCount + 2, false) as Bytes[];
+          await socket!.publish(route, 'signal', seal(ch, encode({ t: 'ready', welcomeRoute: device.welcomeRoute, keyPackages }), utf8('naisho/v1/link/ready')));
+          await inbox.next((b) => {
+            try {
+              return (decode(open(ch, b, utf8('naisho/v1/link/approved'))) as { t?: string }).t === 'approved';
+            } catch {
+              return false;
+            }
+          }, LINK_TTL_MS);
+          close();
+
+          await self.secure.set('device-id', utf8(deviceId));
+          await self.startSession(pending!.token, t.mk, t.accountId, deviceId, {
+            account: t.account,
+            device,
+            mls,
+            groups: [],
+            contacts: t.contacts,
+            chats: t.chats,
+            history: t.history,
+          });
+          onProgress?.(1);
+          return { accountId: t.accountId, deviceId, isAdmin: t.account.isAdmin };
+        } finally {
+          close();
+        }
+      },
+      cancel() {
+        inbox.close();
+        close();
+      },
+    };
+  }
+
+  // ---- passwords, duress, Jericho ----
+
+  private async verifyPassword(password: string): Promise<{ slot: 0 | 1; exportKey: Bytes } | null> {
+    const remembered = (await this.rememberedLogin()) ?? fail('no-login-name');
+    const l = opaqueLogin(password);
+    const start = await this.api.loginStart(remembered!.loginName, l.startLoginRequests);
+    // Never finish this login on the server: it only checks the password locally.
+    const hit = l.finish(start.loginResponses);
+    return hit && { slot: hit.slot, exportKey: hit.exportKey };
+  }
+
+  async changePassword(oldPassword: string, newPassword: string): Promise<void> {
+    const c = this.c;
+    if (!newPassword || newPassword === oldPassword) fail('bad-new-password');
+    const old = await this.verifyPassword(oldPassword);
+    if (old?.slot !== 0) fail('wrong-password');
+    const candidate = await this.verifyPassword(newPassword);
+    if (candidate?.slot === 1) fail('equals-duress-password');
+    const reg = opaqueRegister(newPassword);
+    const { registrationResponse } = await this.api.opaqueStart(0, reg.registrationRequest);
+    const { registrationRecord, exportKey } = reg.finish(registrationResponse);
+    const keys = new Map((await this.api.devices()).map((d) => [d.deviceId, d.devicePublicKey]));
+    const rewraps = [];
+    for (const w of await this.api.wraps()) {
+      const dk = keys.get(w.deviceId) ?? fail('device-key-missing');
+      rewraps.push({ deviceId: w.deviceId, wrappedMk: await rewrapOuter(w.wrappedMk, old!.exportKey, exportKey, c.accountId, dk!) });
+    }
+    await this.api.opaqueFinish(0, registrationRecord, rewraps);
+    wipe(old!.exportKey);
+    wipe(exportKey);
+  }
+
+  async hasDuressPassword(): Promise<boolean> {
+    return this.c.account.hasDuress;
+  }
+
+  async setDuressPassword(currentPassword: string, duressPassword: string): Promise<void> {
+    const c = this.c;
+    if (!duressPassword || duressPassword === currentPassword) fail('duress-equals-password');
+    const cur = await this.verifyPassword(currentPassword);
+    if (cur?.slot !== 0) fail('wrong-password');
+    const candidate = await this.verifyPassword(duressPassword);
+    if (candidate?.slot === 0) fail('duress-equals-password');
+    const reg = opaqueRegister(duressPassword);
+    const { registrationResponse } = await this.api.opaqueStart(1, reg.registrationRequest);
+    const { registrationRecord, exportKey } = reg.finish(registrationResponse);
+    wipe(exportKey);
+    await this.api.opaqueFinish(1, registrationRecord);
+    await this.run(async () => {
+      c.account.hasDuress = true;
+      await this.save(c);
+      await this.selfSync(c, { hasDuress: true });
+    });
+  }
+
+  async removeDuressPassword(): Promise<void> {
+    const c = this.c;
+    await this.api.deleteDuress();
+    await this.run(async () => {
+      c.account.hasDuress = false;
+      await this.save(c);
+      await this.selfSync(c, { hasDuress: false });
+    });
+  }
+
+  async destroyAccount(): Promise<void> {
+    this.c;
+    await this.sendWipeSignal(this.api.token ?? null).catch(() => undefined);
+    await this.api.jericho().catch(() => undefined);
+    await this.wipeLocal();
+  }
+
+  /** Posts the wipe signal on the account signal route (best effort; needs a session to be accepted). */
+  private async sendWipeSignal(token: string | null): Promise<void> {
+    const sig = await this.secure.get('signal');
+    if (!sig || sig.length !== 64) return;
+    const route = sig.subarray(0, 32);
+    const key = sig.subarray(32);
+    const prev = this.api.token;
+    if (token) this.api.token = token;
+    try {
+      await this.api.postRoute(route, 'signal', seal(key, encode({ t: 'wipe' }), route));
+    } finally {
+      this.api.token = prev;
+    }
+  }
+
+  private async handleSignal(c: Ctx, body: Bytes): Promise<void> {
+    try {
+      const m = decode(open(c.account.signalKey, body, c.account.signalRoute)) as { t?: string };
+      if (m.t !== 'wipe') return;
+    } catch {
+      return;
+    }
+    await this.wipeLocal();
+    this.emit({ type: 'wiped' });
+  }
+
+  private async wipeLocal(): Promise<void> {
+    const c = this.ctx;
+    if (c) this.closeCtx(c);
+    if (this.pendingLink) wipe(this.pendingLink.exportKey);
+    this.pendingLink = undefined;
+    this.api.token = undefined;
+    await Store.destroy(this.dbName);
+    await this.secure.clear();
+  }
+
+  async usage() {
+    this.c;
+    return this.api.account();
+  }
+
+  // ---- admin ----
+
+  readonly admin = {
+    createInvite: async (expiresHours?: number): Promise<AdminInvite> => {
+      const r = await this.api.createInvite(expiresHours);
+      const code = r.code.startsWith('naisho-invite:') ? r.code : `naisho-invite:${this.api.base}#${r.code}`;
+      return { inviteId: r.inviteId, code, expiresAt: toTime(r.expiresAt), used: false };
+    },
+    invites: async (): Promise<AdminInvite[]> =>
+      (await this.api.invites()).map((i) => ({ inviteId: i.inviteId, code: i.code ?? '', expiresAt: toTime(i.expiresAt), used: !!i.used })),
+    revokeInvite: (inviteId: string) => this.api.revokeInvite(inviteId),
+    accounts: async () => (await this.api.adminAccounts()).map((a) => ({ ...a, createdAt: toTime(a.createdAt) })),
+    updateAccount: (accountId: string, change: { disabled?: boolean; quotaBytes?: number }) => this.api.updateAccount(accountId, change),
+    deleteAccount: (accountId: string) => this.api.deleteAccount(accountId),
+    settings: () => this.api.adminSettings(),
+    updateSettings: (s: Parameters<Api['updateAdminSettings']>[0]) => this.api.updateAdminSettings(s),
+  };
+}
+
+// ---- small helpers ----
+
+const newId = (): string => b64url(randomBytes(16));
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function preview(content: MessageContent): string {
+  if (content.text !== undefined) return content.text.replace(/\s+/g, ' ').slice(0, 100);
+  return content.attachment ? `📎 ${content.attachment.name}`.slice(0, 100) : '';
+}
+
+/** A queue of incoming bodies that flows can wait on with a predicate. */
+class Inbox {
+  private items: Bytes[] = [];
+  private waiters: { match: (b: Bytes) => boolean; resolve: (b: Bytes) => void; reject: (e: Error) => void }[] = [];
+  private closed = false;
+
+  push(b: Bytes): void {
+    const i = this.waiters.findIndex((w) => w.match(b));
+    if (i >= 0) this.waiters.splice(i, 1)[0]!.resolve(b);
+    else this.items.push(b);
+  }
+
+  next(match: (b: Bytes) => boolean, timeoutMs: number): Promise<Bytes> {
+    if (this.closed) return Promise.reject(new NaishoError('cancelled'));
+    const i = this.items.findIndex(match);
+    if (i >= 0) return Promise.resolve(this.items.splice(i, 1)[0]!);
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        this.waiters = this.waiters.filter((w) => w !== entry);
+        reject(new NaishoError('link-timeout'));
+      }, Math.max(1, timeoutMs));
+      const entry = {
+        match,
+        resolve: (b: Bytes) => {
+          clearTimeout(t);
+          resolve(b);
+        },
+        reject: (e: Error) => {
+          clearTimeout(t);
+          reject(e);
+        },
+      };
+      this.waiters.push(entry);
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const w of this.waiters.splice(0)) w.reject(new NaishoError('cancelled'));
+  }
+}

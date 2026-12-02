@@ -22,6 +22,13 @@ fn group_lifecycle() {
 
     let g = a.create_group().unwrap();
     let kp = b.key_packages(1, false).unwrap();
+    let info = a.key_package_info(&kp[0]).unwrap();
+    assert_eq!(info.credential, b"bob");
+    assert_eq!(info.sig_key, b.signature_public_key());
+    let mut bad = kp[0].clone();
+    let n = bad.len();
+    bad[n - 5] ^= 1;
+    assert!(a.key_package_info(&bad).is_err());
     let out = a.add_members(&g, &kp).unwrap();
     a.merge_pending(&g).unwrap();
     let gb = join(&mut b, out.welcome.as_ref().unwrap());
