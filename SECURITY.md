@@ -8,7 +8,7 @@ A useful report names the version (`GET /api/v1/instance`, the image tag, or the
 
 ## What happens then
 
-The report is rated by impact and exploitability, as for the audits (README, "Security process"). Medium and higher is fixed before the next release, a High at once; a Low is fixed if quick, else in the version after. The details stay private until the fix is released.
+The report is rated by impact and exploitability, as for the audits. Medium and higher is fixed before the next release, a High at once; a Low is fixed if quick, else in the version after. The details stay private until the fix is released.
 
 ## Supported versions
 
@@ -16,4 +16,4 @@ The latest release, and its maintenance branch (`maintenance/X.Y`) for fixes of 
 
 ## Scope
 
-Naisho's own code in this repository: the server, the web app, the PDF sidecar, the Eidolon core and the images built from them. What the design does and doesn't protect against is in [docs/security-architecture.md](docs/security-architecture.md), §2; a limit described there is known, not a vulnerability.
+Naisho's own code in this repository: the server, the OPAQUE and MLS crates, the crypto core, the app and the images built from them. What the design does and doesn't protect against is in the README ("Threat model" and "Known limits"); a limit described there is known, not a vulnerability.
