@@ -32,6 +32,18 @@ const cspLocalInstance: Plugin = {
     localInstance ? html.replace("connect-src 'self' https: wss:", `connect-src 'self' https: wss: ${localInstance} ${localInstance.replace(/^http/, 'ws')}`) : html,
 };
 
+// A worker has no `document`: in the worker bundle, packages that offer a DOM-based browser build get their plain
+// JavaScript build instead (micromark's entity decoder).
+const workerWithoutDom: Plugin = {
+  name: 'naisho-worker-without-dom',
+  enforce: 'pre',
+  async resolveId(source, importer, options) {
+    if (source !== 'decode-named-character-reference') return null;
+    const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+    return resolved ? { ...resolved, id: resolved.id.replace(/index\.dom\.js$/, 'index.js') } : null;
+  },
+};
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), devWithoutCsp, cspLocalInstance],
   resolve: {
@@ -47,6 +59,8 @@ export default defineConfig({
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 2000,
   },
+  // The Markdown worker (src/markdown/worker.ts) is a module worker, served from 'self' like every other script.
+  worker: { format: 'es', plugins: () => [workerWithoutDom] },
   server: { port: 5173, strictPort: true },
   preview: { port: 4173, strictPort: true },
   test: {

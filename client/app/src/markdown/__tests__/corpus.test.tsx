@@ -70,7 +70,7 @@ function assertInert(container: HTMLElement) {
     }
   }
   expect(container.querySelectorAll('a[href]').length).toBe(0);
-  expect(container.querySelectorAll('img').length).toBe(0); // no blob resolver here, so not even blob images
+  expect(container.querySelectorAll('img').length).toBe(0); // images never render
   expect((window as unknown as { __pwned?: number }).__pwned).toBeUndefined();
 }
 
@@ -108,9 +108,11 @@ describe('Markdown security corpus', () => {
     expect(container.textContent).toContain('cut at 64 KiB');
   });
 
-  it('renders remote images as a placeholder that loads nothing', () => {
-    render(<Markdown text={corpus.remoteImage} />);
-    expect(screen.getByRole('img', { name: 'Image not loaded: tracker' }).tagName).toBe('SPAN');
+  it('renders every Markdown image as neutral placeholder text that loads nothing', () => {
+    const { container } = render(<Markdown text={corpus.remoteImage + ' ![x](naisho-blob:m4) ![n](naisho-blob:m3"onerror="alert(8))'} />);
+    expect(container.querySelectorAll('img').length).toBe(0);
+    expect([...container.querySelectorAll('.md-image-placeholder')].map((e) => e.textContent)).toEqual(['[image]', '[image]', '[image]']);
+    expect(container.innerHTML).not.toContain('naisho-blob');
   });
 
   it('renders no link previews and no automatic requests for bare URLs', () => {
@@ -160,8 +162,8 @@ describe('Markdown rendering', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('resolves only naisho-blob images through the app', () => {
-    expect(safeUrl('naisho-blob:abc', 'src')).toBe('naisho-blob:abc');
+  it('lets only http(s) and mailto links through and no image source at all', () => {
+    expect(safeUrl('naisho-blob:abc', 'src')).toBe('');
     expect(safeUrl('https://x/p.png', 'src')).toBe('');
     expect(safeUrl('https://x/', 'href')).toBe('https://x/');
     expect(safeUrl('mailto:a@b.c', 'href')).toBe('mailto:a@b.c');

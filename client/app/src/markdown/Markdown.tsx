@@ -1,30 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Message rendering. No raw HTML, nothing fetched: images resolve only to in-app blobs, links open only after the
-// user confirmed the full URL, math and highlighting are bounded. See schema.ts and plugins.ts.
+// Message rendering. No raw HTML, nothing fetched: images are a neutral placeholder, links open only after the user
+// confirmed the full URL, math and highlighting are bounded. Parsing and sanitising run in a worker with a time
+// limit (render.ts, pipeline.ts); this file only turns the finished, sanitised tree into React elements.
 
-import { Component, createContext, memo, useContext, useEffect, useState, type ReactNode } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
-import rehypeSanitize from 'rehype-sanitize';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
+import { Component, memo, useEffect, useState, type ReactNode } from 'react';
+import { toJsxRuntime, type Components } from 'hast-util-to-jsx-runtime';
+import { Fragment, jsx, jsxs } from 'react/jsx-runtime';
 import { ConfirmDialog } from '../components/Dialog';
 import { openExternal } from '../platform/native';
-import { isPathological, MAX_INPUT_CHARS } from './limits';
-import { rehypeBoundedMath, rehypeLocalHighlight } from './plugins';
-import { outputSchema, userSchema } from './schema';
+import { truncate } from './pipeline';
+import { cached, renderMarkdown, type Rendered } from './render';
 
-export const BLOB_SCHEME = 'naisho-blob:';
-
-/** Resolves `naisho-blob:<ref>` to an object URL the app owns. Absent → images stay placeholders. */
-export const BlobResolverContext = createContext<((ref: string) => Promise<string>) | null>(null);
-
-export function safeUrl(url: string, key: string): string {
-  const u = url.trim();
-  if (key === 'src') return u.startsWith(BLOB_SCHEME) ? u : '';
-  if (key === 'href') return /^(https?:\/\/|mailto:)/i.test(u) ? u : '';
-  return '';
-}
+export { safeUrl, truncate } from './pipeline';
 
 function ExternalLink({ href, children }: { href?: string; children?: ReactNode }) {
   const [asking, setAsking] = useState(false);
@@ -54,48 +42,9 @@ function ExternalLink({ href, children }: { href?: string; children?: ReactNode 
   );
 }
 
-function BlobImage({ src, alt }: { src?: string; alt?: string }) {
-  const resolve = useContext(BlobResolverContext);
-  const [url, setUrl] = useState<string | null>(null);
-  const ref = src?.startsWith(BLOB_SCHEME) ? src.slice(BLOB_SCHEME.length) : null;
-  useEffect(() => {
-    if (!ref || !resolve) return;
-    let live = true;
-    let owned: string | null = null;
-    resolve(ref).then(
-      (u) => {
-        owned = u;
-        if (live) setUrl(u);
-        else if (u.startsWith('blob:')) URL.revokeObjectURL(u);
-      },
-      () => undefined,
-    );
-    return () => {
-      live = false;
-      if (owned?.startsWith('blob:')) URL.revokeObjectURL(owned);
-    };
-  }, [ref, resolve]);
-  if (url) return <img src={url} alt={alt ?? ''} className="md-image" />;
-  return (
-    <span className="md-image-placeholder" role="img" aria-label={alt ? `Image not loaded: ${alt}` : 'Image not loaded'}>
-      {alt ? `Image not loaded: ${alt}` : 'Image not loaded'}
-    </span>
-  );
-}
-
-const components: Components = {
-  a: ({ href, children }) => <ExternalLink href={href}>{children}</ExternalLink>,
-  img: ({ src, alt }) => <BlobImage src={typeof src === 'string' ? src : undefined} alt={alt} />,
+const components: Partial<Components> = {
+  a: ({ href, children }: { href?: string; children?: ReactNode }) => <ExternalLink href={href}>{children}</ExternalLink>,
 };
-
-// Two distinct plugin functions: unified merges repeated uses of the *same* plugin into one, which would silently
-// drop the first sanitising pass.
-const sanitizeUserContent = () => rehypeSanitize(userSchema);
-const sanitizeRendered = () => rehypeSanitize(outputSchema);
-
-export function truncate(text: string): string {
-  return text.length > MAX_INPUT_CHARS ? text.slice(0, MAX_INPUT_CHARS) + '\n\n… (message cut at 64 KiB)' : text;
-}
 
 function PlainText({ text }: { text: string }) {
   return <p className="md-plain whitespace-pre-wrap">{text}</p>;
@@ -112,27 +61,32 @@ class PlainOnError extends Component<{ text: string; children: ReactNode }, { fa
   }
 }
 
+function Tree({ tree }: { tree: NonNullable<Rendered> }) {
+  return toJsxRuntime(tree, { Fragment, jsx, jsxs, components, ignoreInvalidStyle: true, passKeys: true, passNode: false });
+}
+
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const input = truncate(text);
-  if (isPathological(input))
-    return (
-      <div className="md">
-        <PlainText text={input} />
-      </div>
-    );
+  // undefined: still being parsed (shown as plain text meanwhile); null: plain text for good.
+  const [state, setState] = useState<{ text: string; tree: Rendered | undefined }>(() => ({ text: input, tree: cached(input) }));
+  const tree = state.text === input ? state.tree : cached(input);
+  useEffect(() => {
+    if (tree !== undefined) return;
+    let live = true;
+    void renderMarkdown(input).then((t) => live && setState({ text: input, tree: t }));
+    return () => {
+      live = false;
+    };
+  }, [input, tree]);
   return (
     <div className="md">
-      <PlainOnError text={input}>
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkMath]}
-          rehypePlugins={[sanitizeUserContent, rehypeBoundedMath, rehypeLocalHighlight, sanitizeRendered]}
-          skipHtml
-          urlTransform={safeUrl}
-          components={components}
-        >
-          {input}
-        </ReactMarkdown>
-      </PlainOnError>
+      {tree ? (
+        <PlainOnError text={input}>
+          <Tree tree={tree} />
+        </PlainOnError>
+      ) : (
+        <PlainText text={input} />
+      )}
     </div>
   );
 });

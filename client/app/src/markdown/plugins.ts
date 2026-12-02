@@ -5,7 +5,7 @@
 // on failure) and a small local syntax highlighter. The result is sanitised once more (schema.ts).
 
 import katex from 'katex';
-import { fromHtmlIsomorphic } from 'hast-util-from-html-isomorphic';
+import { fromHtml } from 'hast-util-from-html'; // parse5, no DOM: this runs in a worker
 import { toText } from 'hast-util-to-text';
 import { createLowlight } from 'lowlight';
 import bash from 'highlight.js/lib/languages/bash';
@@ -50,7 +50,7 @@ export function renderMath(source: string, display: boolean): ElementContent[] {
       maxExpand: KATEX_MAX_EXPAND,
       output: 'htmlAndMathml',
     });
-    return fromHtmlIsomorphic(html, { fragment: true }).children as ElementContent[];
+    return fromHtml(html, { fragment: true }).children as ElementContent[];
   } catch {
     return [sourceAsCode(source, display)];
   }

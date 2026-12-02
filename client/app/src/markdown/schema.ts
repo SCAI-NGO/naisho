@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Two sanitiser schemas. `userSchema` runs on what the sender wrote (GitHub-style, minus everything that could load
-// or link anywhere except http(s)/mailto and in-app blobs). `outputSchema` runs last, after KaTeX and highlighting,
+// or link anywhere except http(s)/mailto; images never load anything). `outputSchema` runs last, after KaTeX and highlighting,
 // and additionally allows exactly what those produce: KaTeX's own classes, MathML, its SVG paths and inline layout
 // styles (never url(), so CSS cannot fetch), and highlight.js token classes.
 
@@ -20,7 +20,7 @@ export const userSchema: Schema = {
   } as Attributes,
   protocols: {
     href: ['http', 'https', 'mailto'],
-    src: ['naisho-blob'],
+    src: [],
     cite: [],
     longDesc: [],
   },

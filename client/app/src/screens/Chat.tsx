@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import type { ChatMessage, ChatSummary, Contact } from '@naisho/crypto/facade';
 import { useNaisho } from '../core/app';
@@ -9,7 +9,7 @@ import { ConfirmDialog, Dialog } from '../components/Dialog';
 import { useToast } from '../components/Layout';
 import { EmptyState } from '../components/Ornaments';
 import { Button, formatBytes, formatTime, TopBar } from '../components/ui';
-import { BlobResolverContext, Markdown } from '../markdown/Markdown';
+import { Markdown } from '../markdown/Markdown';
 import { DOCUMENT_HINT, imageName, isImageFile, prepareImage } from '../media/image';
 import { isNative, openWithOs, takePhoto } from '../platform/native';
 
@@ -58,7 +58,6 @@ export function Chat() {
   }, [messages?.length]);
 
   const names = useMemo(() => new Map((contacts ?? []).map((c) => [c.id, c.displayName])), [contacts]);
-  const resolveBlob = useCallback(async (ref: string) => (await naisho.openAttachment(ref)).url, [naisho]);
 
   if (chats && !chat) {
     return (
@@ -93,7 +92,6 @@ export function Chat() {
           write here could be read by them.
         </div>
       )}
-      <BlobResolverContext.Provider value={resolveBlob}>
         <div className="flex-1 overflow-y-auto px-3 py-4">
           {messages?.length === 0 && <EmptyState title="Nothing here yet">Messages disappear after the instance’s retention period.</EmptyState>}
           <ol className="flex flex-col gap-2.5">
@@ -103,7 +101,6 @@ export function Chat() {
           </ol>
           <div ref={bottom} />
         </div>
-      </BlobResolverContext.Provider>
       {chat && <Composer chat={chat} onError={(t) => toast(t, 'alert')} />}
       {adding && chat && contacts && (
         <AddMember
