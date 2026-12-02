@@ -10,7 +10,7 @@ something open, and the places where it deviates. Each wants either a line in th
   `invalid-code`, `invalid-login-name`, `login-name-taken` (409), `instance-full`, `registration-expired` (410),
   `rewraps-required`, `device-public-key-required`, `epoch-closed` (409), `no-wrap` (409), `too-many-devices`,
   `unknown-device`, `pool-full` (409), `quota`, `chunk-length`, `incomplete` (409), `complete` (409),
-  `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`.
+  `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`, `reauth-required` (403).
 - **Login signature.** `deviceSignature = Ed25519(deviceKey, UTF-8("naisho/v1/login") ‖ loginIdBytes)`, where
   `loginIdBytes` are the 16 raw bytes of `loginId` (not its base64url text).
 - **Login finish answers.** Known device: `{ session, accountId, deviceId, wrappedMk, isAdmin }`. New device:

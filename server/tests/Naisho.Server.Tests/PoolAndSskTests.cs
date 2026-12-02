@@ -27,7 +27,7 @@ public sealed class PoolAndSskTests(NaishoFactory factory) : IClassFixture<Naish
         var deviceId = (string)pending["pendingDeviceId"]!;
         using (var newcomer = api.Client(session))
             await newcomer.PutAsync("/api/v1/devices/self/wrap", TestApi.Body(new { wrappedMk = TestApi.B64(TestApi.Random(112)) }));
-        using (var existing = api.Client(user.Session))
+        using (var existing = await api.ReauthClientAsync(user))
             Assert.Equal(HttpStatusCode.NoContent, (await existing.PostAsync($"/api/v1/devices/{deviceId}/approve", null)).StatusCode);
         return (user, deviceId, session);
     }

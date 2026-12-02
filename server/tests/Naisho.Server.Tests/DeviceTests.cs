@@ -24,7 +24,7 @@ public sealed class DeviceTests(NaishoFactory factory) : IClassFixture<NaishoFac
     {
         var (_, user) = await api.AdminAndUserAsync();
         var (pendingSession, pendingId, key) = await NewDeviceAsync(user);
-        using var existing = api.Client(user.Session);
+        using var existing = await api.ReauthClientAsync(user);
         using var newcomer = api.Client(pendingSession);
 
         // A sees the pending device with its public key and can compare it with what came over the link channel.
@@ -58,7 +58,7 @@ public sealed class DeviceTests(NaishoFactory factory) : IClassFixture<NaishoFac
         var (pendingSession, pendingId, _) = await NewDeviceAsync(user);
         using var newcomer = api.Client(pendingSession);
         await newcomer.PutAsync("/api/v1/devices/self/wrap", TestApi.Body(new { wrappedMk = TestApi.B64(TestApi.Random(112)) }));
-        using var stranger = api.Client(admin.Session);
+        using var stranger = await api.ReauthClientAsync(admin);
         Assert.Equal(HttpStatusCode.NotFound, (await stranger.PostAsync($"/api/v1/devices/{pendingId}/approve", null)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await stranger.DeleteAsync($"/api/v1/devices/{user.DeviceId}")).StatusCode);
     }
@@ -68,7 +68,7 @@ public sealed class DeviceTests(NaishoFactory factory) : IClassFixture<NaishoFac
     {
         var (_, user) = await api.AdminAndUserAsync();
         var (pendingSession, pendingId, key) = await NewDeviceAsync(user);
-        using var existing = api.Client(user.Session);
+        using var existing = await api.ReauthClientAsync(user);
         using var newcomer = api.Client(pendingSession);
         await newcomer.PutAsync("/api/v1/devices/self/wrap", TestApi.Body(new { wrappedMk = TestApi.B64(TestApi.Random(112)) }));
         await existing.PostAsync($"/api/v1/devices/{pendingId}/approve", null);

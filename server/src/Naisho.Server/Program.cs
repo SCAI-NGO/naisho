@@ -45,7 +45,7 @@ var corsOrigins = CorsPolicy.AppOrigins
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
     .WithOrigins(corsOrigins)
     .WithMethods("GET", "POST", "PUT", "PATCH", "DELETE")
-    .WithHeaders("Authorization", "Content-Type")
+    .WithHeaders("Authorization", "Content-Type", ReauthTokens.Header)
     .SetPreflightMaxAge(TimeSpan.FromMinutes(10))));
 
 builder.Services.AddSingleton(TimeProvider.System);
@@ -58,6 +58,7 @@ builder.Services.AddSingleton(sp =>
 builder.Services.AddSingleton<InstanceSettings>();
 builder.Services.AddSingleton<ServerSecrets>();
 builder.Services.AddSingleton<Sessions>();
+builder.Services.AddSingleton<ReauthTokens>();
 builder.Services.AddSingleton<RateLimiter>();
 builder.Services.AddSingleton<ClientAddress>();
 builder.Services.AddSingleton<CorsPolicy>();

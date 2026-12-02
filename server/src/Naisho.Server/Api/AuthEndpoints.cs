@@ -16,7 +16,9 @@ public sealed record RegisterFinishRequest(string? RegistrationId, string[]? Reg
 public sealed record RegisterFinishResponse(string AccountId, string DeviceId, string Session, bool IsAdmin);
 public sealed record LoginStartRequest(string? LoginName, string[]? StartLoginRequests);
 public sealed record LoginStartResponse(string LoginId, string[] LoginResponses);
-public sealed record LoginFinishRequest(string? LoginId, int? Slot, string? FinishLoginRequest, string? DeviceId, string? DeviceSignature, string? DevicePublicKey);
+public sealed record LoginFinishRequest(string? LoginId, int? Slot, string? FinishLoginRequest, string? DeviceId, string? DeviceSignature, string? DevicePublicKey,
+    bool? Reauth);
+public sealed record ReauthResponse(string ReauthToken);
 public sealed record LoginFullResponse(string Session, string AccountId, string DeviceId, string WrappedMk, bool IsAdmin);
 public sealed record LoginPendingResponse(string Session, string AccountId, string PendingDeviceId);
 public sealed record JerichoResponse(bool Jericho);
@@ -182,7 +184,7 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> LoginFinish(LoginFinishRequest body, HttpContext http, Db db, Sessions sessions,
-        AccountWiper wiper, TimeProvider time)
+        AccountWiper wiper, ReauthTokens reauthTokens, TimeProvider time)
     {
         // Not the request's token: once the login state is consumed, a client that hangs up must not be able to stop
         // what follows halfway, least of all a Jericho (audit H1).
@@ -208,10 +210,19 @@ public static class AuthEndpoints
 
         if (body.Slot == 1)
         {
+            // Also during a re-authentication: the duress password always means Jericho.
             await wiper.WipeAsync(accountId);
             return Results.Ok(new JerichoResponse(true));
         }
         if (account.Disabled) return Err.Unauthorised();
+
+        if (body.Reauth == true)
+        {
+            // A re-authentication (spec §4.5): the caller's own full session, and the password of its account.
+            var current = await sessions.ValidateAsync(Sessions.BearerToken(http), ct);
+            if (current is not { Scope: Scopes.Full } || !current.AccountId.AsSpan().SequenceEqual(accountId)) return Err.Unauthorised();
+            return Results.Ok(new ReauthResponse(reauthTokens.Issue(current.Id)));
+        }
 
         var device = deviceId is null ? null
             : await db.Devices.Find(d => d.Id == deviceId && d.AccountId == accountId && d.Active).FirstOrDefaultAsync(ct);

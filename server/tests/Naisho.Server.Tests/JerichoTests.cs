@@ -124,7 +124,7 @@ public sealed class JerichoTests
         await factory.InitializeAsync();
         var api = new TestApi(factory);
         var (victim, _, ids, _, blobPath) = await SeedAsync(factory);
-        using var client = api.Client(victim.Session);
+        using var client = await api.ReauthClientAsync(victim);
         var response = await client.PostAsync("/api/v1/account/jericho", null);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         await AssertNothingNamesAsync(factory, ids);

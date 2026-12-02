@@ -118,12 +118,21 @@ Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `de
 
 ### 4.4 Password and duress password
 
-- `POST /api/v1/account/opaque/start` `{ slot, registrationRequest }` → `{ registrationResponse }` (full session).
-- `POST /api/v1/account/opaque/finish` `{ slot, registrationRecord, rewraps?: [{ deviceId, wrappedMk }] }`. Slot 0 requires `rewraps` for every active device. Slot 1 replaces the slot-1 record.
+- `POST /api/v1/account/opaque/start` `{ slot, registrationRequest }` → `{ registrationResponse }` (full session and a re-authentication token, §4.5, checked).
+- `POST /api/v1/account/opaque/finish` `{ slot, registrationRecord, rewraps?: [{ deviceId, wrappedMk }] }` (re-authentication token, consumed). Slot 0 requires `rewraps` for every active device, and ends every other session of the account (their sockets close: they signed in with the old password). Slot 1 replaces the slot-1 record.
 - `GET /api/v1/account/wraps` → `[{ deviceId, wrappedMk }]` (full session; for the rewrap).
 - There is no endpoint that deletes a record: "remove the duress password" re-registers slot 1 with a random password the client discards. Records go only with Jericho or the admin's account removal (C3, audit H2).
 - The client refuses a duress password equal to the real one (it checks by running a login against slot 0 with the candidate before registering slot 1).
 - Whether a duress password is set is not asked of the server (no endpoint): the flag lives in the account state and is synced to the account's devices over the self group.
+
+### 4.5 Re-authentication (audit M1)
+
+A full session alone (a stolen token, an unlocked phone) must not be enough to change the password, set or remove a duress password, run Jericho or manage devices. Those need the password, a moment ago:
+
+1. `POST /api/v1/login/start` as in §4.2, then `POST /api/v1/login/finish` with `Authorization: Bearer <full session>` and `reauth: true` in the body. The session must be full and belong to the login's account, else `401`.
+   - slot 0 → `{ reauthToken, pad }`: 32 random bytes, base64url; single use, 5 minutes, bound to the calling session; held in the server's memory only.
+   - slot 1 → Jericho, exactly as a duress login (`{ jericho: true, pad }`).
+2. The token travels in the header `X-Naisho-Reauth`. Required on `POST /account/opaque/start` (checked, not consumed), `POST /account/opaque/finish` (consumed), `POST /account/jericho`, `DELETE /devices/{id}` and `POST /devices/{id}/approve` (checked). Missing, expired, used or another session's → `403 reauth-required`.
 
 ---
 
@@ -173,7 +182,7 @@ A client resends an app message whose publish was cut off by a dropping connecti
 
 ### 5.1.1 Errors and identifiers
 
-Every 4xx answer is `{ "error": "<code>" }` and names nothing (codes: `bad-request`, `unauthorised`, `forbidden`, `not-found`, `rate-limited`, `too-large`, `invalid-code`, `invalid-login-name`, `login-name-taken`, `instance-full`, `registration-expired`, `rewraps-required`, `device-public-key-required`, `epoch-closed`, `no-wrap`, `too-many-devices`, `unknown-device`, `pool-full`, `quota`, `chunk-length`, `incomplete`, `complete`, `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`). Binary values are base64url without padding and must be canonical. Sizes: `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId` 16 bytes; routes, pool ids, SSK wrap ids, blob ids 32 bytes; MK wraps 48–1024 bytes; SSK wraps ≤ 256 bytes; KeyPackages ≤ 8 KiB, ≤ 50 per upload.
+Every 4xx answer is `{ "error": "<code>" }` and names nothing (codes: `bad-request`, `unauthorised`, `forbidden`, `not-found`, `rate-limited`, `too-large`, `invalid-code`, `invalid-login-name`, `login-name-taken`, `instance-full`, `registration-expired`, `rewraps-required`, `device-public-key-required`, `epoch-closed`, `no-wrap`, `too-many-devices`, `unknown-device`, `pool-full`, `quota`, `chunk-length`, `incomplete`, `complete`, `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`, `reauth-required`). Binary values are base64url without padding and must be canonical. Sizes: `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId` 16 bytes; routes, pool ids, SSK wrap ids, blob ids 32 bytes; MK wraps 48–1024 bytes; SSK wraps ≤ 256 bytes; KeyPackages ≤ 8 KiB, ≤ 50 per upload.
 
 The WebSocket must stay able to carry a second, high-frequency binary stream type later (voice, brief §15): frame type `t` is the extension point.
 
@@ -230,16 +239,16 @@ A `pending-device` session may use routes (HTTP and WebSocket: the link channel)
 3. Both derive `linkRoute` and `linkKey = HKDF(linkSecret, "naisho/v1/link-key")`. B posts `hello { pendingDeviceId, devicePublicKey, ephX25519 }` encrypted under linkKey; A answers with its ephemeral key; both derive `channelKey = HKDF(linkSecret ‖ X25519(ephA, ephB), "naisho/v1/link-channel")`. Both show a 6-digit confirmation code derived from the transcript; the user confirms on A.
 4. A verifies `pendingDeviceId`/`devicePublicKey` against `GET /api/v1/devices` → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]` (own account, pending devices included), then sends over the channel: MK, account state, and local history (≤ retention), chunked (≤ 128 KiB per part).
 5. B computes its MK wrap and calls `PUT /api/v1/devices/self/wrap` `{ wrappedMk }` (pending scope).
-6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve`; the server activates the device and upgrades B's session to full scope.
+6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve` (with a re-authentication token, §4.5); the server activates the device and upgrades B's session to full scope.
 7. B uploads KeyPackages; A adds B to the self group and to every group of the account.
 
-`DELETE /api/v1/devices/{deviceId}` (full session) removes a device: wrap, sessions, push registration. Own devices then remove its leaves from all groups.
+`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, push registration. Own devices then remove its leaves from all groups.
 
 ---
 
 ## 8. Jericho (brief §6.3)
 
-Triggered by a slot-1 login (or "Destroy my account now" in settings, `POST /api/v1/account/jericho`).
+Triggered by a slot-1 login, also during a re-authentication (or "Destroy my account now" in settings, `POST /api/v1/account/jericho` with a re-authentication token, §4.5).
 
 Server, in two steps that the client cannot interrupt (audit H1: the request's cancellation never reaches them):
 

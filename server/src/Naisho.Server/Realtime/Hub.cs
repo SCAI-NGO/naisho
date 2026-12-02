@@ -129,6 +129,9 @@ public sealed class Hub
 
     public void CloseAccount(byte[] accountId) => CloseWhere(c => c.AccountId.AsSpan().SequenceEqual(accountId));
 
+    public void CloseAccountExcept(byte[] accountId, byte[] sessionHash) =>
+        CloseWhere(c => c.AccountId.AsSpan().SequenceEqual(accountId) && !c.SessionHash.AsSpan().SequenceEqual(sessionHash));
+
     public void CloseDevice(byte[] deviceId) => CloseWhere(c => c.DeviceId.AsSpan().SequenceEqual(deviceId));
 
     public void CloseSession(byte[] sessionHash) => CloseWhere(c => c.SessionHash.AsSpan().SequenceEqual(sessionHash));

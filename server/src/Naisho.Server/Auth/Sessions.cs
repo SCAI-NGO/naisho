@@ -118,6 +118,13 @@ public static class Caller
             await Err.Forbidden().ExecuteAsync(http);
             return;
         }
+        // Password, duress password, Jericho and the device list also need the password, a moment ago (audit M1).
+        if (http.GetEndpoint()?.Metadata.GetMetadata<ReauthRequirement>() is { } reauth
+            && !services.GetRequiredService<ReauthTokens>().Check(http, session.Id, reauth.Consume))
+        {
+            await Err.Forbidden("reauth-required").ExecuteAsync(http);
+            return;
+        }
         http.Items[Key] = session;
         await next(http);
     });

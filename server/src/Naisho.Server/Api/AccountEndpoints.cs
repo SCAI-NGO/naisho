@@ -26,10 +26,10 @@ public static class AccountEndpoints
     {
         var full = api.MapGroup("/account").RequireSession(Access.Full);
         full.MapGet("", Get);
-        full.MapPost("/opaque/start", OpaqueStart).WithSmallBody();
-        full.MapPost("/opaque/finish", OpaqueFinish).WithBodyLimit(MaxDevices * 2048 + 4096);
+        full.MapPost("/opaque/start", OpaqueStart).WithSmallBody().RequireReauth();
+        full.MapPost("/opaque/finish", OpaqueFinish).WithBodyLimit(MaxDevices * 2048 + 4096).RequireReauth(consume: true);
         full.MapGet("/wraps", Wraps);
-        full.MapPost("/jericho", Jericho);
+        full.MapPost("/jericho", Jericho).RequireReauth();
     }
 
     private static async Task<IResult> Get(HttpContext http, BlobStore blobs, CancellationToken ct)
@@ -70,6 +70,7 @@ public static class AccountEndpoints
             if (!parsed.TryAdd(r.DeviceId!, wrap)) return Err.Bad();
         }
         var removedPending = new List<byte[]>();
+        var sessionHash = http.Session().Id;
         try
         {
             await db.InTransactionAsync(async (tx, c) =>
@@ -93,11 +94,14 @@ public static class AccountEndpoints
                     await db.Sessions.DeleteManyAsync(tx, s => s.DeviceId == pending.Id, cancellationToken: c);
                     removedPending.Add(pending.Id);
                 }
+                // Whoever else is signed in signed in with the old password: they sign in again (audit M1).
+                await db.Sessions.DeleteManyAsync(tx, s => s.AccountId == accountId && s.Id != sessionHash, cancellationToken: c);
                 return true;
             }, ct);
         }
         catch (Refused r) { return r.Result; }
         foreach (var id in removedPending) hub.CloseDevice(id);
+        hub.CloseAccountExcept(accountId, sessionHash);
         return Results.NoContent();
     }
 

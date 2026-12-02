@@ -21,8 +21,8 @@ public static class DeviceEndpoints
     {
         var full = api.MapGroup("/devices").RequireSession(Access.Full);
         full.MapGet("", List);
-        full.MapPost("/{deviceId}/approve", Approve);
-        full.MapDelete("/{deviceId}", Delete);
+        full.MapPost("/{deviceId}/approve", Approve).RequireReauth();
+        full.MapDelete("/{deviceId}", Delete).RequireReauth();
         full.MapPut("/self/push", PutPush).WithBodyLimit(MaxPushRoutes * 48 + 4096);
         full.MapDelete("/self/push", DeletePush);
         api.MapGroup("/devices").RequireSession(Access.Pending).MapPut("/self/wrap", PutWrap).WithSmallBody();
