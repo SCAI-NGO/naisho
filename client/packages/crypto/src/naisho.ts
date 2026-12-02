@@ -45,6 +45,9 @@ import { rewrapOuter, unwrapMk, wrapMk } from './wrap.js';
 import { PublishError, RouteSocket, type WebSocketCtor } from './ws.js';
 
 const DAY = 86_400_000;
+
+/** Random spreads against timing correlation by the server (spec §1 C5). Tests shorten them. */
+export const timing = { sskSpreadMs: 8_000, autoChatMs: 30_000, claimGapMs: 1_500 };
 const VOTE_BUDGET = 5;
 const VOTE_WINDOW_MS = 10 * 60_000;
 const PROPOSAL_TIMEOUT_MS = 2 * 60_000;
@@ -499,7 +502,13 @@ class NaishoClient implements Naisho {
       if (ct.state === 'revoked') continue;
       this.watch(c, (await this.trustKeysOf(c, ct)).route, { type: 'trust', cid: ct.id });
     }
-    await Promise.all([...c.contacts.values()].filter((x) => x.state === 'trusted').map((x) => this.loadSsks(c, x)));
+    // SSK wraps are fetched in the background, in random order, spread over a few seconds: a burst of authenticated
+    // fetches right after login would show the server the whole contact list at once (spec §1 C5). A message that
+    // needs a key before then fetches it on demand.
+    for (const ct of shuffle([...c.contacts.values()].filter((x) => x.state === 'trusted'))) {
+      const t = setTimeout(() => void (c.closed ? undefined : this.loadSsks(c, ct)), Math.random() * timing.sskSpreadMs);
+      c.timers.push(t as unknown as ReturnType<typeof setInterval>);
+    }
     for (const ct of c.contacts.values()) if (ct.state === 'trusted' && ct.wrapPending) await this.putWrapFor(c, ct);
     for (const g of c.groups.values()) if (!g.awaitingTrust && !g.compromised) this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
 
@@ -1020,7 +1029,7 @@ class NaishoClient implements Naisho {
   private async contentOf(c: Ctx, rec: MessageRecord): Promise<MessageContent | null> {
     if (!rec.body) return null;
     const gen = rec.gen ?? 0;
-    const ssk = rec.sender === 'self' ? c.account.sskKeys[gen] : c.ssks.get(`${rec.sender}:${gen}`);
+    const ssk = rec.sender === 'self' ? c.account.sskKeys[gen] : (c.ssks.get(`${rec.sender}:${gen}`) ?? (await this.sskOf(c, rec.sender, gen)));
     if (!ssk) return null;
     try {
       return decode(await openStored(ssk, rec.id, rec.body)) as MessageContent;
@@ -1318,7 +1327,8 @@ class NaishoClient implements Naisho {
     c.trustWaiters.delete(ct.id);
     // One side creates the 1:1 chat right away, so both find it without a race.
     if (compare(c.account.identity.pk, ct.identityKey) < 0) {
-      setTimeout(() => void this.openDirectChat(ct.id).catch(() => undefined), 0);
+      // After a random pause, so the pool claim does not sit right next to the two trust-route posts (spec §1 C5).
+      setTimeout(() => void (c.closed ? undefined : this.openDirectChat(ct.id).catch(() => undefined)), Math.random() * timing.autoChatMs);
     }
   }
 
@@ -1452,8 +1462,9 @@ class NaishoClient implements Naisho {
     const g: GroupRec = { groupId: gid, kind, name, peer: peer?.id, route: this.routeOf(c, gid), cursor: 0 };
     c.groups.set(hex(gid), g);
     this.watch(c, g.route, { type: 'group', gid: hex(gid) });
-    const own = await this.claimFor(c, c.account.poolId, c.account.poolSecret, c.account.identity.pk, c.deviceId);
     const theirs = peer ? await this.claimFor(c, peer.poolId, peer.poolSecret, peer.identityKey) : { kps: [], routes: [] };
+    if (peer) await sleep(Math.random() * timing.claimGapMs);
+    const own = await this.claimFor(c, c.account.poolId, c.account.poolSecret, c.account.identity.pk, c.deviceId);
     if (peer && !theirs.kps.length) {
       await this.dropGroup(c, g);
       fail('contact-has-no-devices');
@@ -2271,6 +2282,14 @@ function validSyncedContact(v: unknown): SyncedContact | null {
 const newId = (): string => b64url(randomBytes(16));
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function shuffle<T>(xs: T[]): T[] {
+  for (let i = xs.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [xs[i], xs[j]] = [xs[j]!, xs[i]!];
+  }
+  return xs;
+}
 
 function preview(content: MessageContent): string {
   if (content.text !== undefined) return content.text.replace(/\s+/g, ' ').slice(0, 100);

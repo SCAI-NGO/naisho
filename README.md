@@ -47,7 +47,7 @@ Licence: [AGPL-3.0-or-later](LICENSE). Part of the Tidesson anti-Leviathan line.
 |---|---|
 | Your phone | always, while unlocked (in memory; at rest everything is encrypted under a key that needs the server and your password) |
 | Your trusted contacts' phones | what you send them, and your display name |
-| The instance server | **never**: not messages, files, file names, names, groups, avatars or trust relationships |
+| The instance server | **never**: not messages, files, file names, names, groups or avatars. It stores no trust relationships, but can observe them at request time ([limits](#known-limits)) |
 | Server logs | never: no bodies, identifiers, routes or IP addresses |
 | Push servers (UnifiedPush) | never: the payload is empty, a wake-up only |
 
@@ -62,6 +62,7 @@ Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 - **No account recovery.** Lose your password, or lose your only device, and the account is gone; the admin can invite you again. Link a second device if that matters to you.
 - **No offline history.** Opening the app and reading history needs the server: that is what makes revoking trust and the Jericho Option work.
 - **Session ↔ mailbox correlation in RAM** (above). Unlinkable access tokens (RFC 9474 blind signatures) are planned.
+- **Who trusts whom is observable at request time.** The database never stores a trust relationship, but every request is made with a session: a server operator who watches live traffic can see which account fetches whose storage-key wrap, watches it, or claims whose key pool (that happens when a chat is created or someone is added). The app spreads these requests out (random order and delay after login, a random pause before the first chat), which blunts timing correlation but does not hide the requests. Blind-signature tokens would.
 - **A password alone opens a link session.** Someone who knows your password can start linking a device. That device stays pending (it cannot read your messages or keys) until one of your existing devices approves it after you compare a confirmation code; it disappears after an hour. Its session can only reach mailboxes whose ids it already knows.
 - **Deleted is not yet overwritten.** MongoDB keeps recent writes in its oplog (capped at 990 MB) and does not scrub the space of deleted documents, so a disk copy can show ciphertext and ids of wiped accounts for a while. Full-disk encryption on the server is required, not recommended ([docs/self-hosting.md](docs/self-hosting.md#disk-encryption-is-not-optional)).
 - **A Jericho is visible as a disappearance.** The server learns nothing about why an account vanished, but an admin who notices an account is gone can guess that its owner used the Jericho Option (or was removed). Naisho makes no attempt to disguise it.

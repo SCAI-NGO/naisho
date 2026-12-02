@@ -9,6 +9,7 @@ import { b64url, equal as equalBytes, hex, utf8 } from '../src/bytes.js';
 import { decodeLinkCode, linkCommitment, linkKeys } from '../src/link.js';
 import { decodePayload, encodePayload } from '../src/messages.js';
 import { openPoolEntry, sealPoolEntry } from '../src/pool.js';
+import { timing } from '../src/naisho.js';
 import { sskWrapId } from '../src/ssk.js';
 import { na, randomBytes } from '../src/sodium.js';
 import { FakeServer } from './fake-server.js';
@@ -393,5 +394,27 @@ describe('M4: votes stay between voter and proposer', () => {
     await sleep(1500);
     const fromCarol = seenByAlice.filter((p) => p?.type === 'add-vote' && p.proposalId.startsWith('probe-'));
     expect(fromCarol.length).toBeLessThanOrEqual(2 * 5); // bob and carol, five answers each at most
+  });
+});
+
+describe('M5: no burst of trust-revealing requests at login', () => {
+  it('fetches SSK wraps after login, spread out, not in one burst', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    for (const name of ['bob', 'carol', 'dave']) await trust(a, await registered(server, name));
+    await a.n.logout();
+    const saved = { ...timing };
+    timing.sskSpreadMs = 1500;
+    try {
+      const from = server.requests.length;
+      expect((await a.n.login('login-alice', 'pw-alice')).kind).toBe('ok');
+      const sskGets = () => server.requests.slice(from).filter((r) => r.method === 'GET' && r.path.startsWith('/api/v1/ssk/'));
+      expect(sskGets()).toHaveLength(0); // none on the login path itself
+      await until(() => sskGets().length >= 3, 'all three wraps fetched', 5_000);
+      const at = sskGets().map((r) => r.at);
+      expect(Math.max(...at) - Math.min(...at)).toBeGreaterThan(0);
+    } finally {
+      Object.assign(timing, saved);
+    }
   });
 });

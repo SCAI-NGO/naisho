@@ -80,6 +80,8 @@ export class FakeServer {
   readonly pools = new Map<string, { owner: string; devices: Map<string, { entries: string[]; lastResort?: string }> }>();
   /** Re-authentication tokens: token -> { session token, expiry }. */
   readonly reauths = new Map<string, { session: string; expires: number }>();
+  /** Every HTTP request (method, path, time), for timing checks. */
+  readonly requests: { method: string; path: string; at: number }[] = [];
   /** Lengths of every login/finish body (they must all be the same). */
   readonly loginFinishSizes: number[] = [];
   readonly ssk = new Map<string, { owner: string; wrap: string }>();
@@ -113,6 +115,7 @@ export class FakeServer {
     const auth = headers.authorization;
     const token = auth?.startsWith('Bearer ') ? auth.slice(7) : undefined;
     if (url.pathname === '/api/v1/login/finish' && typeof init.body === 'string') this.loginFinishSizes.push(init.body.length);
+    this.requests.push({ method, path: url.pathname, at: Date.now() });
     try {
       const result = await this.handle(method, url.pathname, url.searchParams, body, raw, token, headers['x-naisho-reauth']);
       if (result instanceof Response) return result;
