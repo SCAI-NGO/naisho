@@ -149,6 +149,7 @@ describe('C: disappearing messages', () => {
     const spy = vi.spyOn(Date, 'now').mockReturnValue(later);
     try {
       expect((await b.n.messages(chatB)).some((x) => x.id === m.id)).toBe(false); // hidden at once
+      await expect(b.n.openAttachment(f.id)).rejects.toThrow('attachment-expired'); // and not opened either (audit 2)
       await a.n.purgeExpired();
       await b.n.purgeExpired();
     } finally {
@@ -236,5 +237,34 @@ describe('D: voice messages', () => {
     expect(ok({ durationMs: 1.5, waveform: new Uint8Array(64) })).toBe(false);
     expect(ok({ durationMs: 1000 })).toBe(false);
     expect(ok({ durationMs: 1000, waveform: new Uint8Array(64) }, 'image/png')).toBe(false);
+  });
+
+  it('drops a received voice message larger than an hour of recording could be (audit 2)', () => {
+    const att = { blobId: 'b1', key: new Uint8Array(32), name: 'Voice message', mime: 'audio/webm', sha256: new Uint8Array(32), voice: { durationMs: 1000, waveform: new Uint8Array(64) } };
+    const ok = (size: number) => decodePayload(encodePayload({ v: 1, id: 'm1', at: Date.now(), type: 'attachment', attachment: { ...att, size } } as never)) !== null;
+    expect(ok(16 << 20)).toBe(true);
+    expect(ok((16 << 20) + 1)).toBe(false);
+  });
+});
+
+describe('C: expiry against a clock set back (audit 2)', () => {
+  it("purges by the server's time when the device clock is behind it", async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chatA = await a.n.openDirectChat(t.bId);
+    const chatB = `d:${t.aId}`;
+    await until(async () => (await b.n.chats()).some((c) => c.id === chatB), 'bob has the chat');
+    await a.n.setDisappearing(chatA, 300);
+    await until(async () => (await b.n.chats())[0]!.disappearAfter === 300, 'bob sees the timer');
+    const m = await a.n.sendText(chatA, 'five minutes');
+    await until(async () => (await b.n.messages(chatB)).some((x) => x.id === m.id), 'bob receives');
+
+    // Bob's phone was seized and its clock set back: the server's clock says the time has come.
+    server.clockOffsetMs = 301_000;
+    server.dropConnections();
+    await until(() => b.events.some((e) => e.type === 'messages-removed' && e.messageIds.includes(m.id)), 'bob purges');
+    expect((await b.n.messages(chatB)).some((x) => x.id === m.id)).toBe(false);
   });
 });

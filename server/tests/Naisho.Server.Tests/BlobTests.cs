@@ -182,7 +182,8 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         }
         // Messages and blobs expire at their own expireAt (additions spec C); route heads after the retention.
         Assert.Equal(("expireAt", 0L), (await TtlsAsync())["messages"]);
-        Assert.Equal(("expireAt", 0L), (await TtlsAsync())["blobs"]);
+        // Blob records stay an hour past their expiry as a backstop: the sweeper deletes file and record first.
+        Assert.Equal(("expireAt", 3600L), (await TtlsAsync())["blobs"]);
         Assert.Equal(("updatedAt", 30L * 86400), (await TtlsAsync())["routeHeads"]);
 
         // An old blob with its file, and a new one.
@@ -204,7 +205,7 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         var ttls = await TtlsAsync();
         Assert.Equal(("expireAt", 0L), ttls["messages"]);
         Assert.Equal(("updatedAt", 7L * 86400), ttls["routeHeads"]);
-        Assert.Equal(("expireAt", 0L), ttls["blobs"]);
+        Assert.Equal(("expireAt", 3600L), ttls["blobs"]);
         Assert.False(File.Exists(oldPath));
         Assert.False(await fresh.Db.Blobs.Find(b => b.Id == oldBytes).AnyAsync());
         Assert.True(File.Exists(fresh.Get<BlobStore>().PathOf(Server.B64.Exact(newId, 32)!)));
@@ -253,6 +254,29 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         await factory.Get<BlobStore>().SweepAsync(CancellationToken.None);
         Assert.False(await factory.Db.Blobs.Find(b => b.Id == hour.Id).AnyAsync());
         Assert.False(File.Exists(factory.Get<BlobStore>().PathOf(hour.Id)));
+    }
+
+    /// <summary>Audit 2: the ciphertext of an expired blob goes within a minute, not at the hourly orphan scan, even
+    /// though its file was written moments ago and its owner's DELETE (which comes after the expiry) finds nothing.</summary>
+    [Fact]
+    public async Task An_expired_blob_loses_its_file_at_the_next_minute_pass()
+    {
+        var (_, user) = await api.AdminAndUserAsync();
+        using var client = api.Client(user.Session);
+        var response = await client.PostAsync("/api/v1/blobs", TestApi.Body(new { size = 100, chunkSize = 1024, x = 300 }));
+        var blobId = (string)(await TestApi.Json(response))["blobId"]!;
+        var id = Server.B64.Exact(blobId, 32)!;
+        await client.PutAsync($"/api/v1/blobs/{blobId}/chunks/0", new ByteArrayContent(TestApi.Random(100)));
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync($"/api/v1/blobs/{blobId}/complete", null)).StatusCode);
+        var store = factory.Get<BlobStore>();
+        Assert.True(File.Exists(store.PathOf(id)));
+
+        await factory.Db.Blobs.UpdateOneAsync(b => b.Id == id, Builders<BlobDoc>.Update.Set(b => b.ExpireAt, DateTime.UtcNow.AddSeconds(-1)));
+        Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync($"/api/v1/blobs/{blobId}")).StatusCode);
+        await store.DeleteExpiredAsync(CancellationToken.None);
+        Assert.False(File.Exists(store.PathOf(id)));
+        Assert.False(await factory.Db.Blobs.Find(b => b.Id == id).AnyAsync());
+        Assert.True(BlobSweeper.ExpiryInterval <= TimeSpan.FromMinutes(1));
     }
 
     [Fact]

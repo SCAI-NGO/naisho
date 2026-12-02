@@ -9,6 +9,15 @@ export const isPwa = import.meta.env.VITE_NAISHO_PWA === '1';
 
 const scope = (): string => import.meta.env.BASE_URL;
 
+/**
+ * Whether the app is shown inside a frame (audit 2). GitHub Pages cannot send `frame-ancestors` or
+ * `X-Frame-Options`, and a `<meta>` CSP ignores `frame-ancestors`, so another site could frame the official PWA to
+ * trick someone into typing a password or tapping through a dialog. The app then refuses to start.
+ */
+export function isFramed(w: Window = window): boolean {
+  return w.top !== w.self;
+}
+
 export async function registerServiceWorker(sw: ServiceWorkerContainer | undefined = navigator.serviceWorker): Promise<ServiceWorkerRegistration | null> {
   if (!sw) return null;
   // updateViaCache 'none': the browser checks sw.js itself on every navigation, past any HTTP cache.

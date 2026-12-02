@@ -95,6 +95,8 @@ export class FakeServer {
   dropNextAck: string | undefined;
   /** Messages per `GET /routes` page (tests lower it to exercise paging). */
   routePageMessages = 500;
+  /** How far the server's clock (the `now` of the `ok` frame) is ahead of the test's. */
+  clockOffsetMs = 0;
   /** Every request body, for canary checks. */
   readonly log: string[] = [];
   /** Push registrations by SHA-256(wakeToken) (base64url), every `wake` call's tokens, and every endpoint pushed. */
@@ -623,7 +625,7 @@ export class FakeServer {
       const s = f.t === 'auth' && typeof f.session === 'string' ? this.sessions.get(f.session) : undefined;
       if (!s) return sock.serverClose();
       sock.session = f.session as string;
-      sock.deliver({ t: 'ok', retention: { messagesDays: this.settings.messageRetentionDays, attachmentsDays: this.settings.attachmentRetentionDays } });
+      sock.deliver({ t: 'ok', now: Date.now() + this.clockOffsetMs, retention: { messagesDays: this.settings.messageRetentionDays, attachmentsDays: this.settings.attachmentRetentionDays } });
       return;
     }
     if (!this.sessions.has(sock.session)) return sock.serverClose();

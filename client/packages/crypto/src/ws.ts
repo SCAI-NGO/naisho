@@ -30,7 +30,8 @@ export class PublishError extends Error {
 export interface SocketHandlers {
   onMessage(route: string, seq: number, kind: string, body: Uint8Array, at: number): void;
   onRevoked(wrapId: string): void;
-  onConnection(online: boolean, retention?: { messagesDays: number; attachmentsDays: number }): void;
+  /** `serverNow`: the server's clock at login (ms since the epoch), when it said. */
+  onConnection(online: boolean, retention?: { messagesDays: number; attachmentsDays: number }, serverNow?: number): void;
   /** Current cursor of a subscribed route (the seq after which the server should resend). */
   cursor(route: string): number;
 }
@@ -108,7 +109,7 @@ export class RouteSocket {
         if (this.routes.size) this.sendSub([...this.routes]);
         if (this.watched.size) this.sendWatch([...this.watched]);
         const retention = f.retention as { messagesDays: number; attachmentsDays: number } | undefined;
-        this.handlers.onConnection(true, retention);
+        this.handlers.onConnection(true, retention, Number.isSafeInteger(f.now) ? (f.now as number) : undefined);
         for (const w of this.waiters.splice(0)) w();
         break;
       }

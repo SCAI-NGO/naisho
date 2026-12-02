@@ -88,6 +88,12 @@ const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
 /** Disappearing messages (additions spec C): the purge runs this often while the app is open. */
 const EXPIRY_PURGE_MS = 60_000;
+/**
+ * How far the server's clock may move this device's expiry clock forward (audit 2): a clock set back, say on a
+ * seized phone, must not keep disappearing messages. Only forward, and only for disappearing messages, so a hostile
+ * server can at most make those go early; never beyond the longest timer.
+ */
+const MAX_CLOCK_AHEAD_MS = 366 * 86_400_000;
 const MAX_BLOB_TRASH = 1000;
 /** Invite and trust in one (additions spec B): a pending exchange lives at most as long as the longest invite. */
 const INVITE_TRUST_MAX_MS = 7 * DAY;
@@ -231,6 +237,7 @@ interface Ctx {
   inviteTrusts: InviteTrustRec[];
   inviteeTrust?: InviteeTrustRec;
   expiring: Map<string, Expiring>; // message id -> when it goes
+  clockAhead: number; // ms the server's clock is ahead of ours (0 when it is not): expiry uses our clock plus this
   blobTrash: string[]; // own blobs whose deletion has to be retried
   closed: boolean;
   push: PushWake; // wake tokens (additions spec A.4)
@@ -616,6 +623,7 @@ class NaishoClient implements Naisho {
       inviteeTrust: await store.get<InviteeTrustRec>('invitee-trust'),
       expiring: new Map((await store.get<[string, Expiring][]>('expiring')) ?? []),
       blobTrash: (await store.get<string[]>('blob-trash')) ?? [],
+      clockAhead: 0,
       closed: false,
       push: undefined as unknown as PushWake,
     };
@@ -634,7 +642,13 @@ class NaishoClient implements Naisho {
         if (c.closed) return;
         void this.run(() => this.onRevoked(c, w)).catch(() => undefined);
       },
-      onConnection: (online, retention) => {
+      onConnection: (online, retention, serverNow) => {
+        if (serverNow !== undefined && !c.closed) {
+          const ahead = Math.min(MAX_CLOCK_AHEAD_MS, Math.max(0, serverNow - Date.now()));
+          const later = ahead > c.clockAhead + 1_000;
+          c.clockAhead = ahead;
+          if (later) void this.run(() => this.purgeExpiredIn(c)).catch(() => undefined);
+        }
         if (retention && Number.isFinite(retention.messagesDays) && Number.isFinite(retention.attachmentsDays)) {
           // Clamped, so a hostile server can neither purge everything at once (0) nor keep history forever.
           const clamp = (d: number) => Math.min(MAX_RETENTION_DAYS, Math.max(1, Math.floor(d)));
@@ -760,10 +774,12 @@ class NaishoClient implements Naisho {
     const t0 = c.routes.get(r);
     const cur = this.cursorOf(c, r);
     if (!t0 || s <= cur) return;
-    if (t0.type !== 'link' && cur > 0 && s > cur + 1) {
+    if (t0.type !== 'link' && (cur > 0 || t0.type === 'group') && s > cur + 1) {
       // A gap: fetch it over HTTP and process it first. The pushed message counts only if the route really holds
-      // it, so one inflated seq cannot move the cursor past messages we never saw (audit L1). (A new head after
-      // expiry also jumps; then the gap is simply empty.)
+      // it, so one inflated seq cannot move the cursor past messages we never saw (audit L1), also not on a new
+      // epoch's group route, whose cursor starts at 0 (audit 2). (A new head after expiry also jumps; then the gap
+      // is simply empty.) The account's signal route is left out at 0: a wipe signal must work after the account is
+      // gone from the server, when no fetch would.
       let seen = false;
       let after = cur;
       pages: for (;;) {
@@ -1219,7 +1235,7 @@ class NaishoClient implements Naisho {
         const content: MessageContent = payload.type === 'text' ? { text: payload.text } : { attachment: { ...payload.attachment, name: sanitiseFileName(payload.attachment.name) } };
         const at = Math.min(payload.at, Date.now());
         // A disappearing message goes at this device's receipt time plus its timer (additions spec C).
-        const expiresAt = payload.expiresAfter ? Date.now() + payload.expiresAfter * 1000 : undefined;
+        const expiresAt = payload.expiresAfter ? this.expiryNow(c) + payload.expiresAfter * 1000 : undefined;
         const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', content, expiresAt);
         if (!rec) return;
         const meta = c.chats.get(chatId) ?? { unread: 0 };
@@ -1337,6 +1353,8 @@ class NaishoClient implements Naisho {
     c.delivered.set(gid, set);
     c.deliveredTimer ??= setTimeout(() => {
       c.deliveredTimer = undefined;
+      // Logged out meanwhile: `run` would throw outside any catch (an unhandled error that failed tests at random).
+      if (c.closed) return;
       const batch = [...c.delivered.entries()];
       c.delivered.clear();
       void this.run(async () => {
@@ -2054,7 +2072,7 @@ class NaishoClient implements Naisho {
     const c = this.c;
     const recs = (await c.store.listMessages(chatId, before ?? Infinity, Math.min(Math.max(limit, 1), 500))) as MessageRecord[];
     const out: ChatMessage[] = [];
-    const now = Date.now();
+    const now = this.expiryNow(c);
     // Disappeared but not purged yet (the purge runs every minute): never shown.
     for (const r of recs) if (r.expiresAt === undefined || r.expiresAt > now) out.push(await this.toChatMessage(c, r));
     return out.reverse();
@@ -2071,7 +2089,7 @@ class NaishoClient implements Naisho {
       // The sender's copy goes at its send time plus the timer; its uploads go on the server at the same time.
       const a = content.attachment;
       const blobs = a ? [a.blobId, ...(a.thumbnail ? [a.thumbnail.blobId] : [])] : undefined;
-      const rec = (await this.storeMessage(c, chatId, id, at, 'self', 'sending', content, expiresAfter ? at + expiresAfter * 1000 : undefined, blobs))!;
+      const rec = (await this.storeMessage(c, chatId, id, at, 'self', 'sending', content, expiresAfter ? this.expiryNow(c) + expiresAfter * 1000 : undefined, blobs))!;
       this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
       const x = expiresAfter || undefined;
       const payload: Payload =
@@ -2167,6 +2185,11 @@ class NaishoClient implements Naisho {
     return this.sendContent(chatId, { attachment }, timer);
   }
 
+  /** The time disappearing messages are measured by: ours, or the server's when ours is behind (audit 2). */
+  private expiryNow(c: Ctx): number {
+    return Date.now() + c.clockAhead;
+  }
+
   private timerOf(c: Ctx, chatId: string): number {
     return c.chats.get(chatId)?.disappearAfter ?? 0;
   }
@@ -2202,7 +2225,7 @@ class NaishoClient implements Naisho {
    */
   private async purgeExpiredIn(c: Ctx): Promise<void> {
     if (c.closed) return;
-    const now = Date.now();
+    const now = this.expiryNow(c);
     const due = [...c.expiring.entries()].filter(([, e]) => e.at <= now);
     if (!due.length && !c.blobTrash.length) return;
     if (due.length) {
@@ -2234,7 +2257,7 @@ class NaishoClient implements Naisho {
     const rec = (await c.store.getMessage(messageId)) as MessageRecord | undefined;
     const a = rec && (await this.contentOf(c, rec))?.attachment;
     if (!a) fail('no-attachment');
-    if (rec!.at < Date.now() - c.retention.attachmentsDays * DAY) fail('attachment-expired');
+    if (rec!.at < Date.now() - c.retention.attachmentsDays * DAY || (rec!.expiresAt !== undefined && rec!.expiresAt <= this.expiryNow(c))) fail('attachment-expired');
     const ref = variant === 'thumbnail' ? a!.thumbnail ?? fail('no-thumbnail') : a!;
     // Sizes come from the sender's message, never from the server: every chunk but the last is TRANSPORT_CHUNK long.
     const plainSize = variant === 'thumbnail' ? (ref as { size: number }).size : a!.size;

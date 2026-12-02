@@ -146,12 +146,24 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
         catch (UnauthorizedAccessException) { }
     }
 
-    /// <summary>The sweeper's pass (spec §12): expired blob records (the TTL monitor may lag; a lowered retention has
-    /// moved their expiry back already), then files without a record.</summary>
-    public async Task SweepAsync(CancellationToken ct)
+    /// <summary>The sweeper's minute pass (additions spec C, audit 2): the file of every expired blob, then its record,
+    /// so a disappearing attachment's ciphertext does not outlive its timer by more than a minute. (A lowered retention
+    /// has moved expiries back already.)</summary>
+    public async Task DeleteExpiredAsync(CancellationToken ct)
     {
         var now = time.GetUtcNow().UtcDateTime;
-        await db.Blobs.DeleteManyAsync(b => b.ExpireAt <= now, ct);
+        var expired = await db.Blobs.Find(b => b.ExpireAt <= now).Project(b => b.Id).Limit(10_000).ToListAsync(ct);
+        foreach (var id in expired)
+        {
+            DeleteFile(id);
+            await db.Blobs.DeleteOneAsync(b => b.Id == id && b.ExpireAt <= now, ct);
+        }
+    }
+
+    /// <summary>The sweeper's hourly pass (spec §12): expired blobs, then files without a record.</summary>
+    public async Task SweepAsync(CancellationToken ct)
+    {
+        await DeleteExpiredAsync(ct);
         if (!Directory.Exists(Root)) return;
         // A file written in the last minutes may belong to a record being created: leave it for the next pass.
         var graceCutoff = time.GetUtcNow().UtcDateTime - TimeSpan.FromMinutes(10);
@@ -169,17 +181,24 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
     }
 }
 
-/// <summary>Runs <see cref="BlobStore.SweepAsync"/> every hour.</summary>
+/// <summary>Runs <see cref="BlobStore.DeleteExpiredAsync"/> every minute and <see cref="BlobStore.SweepAsync"/>
+/// (with the orphan scan) every hour.</summary>
 public sealed class BlobSweeper(BlobStore blobs, ILogger<BlobSweeper> log) : BackgroundService
 {
     public static readonly TimeSpan Interval = TimeSpan.FromHours(1);
+    public static readonly TimeSpan ExpiryInterval = TimeSpan.FromMinutes(1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(Interval);
+        using var timer = new PeriodicTimer(ExpiryInterval);
+        var passes = 0;
         do
         {
-            try { await blobs.SweepAsync(stoppingToken); }
+            try
+            {
+                if (passes++ % (int)(Interval / ExpiryInterval) == 0) await blobs.SweepAsync(stoppingToken);
+                else await blobs.DeleteExpiredAsync(stoppingToken);
+            }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (Exception e) { log.LogWarning("Blob sweep failed ({Type})", e.GetType().Name); }
         }

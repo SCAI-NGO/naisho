@@ -26,7 +26,7 @@ public static class WebSocketEndpoint
 
     private static async Task Accept(HttpContext http, Sessions sessions, Hub hub, RouteStore store, RateLimiter limiter,
         InstanceSettings settings, CorsPolicy cors, SocketLimits limits, ClientAddress address, IOptions<NaishoOptions> options,
-        ILoggerFactory logs)
+        ILoggerFactory logs, TimeProvider time)
     {
         if (!http.WebSockets.IsWebSocketRequest)
         {
@@ -79,17 +79,17 @@ public static class WebSocketEndpoint
                 await CloseAsync(socket, WebSocketCloseStatus.PolicyViolation);
                 return;
             }
-            await RunAsync(http, socket, connection, sessions, hub, store, limiter, settings, options.Value.Realtime, logs);
+            await RunAsync(http, socket, connection, sessions, hub, store, limiter, settings, options.Value.Realtime, logs, time);
         }
     }
 
     private static async Task RunAsync(HttpContext http, WebSocket socket, Connection connection, Sessions sessions, Hub hub,
-        RouteStore store, RateLimiter limiter, InstanceSettings settings, RealtimeOptions options, ILoggerFactory logs)
+        RouteStore store, RateLimiter limiter, InstanceSettings settings, RealtimeOptions options, ILoggerFactory logs, TimeProvider time)
     {
         var log = logs.CreateLogger("Naisho.Server.Realtime.WebSocket");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, connection.Closed.Token);
         var ct = linked.Token;
-        connection.Send(Frames.Ok(settings.Current.MessageRetentionDays, settings.Current.AttachmentRetentionDays));
+        connection.Send(Frames.Ok(settings.Current.MessageRetentionDays, settings.Current.AttachmentRetentionDays, time.GetUtcNow().ToUnixTimeMilliseconds()));
         var writer = WriteLoopAsync(socket, connection, ct);
         // The socket lives only as long as its session (audit M4): re-checked on a timer, not just when the client
         // pings, so logout, expiry, device removal or a deleted pending device end it within one interval.

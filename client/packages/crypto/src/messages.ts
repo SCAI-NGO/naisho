@@ -38,6 +38,8 @@ export const VOICE_WAVEFORM = 64;
 /** The recorder stops at 5 minutes; a received length is accepted up to an hour (a newer client may allow more). */
 export const MAX_VOICE_MS = 5 * 60_000;
 const MAX_VOICE_MS_RECEIVED = 3_600_000;
+/** A received voice message is played from memory: at most what an hour at 32 kbit/s takes, rounded up (audit 2). */
+export const MAX_VOICE_BYTES_RECEIVED = 16 << 20;
 
 /** A contact record as it travels to the account's own devices over the self group. */
 export interface SyncedContact {
@@ -122,7 +124,7 @@ export function decodePayload(bytes: Bytes): Payload | null {
       const t = a.thumbnail as Record<string, unknown> | undefined;
       if (t !== undefined && (!str(t.blobId, 128) || !bin(t.key, 32) || !Number.isSafeInteger(t.size) || (t.size as number) < 0 || (t.size as number) > MAX_THUMBNAIL)) return null;
       const v = a.voice as Record<string, unknown> | undefined;
-      if (v !== undefined && (!/^audio\//.test(a.mime) || !Number.isSafeInteger(v.durationMs) || (v.durationMs as number) <= 0 || (v.durationMs as number) > MAX_VOICE_MS_RECEIVED || !bin(v.waveform, VOICE_WAVEFORM))) return null;
+      if (v !== undefined && (!/^audio\//.test(a.mime) || (a.size as number) > MAX_VOICE_BYTES_RECEIVED ||!Number.isSafeInteger(v.durationMs) || (v.durationMs as number) <= 0 || (v.durationMs as number) > MAX_VOICE_MS_RECEIVED || !bin(v.waveform, VOICE_WAVEFORM))) return null;
       return expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
     }
     case 'delivered':

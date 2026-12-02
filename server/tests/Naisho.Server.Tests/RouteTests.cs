@@ -207,6 +207,9 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
         var retention = (Dictionary<string, object?>)ok["retention"]!;
         Assert.Equal(30L, retention["messagesDays"]);
         Assert.Equal(30L, retention["attachmentsDays"]);
+        // Audit 2: the server's clock, so a device whose clock was set back still purges disappearing messages.
+        var now = Convert.ToInt64(ok["now"]);
+        Assert.InRange(now, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 1_000);
         await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("t"); w.Write("ping"); });
         Assert.Equal("pong", (await ws.ReceiveAsync())["t"]);
     }

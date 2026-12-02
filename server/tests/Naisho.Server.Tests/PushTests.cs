@@ -191,6 +191,36 @@ public sealed class PushTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         await WaitForAsync(() => factory.Push.Sent.Any(t => t.Endpoint.AbsoluteUri == endpoint), "the other session's wake-up");
     }
 
+    /// <summary>Audit 2: more sessions do not buy an account more wake-ups (a member flooding the shared queue).</summary>
+    [Fact]
+    public async Task An_account_wakes_at_most_twice_a_sessions_tokens_a_minute_across_its_sessions()
+    {
+        var (_, user) = await api.AdminAndUserAsync();
+        var (registrar, _) = await api.AdminAndUserAsync();
+        using var owner = api.Client(registrar.Session);
+        var (key, token) = NewKey();
+        var endpoint = "https://push.example.org/account-limited/" + Guid.NewGuid().ToString("N");
+        await owner.PutAsync($"/api/v1/push/{TestApi.B64(key)}", Registration("webpush", endpoint));
+
+        var sessions = new List<string> { user.Session };
+        for (var i = 0; i < 2; i++)
+        {
+            var (login, _) = await api.LoginAsync(user.LoginName, user.Password, user.DeviceId, user.DeviceKey);
+            sessions.Add((string)(await TestApi.Json(login))["session"]!);
+        }
+        // Two sessions use up the account's 240 tokens; the third session's wake is dropped.
+        foreach (var session in sessions.Take(2))
+        {
+            using var c = api.Client(session);
+            for (var call = 0; call < 2; call++)
+                Assert.Equal(HttpStatusCode.NoContent, (await c.PostAsync("/api/v1/push/wake", WakeBody(Enumerable.Range(0, 60).Select(_ => TestApi.Random(32)).ToArray()))).StatusCode);
+        }
+        using var third = api.Client(sessions[2]);
+        Assert.Equal(HttpStatusCode.NoContent, (await third.PostAsync("/api/v1/push/wake", WakeBody(token))).StatusCode);
+        await Task.Delay(300);
+        Assert.DoesNotContain(factory.Push.Sent, t => t.Endpoint.AbsoluteUri == endpoint);
+    }
+
     [Theory]
     [InlineData("webpush", "http://push.example.org/x")]
     [InlineData("webpush", "https://push.example.org:8443/x")]

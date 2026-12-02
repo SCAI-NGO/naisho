@@ -15,14 +15,16 @@ export function WavePlayer({ waveform, durationMs, load, label }: { waveform: Ui
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [position, setPosition] = useState(0);
+  const gone = useRef(false);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
       audio.current?.pause();
       if (url.current) URL.revokeObjectURL(url.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const toggle = async () => {
     if (playing) {
@@ -33,12 +35,15 @@ export function WavePlayer({ waveform, durationMs, load, label }: { waveform: Ui
       setLoading(true);
       setFailed(false);
       try {
-        url.current = await load();
+        const loaded = await load();
+        // The player went (a disappearing message was removed, the chat closed) while it decrypted: let go at once.
+        if (gone.current) return URL.revokeObjectURL(loaded);
+        url.current = loaded;
       } catch {
-        setFailed(true);
+        if (!gone.current) setFailed(true);
         return;
       } finally {
-        setLoading(false);
+        if (!gone.current) setLoading(false);
       }
       const el = new Audio(url.current);
       el.ontimeupdate = () => setPosition(el.currentTime * 1000);

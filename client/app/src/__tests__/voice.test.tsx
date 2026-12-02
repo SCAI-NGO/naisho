@@ -2,8 +2,9 @@
 //
 // Voice messages (additions spec D) in the chat: record, review, send; the player fetches only when played.
 
-import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WavePlayer } from '../components/Voice';
 import { FakeRecorder, fakeStream } from '../test/fakeMedia';
 import { click, readyAs } from '../test/app';
 
@@ -90,5 +91,19 @@ describe('voice messages', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Naisho may not use the microphone.');
     click('Close');
     expect(screen.getByRole('button', { name: 'Record voice message' })).toBeInTheDocument();
+  });
+});
+
+describe('the voice player', () => {
+  it('lets go of a recording decrypted after the player went (audit 2)', async () => {
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    let resolve!: (url: string) => void;
+    const load = () => new Promise<string>((r) => (resolve = r));
+    const view = render(<WavePlayer waveform={new Uint8Array(64)} durationMs={1000} label="voice message" load={load} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Play voice message' }));
+    view.unmount();
+    await act(async () => resolve('blob:late'));
+    expect(revoke).toHaveBeenCalledWith('blob:late');
+    revoke.mockRestore();
   });
 });

@@ -293,10 +293,16 @@ describe('push through the client', () => {
       const from = server.requests.length;
       last = fresh();
       await last.login('login-alice', password);
+      const pattern = () => {
+        const reqs = server.requests.slice(from);
+        const after = reqs.slice(reqs.findIndex((r) => r.path === '/api/v1/login/finish') + 1);
+        return after.map((r) => `${r.method} ${r.path.replace(/[A-Za-z0-9_-]{16,}/g, ':')}`).sort();
+      };
+      // The renewal runs in the background after the login: wait for it (a fixed pause was flaky under load),
+      // then a little longer, so any request a duress login made beyond the normal ones would show.
+      await until(() => pattern().some((p) => p.startsWith('PUT /api/v1/push/')), 'the renewal');
       await sleep(300);
-      const reqs = server.requests.slice(from);
-      const after = reqs.slice(reqs.findIndex((r) => r.path === '/api/v1/login/finish') + 1);
-      return after.map((r) => `${r.method} ${r.path.replace(/[A-Za-z0-9_-]{16,}/g, ':')}`).sort();
+      return pattern();
     };
     const normal = await pattern('pw-alice');
     expect(normal).toEqual(['POST /api/v1/pools/:/keypackages', 'PUT /api/v1/push/:', 'WS /api/v1/ws']);
@@ -325,6 +331,10 @@ describe('push through the client', () => {
     const t = await trust(a, b);
     const chat = await b.n.openDirectChat(t.aId);
     await until(async () => (await a.n.chats()).length === 1, 'alice joins');
+    // Wait until alice reads the chat: a group joined while trust was still settling is checked again once it has,
+    // and would then meet the list changed below (that made this test fail at random).
+    const before = await b.n.sendText(chat, 'before the wake');
+    await until(async () => (await a.n.messages(`d:${t.bId}`)).some((m) => m.id === before.id), 'alice reads the chat');
     type Any = { run: (f: () => Promise<void>) => Promise<void>; groupSend: (...x: unknown[]) => Promise<void>; groupOfChat: (...x: unknown[]) => unknown; ctx: { account: { deviceList: Uint8Array; identity: { pk: Uint8Array; sk: Uint8Array } }; push: PushWake } };
     const B = b.n as unknown as Any;
     const A = a.n as unknown as Any;

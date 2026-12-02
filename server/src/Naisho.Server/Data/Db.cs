@@ -94,13 +94,35 @@ public sealed class Db
                 .Ascending(k => k.PoolId).Ascending(k => k.DeviceId).Ascending(k => k.LastResort).Ascending(k => k.CreatedAt)),
             Asc<KeyPackageDoc>("deviceId"),
         ], ct);
-        await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner"), Ttl<BlobDoc>("expireAt")], ct);
+        await Blobs.Indexes.CreateOneAsync(Asc<BlobDoc>("owner"), cancellationToken: ct);
+        await EnsureBlobTtlAsync(ct);
         // Route-based push registrations of an earlier version (spec §5.2 before additions A.4); never used now.
         await Main.DropCollectionAsync("push", ct);
         await PushRegistrations.Indexes.CreateManyAsync([Ttl<PushRegistrationDoc>("expiresAt")], ct);
         await OpaqueRecords.Indexes.CreateManyAsync([Asc<OpaqueRecordDoc>("accountId")], ct);
         await Wraps.Indexes.CreateManyAsync([Asc<WrapDoc>("accountId"), Ttl<WrapDoc>("pendingExpiresAt")], ct);
         await SskWraps.Indexes.CreateManyAsync([Asc<SskWrapDoc>("owner")], ct);
+    }
+
+    /// <summary>How long a blob record outlives its <c>expireAt</c> before the TTL monitor removes it (audit 2). The
+    /// sweeper's minute pass deletes the file and then the record; were the TTL monitor first, the file would have no
+    /// record left to be found by and would wait for the hourly orphan scan. Expired records are never served.</summary>
+    public static readonly TimeSpan BlobRecordGrace = TimeSpan.FromHours(1);
+
+    /// <summary>The blobs' TTL index on <c>expireAt</c> with <see cref="BlobRecordGrace"/>; one of an earlier version
+    /// (no delay) is changed in place.</summary>
+    private async Task EnsureBlobTtlAsync(CancellationToken ct)
+    {
+        var model = new CreateIndexModel<BlobDoc>(Builders<BlobDoc>.IndexKeys.Ascending("expireAt"), new CreateIndexOptions { ExpireAfter = BlobRecordGrace });
+        try { await Blobs.Indexes.CreateOneAsync(model, cancellationToken: ct); }
+        catch (MongoCommandException e) when (e.Code is 85 or 86)
+        {
+            await Main.RunCommandAsync<BsonDocument>(new BsonDocument
+            {
+                { "collMod", Blobs.CollectionNamespace.CollectionName },
+                { "index", new BsonDocument { { "name", "expireAt_1" }, { "expireAfterSeconds", (long)BlobRecordGrace.TotalSeconds } } },
+            }, cancellationToken: ct);
+        }
     }
 
     /// <summary>A unique ascending index on <paramref name="field"/>; an older non-unique one of the same name is

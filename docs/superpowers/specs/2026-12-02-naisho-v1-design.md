@@ -178,13 +178,13 @@ Server → client:
 
 | Frame | Meaning |
 |---|---|
-| `{ t: "ok" }` | auth accepted; also carries `retention: { messagesDays, attachmentsDays }` |
+| `{ t: "ok" }` | auth accepted; also carries `retention: { messagesDays, attachmentsDays }` and `now` (the server's clock, integer ms since the epoch; audit 2, see additions spec C) |
 | `{ t: "msg", r, s, k, b, at }` | message `s` on route `r` |
 | `{ t: "ack", id, s }` / `{ t: "nack", id, e }` | publish result; `e ∈ { epoch-closed, too-large, rate-limited, bad-request }` |
 | `{ t: "revoked", w }` | SSK wrap `w` was deleted. A hint only: the client drops the sender's key and history only after `GET /ssk/{w}` answers `404` |
 | `{ t: "pong" }` | |
 
-Clients clamp the announced retention to 1–365 days. A pushed message whose `s` jumps past `cursor + 1` (with a cursor already set) makes the client fetch the gap over HTTP first; the pushed message is processed only if the route really holds it, so one inflated seq cannot skip messages. A login answer naming this device pending never deletes local data; the old database goes only when a new device link completes (audit L1).
+Clients clamp the announced retention to 1–365 days. A pushed message whose `s` jumps past `cursor + 1` (also on a group route without a cursor yet, such as a new epoch's, where the cursor counts as 0; not on the account's signal route, whose wipe signal must work after the account is gone: audit 2) makes the client fetch the gap over HTTP first; the pushed message is processed only if the route really holds it, so one inflated seq cannot skip messages. A login answer naming this device pending never deletes local data; the old database goes only when a new device link completes (audit L1).
 
 HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b, x? }` → `{ s }` (`409 epoch-closed`, `413 too-large`, `400 bad-request` for `x < 60` or a non-integer `x`). Messages past their `expireAt` are no longer served, even before the TTL monitor removes them. Routes may be used with a full or a `pending-device` session.
 
@@ -334,7 +334,7 @@ The server sees two posts to a random route and two SSK wrap uploads; nothing na
 
 ## 12. Retention (brief §4.8)
 
-Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: route messages and blob records carry `expireAt = createdAt + min(x, retention)` with a TTL index on it (+ a sweeper deleting expired blob records and files without a record); route heads keep a TTL on `updatedAt` with the message retention (`collMod`). Lowering a value moves every `expireAt` later than `createdAt + new retention` back to that (so older content goes at once) and the sweeper purges the blobs; raising one leaves stored content with the expiry it had (reason: the server cannot tell an `x` from the old retention, and keeping content longer than its sender expected is the worse error). Expired content is not served even before the TTL monitor (once a minute) removes it. Clients learn the values at login (`ok` frame, `GET /api/v1/instance` → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`) and purge local messages and cached files past them on start and every hour.
+Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: route messages and blob records carry `expireAt = createdAt + min(x, retention)` with a TTL index on it (for blobs with an hour's delay, as a backstop: a sweeper deletes the file and then the record of every expired blob each minute, so ciphertext does not outlive its expiry by more than a minute (audit 2), and every hour also files without a record); route heads keep a TTL on `updatedAt` with the message retention (`collMod`). Lowering a value moves every `expireAt` later than `createdAt + new retention` back to that (so older content goes at once) and the sweeper purges the blobs; raising one leaves stored content with the expiry it had (reason: the server cannot tell an `x` from the old retention, and keeping content longer than its sender expected is the worse error). Expired content is not served even before the TTL monitor (once a minute) removes it. Clients learn the values at login (`ok` frame, `GET /api/v1/instance` → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`) and purge local messages and cached files past them on start and every hour.
 
 ---
 

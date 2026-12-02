@@ -142,10 +142,13 @@ public static class Frames
         return buffer.WrittenSpan.ToArray();
     }
 
-    public static byte[] Ok(int messagesDays, int attachmentsDays) => Build((ref MessagePackWriter w) =>
+    /// <summary><c>now</c>: the server's time (ms since the epoch), so a client whose clock was set back still lets its
+    /// disappearing messages go (audit 2).</summary>
+    public static byte[] Ok(int messagesDays, int attachmentsDays, long now) => Build((ref MessagePackWriter w) =>
     {
-        w.WriteMapHeader(2);
+        w.WriteMapHeader(3);
         w.Write("t"); w.Write("ok");
+        w.Write("now"); w.Write(now);
         w.Write("retention");
         w.WriteMapHeader(2);
         w.Write("messagesDays"); w.Write(messagesDays);

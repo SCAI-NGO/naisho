@@ -549,6 +549,23 @@ describe('L1: a hostile server cannot destroy local data', () => {
     const next = await b.n.sendText(chat, 'the next one');
     await until(async () => (await a.n.messages(aChat)).find((x) => x.id === next.id), 'alice still gets it');
   });
+
+  it('does not let an inflated seq skip messages on a fresh epoch route either (audit 2)', async () => {
+    const { server, b, t, chat, aChat, a } = await pair();
+    const A = a.n as Any;
+    const B = b.n as Any;
+    // A new epoch: every member moves to a new route whose cursor starts at 0.
+    await B.run(async () => {
+      const g = B.directGroup(B.ctx, t.aId);
+      expect(await B.groupCommit(B.ctx, g, () => B.ctx.mls.selfUpdate(g.groupId), [])).toBe(true);
+    });
+    const r = b64url(B.directGroup(B.ctx, t.aId).route);
+    await until(() => b64url(A.directGroup(A.ctx, t.bId).route) === r, 'alice follows the commit');
+    for (const sock of server.sockets) if (sock.routes.has(r)) sock.deliver({ t: 'msg', r: fromB64url(r), s: 1000, k: 'app', b: randomBytes(600), at: Date.now() });
+    await sleep(300);
+    const next = await b.n.sendText(chat, 'the first one of the epoch');
+    await until(async () => (await a.n.messages(aChat)).find((x) => x.id === next.id), 'alice still gets it');
+  });
 });
 
 describe('L2: no keys left in memory after logout', () => {

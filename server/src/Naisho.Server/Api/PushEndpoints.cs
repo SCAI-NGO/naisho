@@ -61,7 +61,10 @@ public static class PushEndpoints
             if (B64.Exact(text, PushService.KeyLength) is not { } token) return Err.Bad();
             if (!tokens.Any(t => t.AsSpan().SequenceEqual(token))) tokens.Add(token);
         }
-        if (tokens.Count > 0 && limiter.Allow("push-wake", http.Session().Id, PushService.MaxTokensPerMinute, TimeSpan.FromMinutes(1), tokens.Count))
+        // Per session and per account (audit 2): more sessions do not buy an account more of the shared send queue.
+        if (tokens.Count > 0
+            && limiter.Allow("push-wake", http.Session().Id, PushService.MaxTokensPerMinute, TimeSpan.FromMinutes(1), tokens.Count)
+            && limiter.Allow("push-wake-account", http.Session().AccountId, PushService.MaxTokensPerMinute * 2, TimeSpan.FromMinutes(1), tokens.Count))
             push.Wake(tokens);
         return Results.NoContent();
     }

@@ -13,17 +13,22 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { AppProvider } from './core/app';
-import { isPwa } from './pwa/client';
+import { isFramed, isPwa } from './pwa/client';
 import { PwaRuntime } from './pwa/PwaRuntime';
 
 // Screenshots and demos only: the mock build can open a given screen (?screen=/chat/x). Ignored otherwise.
 const initialPath = import.meta.env.VITE_NAISHO_MOCK === '1' ? (new URLSearchParams(location.search).get('screen') ?? '/') : '/';
 
+// Never inside another page (audit 2): nothing starts, nothing is read from storage.
 createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <AppProvider>
-      <App initialPath={initialPath} />
-      {isPwa && <PwaRuntime />}
-    </AppProvider>
-  </StrictMode>,
+  isFramed() ? (
+    <p className="p-6 text-bone">Naisho does not run inside another page. Open it on its own.</p>
+  ) : (
+    <StrictMode>
+      <AppProvider>
+        <App initialPath={initialPath} />
+        {isPwa && <PwaRuntime />}
+      </AppProvider>
+    </StrictMode>
+  ),
 );
