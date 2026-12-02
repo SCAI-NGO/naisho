@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 
 namespace Naisho.Server.Http;
@@ -26,8 +26,27 @@ public static class Hardening
 
     public static RouteHandlerBuilder WithSmallBody(this RouteHandlerBuilder builder) => builder.WithBodyLimit(SmallBody);
 
-    public static RouteHandlerBuilder WithBodyLimit(this RouteHandlerBuilder builder, long bytes) =>
-        builder.WithMetadata(new RequestSizeLimitAttribute(bytes));
+    /// <summary>The default for endpoints that declare nothing.</summary>
+    public const long DefaultBodyLimit = 64 * 1024;
+
+    public static RouteHandlerBuilder WithBodyLimit(this RouteHandlerBuilder builder, long bytes) => builder.WithMetadata(new BodyLimit(bytes));
+
+    /// <summary>Enforces each endpoint's body limit (<see cref="BodyLimit"/>, else <see cref="DefaultBodyLimit"/>):
+    /// a declared length over it is refused at once with 413, and the body stream stops at the limit whatever the
+    /// headers say. Kestrel's own limit is set to match, so both agree; the check here also holds on servers
+    /// without that feature (the test server).</summary>
+    public static IApplicationBuilder UseBodyLimits(this IApplicationBuilder app) => app.Use((context, next) =>
+    {
+        var limit = context.GetEndpoint()?.Metadata.GetMetadata<BodyLimit>()?.Bytes ?? DefaultBodyLimit;
+        if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } feature) feature.MaxRequestBodySize = limit;
+        if (context.Request.ContentLength > limit)
+        {
+            context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            return Task.CompletedTask;
+        }
+        context.Request.Body = new LimitedStream(context.Request.Body, limit);
+        return next(context);
+    });
 
     /// <summary>Security headers on every response, before anything else can write one.</summary>
     public static IApplicationBuilder UseSecurityHeaders(this IApplicationBuilder app) => app.Use((context, next) =>
@@ -76,4 +95,38 @@ public static class Hardening
             // The client went away; nobody is left to answer.
         }
     });
+}
+
+public sealed record BodyLimit(long Bytes);
+
+/// <summary>A request body that fails as too large once more than <c>limit</c> bytes were read.</summary>
+public sealed class LimitedStream(Stream inner, long limit) : Stream
+{
+    private long read;
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => read; set => throw new NotSupportedException(); }
+
+    public override int Read(byte[] buffer, int offset, int count) => Count(inner.Read(buffer, offset, count));
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        Count(await inner.ReadAsync(buffer, cancellationToken));
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    private int Count(int n)
+    {
+        read += n;
+        if (read > limit) throw new BadHttpRequestException("Request body too large.", StatusCodes.Status413PayloadTooLarge);
+        return n;
+    }
+
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }

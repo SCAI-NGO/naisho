@@ -32,8 +32,8 @@ builder.Services.AddOptions<NaishoOptions>().Bind(builder.Configuration.GetSecti
 builder.WebHost.ConfigureKestrel(k =>
 {
     k.AddServerHeader = false;
-    // The default for endpoints that declare nothing; larger bodies are allowed per endpoint.
-    k.Limits.MaxRequestBodySize = 64 * 1024;
+    // The default for endpoints that declare nothing; larger bodies are allowed per endpoint (UseBodyLimits).
+    k.Limits.MaxRequestBodySize = Hardening.DefaultBodyLimit;
     k.Limits.MaxRequestHeadersTotalSize = 16 * 1024;
 });
 builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = false);
@@ -83,7 +83,9 @@ var app = builder.Build();
 
 app.UseQuietErrors();
 app.UseSecurityHeaders();
+app.UseRouting();
 app.UseCors();
+app.UseBodyLimits();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
 
 app.MapGet("/healthz", () => Results.Text("ok"));
