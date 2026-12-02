@@ -110,8 +110,21 @@ public sealed class RegistrationTests(NaishoFactory factory) : IClassFixture<Nai
         var admin = await api.RegisterAdminAsync();
         var name = "Taken-" + Guid.NewGuid().ToString("N")[..8];
         await api.RegisterAsync(await api.InviteAsync(admin), name);
-        var response = await StartAsync(await api.InviteAsync(admin), name.ToUpperInvariant());
-        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var invite = await api.InviteAsync(admin);
+        // Audit L1: the start does not say whether a name is taken; the finish refuses it and the invite stays usable.
+        using var client = api.Client();
+        var requests = TestApi.RegistrationRequests("pw");
+        var start = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = invite, loginName = name.ToUpperInvariant(), registrationRequests = requests.Requests }));
+        Assert.Equal(HttpStatusCode.OK, start.StatusCode);
+        var started = await TestApi.Json(start);
+        var finish = await client.PostAsync("/api/v1/register/finish", TestApi.Body(new
+        {
+            registrationId = (string)started["registrationId"]!, registrationRecords = TestApi.RegistrationRecords(requests, started["registrationResponses"]!),
+            devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(112)),
+        }));
+        Assert.Equal(HttpStatusCode.Conflict, finish.StatusCode);
+        Assert.Equal("login-name-taken", (string)(await TestApi.Json(finish))["error"]!);
+        await api.RegisterAsync(invite);
     }
 
     [Fact]

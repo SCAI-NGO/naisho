@@ -96,7 +96,7 @@ Cipher suite: identical to `@serenity-kit/opaque` 1.x default (Ristretto255 OPRF
 
 1. `POST /api/v1/register/start` `{ code, loginName, registrationRequests: [slot0, slot1] }` — `code` is an invite code or the setup token. Slot 0 is the password, slot 1 a random password the client discards (C3). Validates the code (not consumed yet), creates a pending registration (10 min TTL) with a fresh `accountId`. → `{ registrationId, accountId, registrationResponses: [r0, r1] }`.
 2. Client: `finishRegistration` on both → `registrationRecords`, and slot 0's `exportKey`. Generates MK, deviceSecret, device auth key, identity key, SSK; computes the MK wrap.
-3. `POST /api/v1/register/finish` `{ registrationId, registrationRecords: [rec0, rec1], devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), both OPAQUE records, device, session. → `{ accountId, deviceId, session, isAdmin }`.
+3. `POST /api/v1/register/finish` `{ registrationId, registrationRecords: [rec0, rec1], devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), both OPAQUE records, device, session. → `{ accountId, deviceId, session, isAdmin }`. A login name that is taken is refused only here, `409 login-name-taken` (the code is not consumed; the client starts again with another name). Audit L1: `register/start` does not tell, so a code is not a cheap probe for which names exist.
 
 Login names are normalised to Unicode NFC and lower-cased (invariant culture) before hashing; 1–64 characters, no control characters, not trimmed by the server.
 

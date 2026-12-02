@@ -66,7 +66,8 @@ public static class AuthEndpoints
         if (invite is null && !isSetup) return Err.Forbidden("invalid-code");
         if (await db.Accounts.CountDocumentsAsync(FilterDefinition<AccountDoc>.Empty, cancellationToken: ct) >= settings.Current.MaxAccounts)
             return Err.Forbidden("instance-full");
-        if (await db.Accounts.Find(a => a.LoginHash == loginHash).AnyAsync(ct)) return Err.Conflict("login-name-taken");
+        // Whether the name is taken is not said here (audit L1: a cheap existence probe for anyone with a code); the
+        // unique index answers in register/finish, after a full OPAQUE registration.
 
         var accountId = Hashing.Random(IdLength);
         var responses = new string[2];
