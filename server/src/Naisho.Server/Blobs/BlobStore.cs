@@ -15,6 +15,19 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
     public const int IdLength = 32;
     public const int MaxChunkSize = 1 << 20;
     public const int MinChunkSize = 1 << 10;
+    /// <summary>Every blob is charged at least this much (audit M5): thousands of tiny blobs cost records, files
+    /// and index entries far beyond their bytes.</summary>
+    public const long MinCharge = 64 * 1024;
+    /// <summary>Blobs one account may hold at a time (audit M5).</summary>
+    public const int MaxBlobsPerAccount = 10_000;
+    /// <summary>How long the instance-wide usage, a sum over every blob, may be reused before it is summed again
+    /// (audit M5: not one full scan per upload). Reservations made meanwhile are added to it.</summary>
+    public static readonly TimeSpan InstanceUsageMaxAge = TimeSpan.FromMinutes(1);
+
+    private long instanceUsage;
+    private DateTimeOffset instanceUsageAt = DateTimeOffset.MinValue;
+
+    public static long Charge(long size) => Math.Max(size, MinCharge);
 
     // One process serves an instance; reservations are checked and made under this lock, so two uploads cannot
     // both fit into the last free bytes.
@@ -33,7 +46,7 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
     private async Task<long> SumAsync(FilterDefinition<BlobDoc> filter, CancellationToken ct)
     {
         var result = await db.Blobs.Aggregate().Match(filter)
-            .Group(new BsonDocument { { "_id", BsonNull.Value }, { "total", new BsonDocument("$sum", "$size") } })
+            .Group(new BsonDocument { { "_id", BsonNull.Value }, { "total", new BsonDocument("$sum", new BsonDocument("$ifNull", new BsonArray { "$charged", "$size" })) } })
             .FirstOrDefaultAsync(ct);
         return result is null ? 0 : result["total"].ToInt64();
     }
@@ -53,18 +66,29 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
         await reserve.WaitAsync(ct);
         try
         {
-            if (await UsageAsync(owner, ct) + size > await QuotaAsync(owner, ct)) return (null, "quota");
-            if (await SumAsync(Builders<BlobDoc>.Filter.Empty, ct) + size > s.InstanceCapBytes) return (null, "instance-full");
+            var charged = Charge(size);
+            // Both sums run over the owner index, bounded by the per-account blob limit.
+            if (await db.Blobs.CountDocumentsAsync(b => b.Owner == owner, cancellationToken: ct) >= MaxBlobsPerAccount) return (null, "quota");
+            if (await UsageAsync(owner, ct) + charged > await QuotaAsync(owner, ct)) return (null, "quota");
+            var now = time.GetUtcNow();
+            if (now - instanceUsageAt > InstanceUsageMaxAge)
+            {
+                instanceUsage = await SumAsync(Builders<BlobDoc>.Filter.Empty, ct);
+                instanceUsageAt = now;
+            }
+            if (instanceUsage + charged > s.InstanceCapBytes) return (null, "instance-full");
             var blob = new BlobDoc
             {
                 Id = Hashing.Random(IdLength),
                 Owner = owner,
                 Size = size,
+                Charged = charged,
                 ChunkSize = chunkSize,
                 ChunkCount = checked((int)((size + chunkSize - 1) / chunkSize)),
                 CreatedAt = time.GetUtcNow().UtcDateTime,
             };
             await db.Blobs.InsertOneAsync(blob, cancellationToken: ct);
+            instanceUsage += charged;
             return (blob.Id, null);
         }
         finally { reserve.Release(); }

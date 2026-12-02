@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Options;
 using MongoDB.Driver;
 using Naisho.Server.Data;
 using Naisho.Server.Push;
@@ -8,8 +10,10 @@ namespace Naisho.Server.Routes;
 
 /// <summary>Mailboxes (spec §5): a route id is the capability to read and post. The database links no route to an
 /// account.</summary>
-public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider time)
+public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider time, IOptions<NaishoOptions> options)
 {
+    // Message bytes per account and UTC day (audit M5), in memory only: (day number, bytes).
+    private readonly ConcurrentDictionary<string, (long Day, long Bytes)> posted = new();
     public static readonly string[] Kinds = ["app", "commit", "welcome", "signal"];
     public const int MaxBacklogPage = 500;
     /// <summary>The bodies one page of <see cref="ReadAsync"/> carries at most (audit M5); a page holds at least one
@@ -28,17 +32,43 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
     // route so the memory stays fixed and nothing here names a route.
     private readonly SemaphoreSlim[] stripes = [.. Enumerable.Range(0, 256).Select(_ => new SemaphoreSlim(1, 1))];
 
-    /// <summary>Stores a message and hands it to subscribers and push. Returns its sequence number, or an error code
-    /// (<c>epoch-closed</c>, <c>bad-request</c>, <c>too-large</c>).</summary>
-    public async Task<(long Seq, string? Error)> PublishAsync(byte[] route, string kind, byte[] body, CancellationToken ct)
+    /// <summary>Stores a message posted by <paramref name="accountId"/> and hands it to subscribers and push. Returns
+    /// its sequence number, or an error code (<c>epoch-closed</c>, <c>bad-request</c>, <c>too-large</c>,
+    /// <c>rate-limited</c>).</summary>
+    public async Task<(long Seq, string? Error)> PublishAsync(byte[] accountId, byte[] route, string kind, byte[] body, CancellationToken ct)
     {
         if (route.Length != Frames.RouteLength || !IsKind(kind) || body.Length == 0) return (0, "bad-request");
         if (body.Length > Frames.MaxBody) return (0, "too-large");
+        if (!Charge(accountId, body.Length)) return (0, "rate-limited");
 
         var stripe = stripes[(route[0] | route[1] << 8) % stripes.Length];
         await stripe.WaitAsync(ct);
         try { return await PublishLockedAsync(route, kind, body, ct); }
         finally { stripe.Release(); }
+    }
+
+    /// <summary>Counts <paramref name="bytes"/> against the account's daily allowance; false when it is spent.</summary>
+    private bool Charge(byte[] accountId, long bytes)
+    {
+        var day = time.GetUtcNow().ToUnixTimeSeconds() / 86_400;
+        var limit = options.Value.Limits.MessageBytesPerDay;
+        var allowed = true;
+        posted.AddOrUpdate(Convert.ToHexString(accountId), _ => (day, bytes <= limit ? bytes : 0), (_, old) =>
+        {
+            var used = old.Day == day ? old.Bytes : 0;
+            allowed = used + bytes <= limit;
+            return (day, allowed ? used + bytes : used);
+        });
+        if (bytes > limit) return false;
+        // Accounts that posted nothing today are dropped now and then; the map stays the size of the active ones.
+        if (posted.Count > 10_000)
+        {
+            foreach (var (key, value) in posted)
+            {
+                if (value.Day != day) posted.TryRemove(key, out _);
+            }
+        }
+        return allowed;
     }
 
     /// <summary>The first sequence number of a new head: time-based (Unix milliseconds × 1000), so a head that expired

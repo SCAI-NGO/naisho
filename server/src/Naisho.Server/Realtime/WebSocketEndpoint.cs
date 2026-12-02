@@ -139,7 +139,7 @@ public static class WebSocketEndpoint
                             connection.Send(Frames.Nack(frame.RequestId, "rate-limited"));
                             break;
                         }
-                        var (seq, error) = await store.PublishAsync(frame.Route, frame.Kind, frame.Body, ct);
+                        var (seq, error) = await store.PublishAsync(connection.AccountId, frame.Route, frame.Kind, frame.Body, ct);
                         connection.Send(error is null ? Frames.Ack(frame.RequestId, seq) : Frames.Nack(frame.RequestId, error));
                         break;
                     default:

@@ -60,8 +60,10 @@ something open, and the places where it deviates. Each wants either a line in th
    after DNS (no SSRF into the server's network). Only one wake-up per device per minute, `TTL: 86400`, empty body.
 4. **Blob files** are named by the hex form of the blob id: `{DataPath}/blobs/{first two hex chars}/{hex id}`
    (base64url would put `-`/`_` and mixed case into file names).
-5. **Quota usage is the sum of the account's blob records**, not a counter, so a record removed by the retention
-   TTL frees its bytes at once. Reservations are serialised inside the process: one server process per instance.
+5. **Quota usage is the sum of the account's blob records** (over the owner index, bounded by 10 000 blobs per
+   account; each blob charged at least 64 KiB), not a counter, so a record removed by the retention TTL frees its
+   bytes at once. The instance-wide sum is taken at most once a minute, reservations added meanwhile. Reservations
+   are serialised inside the process: one server process per instance.
 6. **An account may hold at most 64 active devices** (approve refuses more).
 7. **The admin cannot disable or delete its own account** through the admin endpoints (it would lock the instance
    out); its own Jericho is still available.

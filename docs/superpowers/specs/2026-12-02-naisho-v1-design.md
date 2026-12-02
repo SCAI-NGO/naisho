@@ -300,7 +300,9 @@ Delivery state: *sent* = server ack; *delivered* = first `delivered` from anothe
 
 ### 10.2 Quota
 
-Byte-based per uploader account, charged with the padded size at `POST /blobs`. Admin sets default per-user quota, instance cap, max file size. `GET /api/v1/account` returns `{ usageBytes, quotaBytes }`.
+Byte-based per uploader account, charged with the padded size at `POST /blobs`, but at least 64 KiB per blob; an account holds at most 10 000 blobs at a time (`403 quota`). Admin sets default per-user quota, instance cap, max file size. `GET /api/v1/account` returns `{ usageBytes, quotaBytes }`.
+
+**Message volume** (audit M5): an account may post at most `Naisho__Limits__MessageBytesPerDay` bytes of message bodies per UTC day over all its sessions (default 512 MiB; counted in memory) on top of 600 posts per minute per session; beyond it, `429 rate-limited` (`nack rate-limited` on the socket).
 
 ---
 

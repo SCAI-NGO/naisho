@@ -112,6 +112,25 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
         Assert.Single(after);
     }
 
+    /// <summary>Audit M5: an account posts a bounded number of message bytes per day, over all its sessions.</summary>
+    [Fact]
+    public async Task Message_bytes_per_account_and_day_are_capped()
+    {
+        await using var limited = new NaishoFactory();
+        limited.Settings["Naisho:Limits:MessageBytesPerDay"] = (1 << 20).ToString();
+        await limited.InitializeAsync();
+        var lapi = new TestApi(limited);
+        var (_, user) = await lapi.AdminAndUserAsync();
+        using var client = lapi.Client(user.Session);
+        var route = TestApi.Random(32);
+        for (var i = 0; i < 4; i++) Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "app", TestApi.Random(256 * 1024))).StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await PostAsync(client, route, "app", [1])).StatusCode);
+        // The socket counts against the same allowance.
+        await using var ws = await WsClient.AuthenticatedAsync(limited, user.Session);
+        await ws.PublishAsync(1, route, "app", [1]);
+        Assert.Equal("rate-limited", (await ws.ReceiveAsync())["e"]);
+    }
+
     /// <summary>Audit M5: one page of a route carries at most 8 MiB of bodies, and never none.</summary>
     [Fact]
     public async Task A_page_is_bounded_by_bytes()

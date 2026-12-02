@@ -39,12 +39,13 @@ public static class RouteEndpoints
         if (body.B.Length * 3L / 4 > Frames.MaxBody) return Err.TooLarge();
         if (B64.Decode(body.B, 1, Frames.MaxBody) is not { } bytes) return Err.Bad();
         if (!limiter.Allow("publish", http.Session().Id, PublishLimitPerMinute, TimeSpan.FromMinutes(1))) return Err.RateLimited();
-        var (seq, error) = await store.PublishAsync(r, body.K!, bytes, ct);
+        var (seq, error) = await store.PublishAsync(http.Session().AccountId, r, body.K!, bytes, ct);
         return error switch
         {
             null => Results.Ok(new PostMessageResponse(seq)),
             "epoch-closed" => Err.Conflict("epoch-closed"),
             "too-large" => Err.TooLarge(),
+            "rate-limited" => Err.RateLimited(),
             _ => Err.Bad(error),
         };
     }

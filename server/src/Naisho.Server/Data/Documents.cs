@@ -136,6 +136,8 @@ public sealed class BlobDoc
     [BsonId] public byte[] Id { get; set; } = [];
     public byte[] Owner { get; set; } = [];
     public long Size { get; set; }
+    /// <summary>What the quota counts: the size, but at least BlobStore.MinCharge.</summary>
+    public long Charged { get; set; }
     public int ChunkSize { get; set; }
     public int ChunkCount { get; set; }
     public List<int> Received { get; set; } = [];

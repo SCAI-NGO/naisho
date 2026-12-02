@@ -20,6 +20,8 @@ public sealed class NaishoOptions
 
     public RealtimeOptions Realtime { get; set; } = new();
 
+    public LimitsOptions Limits { get; set; } = new();
+
     public string EffectivePublicUrl => string.IsNullOrWhiteSpace(PublicUrl) ? "http://localhost:8080" : PublicUrl.TrimEnd('/');
 }
 
@@ -64,6 +66,12 @@ public sealed class RealtimeOptions
 {
     /// <summary>How often an open WebSocket re-checks (and slides) its session; it closes when the session is gone.</summary>
     public int SessionCheckSeconds { get; set; } = 60;
+}
+
+public sealed class LimitsOptions
+{
+    /// <summary>Message bytes one account may post per UTC day, over all its sessions (audit M5). Counted in memory.</summary>
+    public long MessageBytesPerDay { get; set; } = 512L << 20;
 }
 
 public sealed class CorsOptions

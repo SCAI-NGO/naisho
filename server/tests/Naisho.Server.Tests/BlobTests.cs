@@ -29,7 +29,8 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         using var client = api.Client(user.Session);
         var data = TestApi.Random(2500);
         var blobId = await CreateAsync(client, data.Length);
-        Assert.Equal(2500, await UsageAsync(client));
+        // A small blob is charged the minimum (audit M5).
+        Assert.Equal(BlobStore.MinCharge, await UsageAsync(client));
 
         // Chunks 0 and 2 arrive, then the connection drops.
         Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync($"/api/v1/blobs/{blobId}/chunks/0", new ByteArrayContent(data[..1024]))).StatusCode);
@@ -43,7 +44,7 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync($"/api/v1/blobs/{blobId}/chunks/1", new ByteArrayContent(data[1024..2048]))).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync($"/api/v1/blobs/{blobId}/chunks/0", new ByteArrayContent(data[..1024]))).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync($"/api/v1/blobs/{blobId}/complete", null)).StatusCode);
-        Assert.Equal(2500, await UsageAsync(client));
+        Assert.Equal(BlobStore.MinCharge, await UsageAsync(client));
         Assert.Equal(HttpStatusCode.Conflict, (await client.PutAsync($"/api/v1/blobs/{blobId}/chunks/0", new ByteArrayContent(data[..1024]))).StatusCode);
 
         // Anyone with a session and the id downloads it.
@@ -83,17 +84,36 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
     {
         var (admin, user) = await api.AdminAndUserAsync();
         using var adminClient = api.Client(admin.Session);
-        var patch = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/admin/accounts/{user.AccountId}") { Content = TestApi.Body(new { quotaBytes = 5000 }) };
+        var patch = new HttpRequestMessage(HttpMethod.Patch, $"/api/v1/admin/accounts/{user.AccountId}") { Content = TestApi.Body(new { quotaBytes = 300_000 }) };
         Assert.Equal(HttpStatusCode.NoContent, (await adminClient.SendAsync(patch)).StatusCode);
         using var client = api.Client(user.Session);
-        await CreateAsync(client, 3000);
-        var over = await client.PostAsync("/api/v1/blobs", TestApi.Body(new { size = 2001, chunkSize = 1024 }));
+        await CreateAsync(client, 200_000);
+        var over = await client.PostAsync("/api/v1/blobs", TestApi.Body(new { size = 100_001, chunkSize = 1024 }));
         Assert.Equal(HttpStatusCode.Forbidden, over.StatusCode);
         Assert.Equal("quota", (string)(await TestApi.Json(over))["error"]!);
-        await CreateAsync(client, 2000);
+        await CreateAsync(client, 100_000);
         var account = await TestApi.Json(await client.GetAsync("/api/v1/account"));
-        Assert.Equal(5000, (long)account["usageBytes"]!);
-        Assert.Equal(5000, (long)account["quotaBytes"]!);
+        Assert.Equal(300_000, (long)account["usageBytes"]!);
+        Assert.Equal(300_000, (long)account["quotaBytes"]!);
+    }
+
+    /// <summary>Audit M5: tiny blobs are charged the minimum, and an account holds a bounded number of blobs.</summary>
+    [Fact]
+    public async Task Tiny_blobs_cost_the_minimum_and_their_number_is_capped()
+    {
+        var (_, user) = await api.AdminAndUserAsync();
+        using var client = api.Client(user.Session);
+        await CreateAsync(client, 10);
+        Assert.Equal(BlobStore.MinCharge, await UsageAsync(client));
+        var owner = Server.B64.Exact(user.AccountId, 16)!;
+        await factory.Db.Blobs.InsertManyAsync(Enumerable.Range(0, BlobStore.MaxBlobsPerAccount - 1).Select(_ => new Data.BlobDoc
+        {
+            Id = TestApi.Random(32), Owner = owner, Size = 1, Charged = 0, ChunkSize = 1024, ChunkCount = 1, CreatedAt = DateTime.UtcNow,
+        }));
+        var refused = await client.PostAsync("/api/v1/blobs", TestApi.Body(new { size = 10, chunkSize = 1024 }));
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.Equal("quota", (string)(await TestApi.Json(refused))["error"]!);
+        await factory.Db.Blobs.DeleteManyAsync(b => b.Owner == owner);
     }
 
     [Fact]
@@ -106,12 +126,12 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         using var client = api.Client(admin.Session);
         var put = await client.PutAsync("/api/v1/admin/settings", TestApi.Body(new
         {
-            messageRetentionDays = 30, attachmentRetentionDays = 30, defaultQuotaBytes = 1_000_000, instanceCapBytes = 5000,
-            maxFileBytes = 4000, maxAccounts = 500, maxGroupMembers = 64,
+            messageRetentionDays = 30, attachmentRetentionDays = 30, defaultQuotaBytes = 1_000_000, instanceCapBytes = 200_000,
+            maxFileBytes = 150_000, maxAccounts = 500, maxGroupMembers = 64,
         }));
         Assert.Equal(HttpStatusCode.OK, put.StatusCode);
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await client.PostAsync("/api/v1/blobs", TestApi.Body(new { size = 4001, chunkSize = 1024 }))).StatusCode);
-        await CreateAsync(client, 4000);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await client.PostAsync("/api/v1/blobs", TestApi.Body(new { size = 150_001, chunkSize = 1024 }))).StatusCode);
+        await CreateAsync(client, 150_000);
         var full = await client.PostAsync("/api/v1/blobs", TestApi.Body(new { size = 1001, chunkSize = 1024 }));
         Assert.Equal(HttpStatusCode.Forbidden, full.StatusCode);
         Assert.Equal("instance-full", (string)(await TestApi.Json(full))["error"]!);
