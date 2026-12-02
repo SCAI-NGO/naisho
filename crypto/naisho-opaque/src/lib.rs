@@ -21,8 +21,8 @@ use opaque_ke::errors::InternalError;
 use opaque_ke::ksf::Ksf;
 use opaque_ke::rand::rngs::OsRng;
 use opaque_ke::{
-    CredentialFinalization, CredentialRequest, Identifiers, RegistrationRequest, RegistrationUpload,
-    ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
+    CredentialFinalization, CredentialRequest, Identifiers, RegistrationRequest,
+    RegistrationUpload, ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
 };
 use zeroize::Zeroize;
 
@@ -157,7 +157,8 @@ pub fn login_start(
 
 /// `finishServerLogin`: the session key when the client proved the password, `Error::Failed` otherwise.
 pub fn login_finish(state: &[u8], finish: &str) -> Result<Vec<u8>> {
-    let state = ServerLogin::<DefaultCipherSuite>::deserialize(state).map_err(|_| Error::Invalid)?;
+    let state =
+        ServerLogin::<DefaultCipherSuite>::deserialize(state).map_err(|_| Error::Invalid)?;
     let finish = CredentialFinalization::<DefaultCipherSuite>::deserialize(&decode(finish)?)
         .map_err(|_| Error::Invalid)?;
     let params = ServerLoginParameters {
@@ -187,7 +188,10 @@ pub mod client {
     pub fn registration_start(password: &[u8]) -> Result<(Vec<u8>, String)> {
         let r = ClientRegistration::<DefaultCipherSuite>::start(&mut OsRng, password)
             .map_err(|_| Error::Invalid)?;
-        Ok((r.state.serialize().to_vec(), BASE64.encode(r.message.serialize())))
+        Ok((
+            r.state.serialize().to_vec(),
+            BASE64.encode(r.message.serialize()),
+        ))
     }
 
     /// Returns the registration record and the export key.
@@ -211,11 +215,18 @@ pub mod client {
     pub fn login_start(password: &[u8]) -> Result<(Vec<u8>, String)> {
         let r = ClientLogin::<DefaultCipherSuite>::start(&mut OsRng, password)
             .map_err(|_| Error::Invalid)?;
-        Ok((r.state.serialize().to_vec(), BASE64.encode(r.message.serialize())))
+        Ok((
+            r.state.serialize().to_vec(),
+            BASE64.encode(r.message.serialize()),
+        ))
     }
 
     /// Returns the finish request and the export key, or `Error::Failed` for a wrong password or a dummy record.
-    pub fn login_finish(state: &[u8], password: &[u8], response: &str) -> Result<(String, Vec<u8>)> {
+    pub fn login_finish(
+        state: &[u8],
+        password: &[u8],
+        response: &str,
+    ) -> Result<(String, Vec<u8>)> {
         let state =
             ClientLogin::<DefaultCipherSuite>::deserialize(state).map_err(|_| Error::Invalid)?;
         let response = CredentialResponse::<DefaultCipherSuite>::deserialize(&decode(response)?)
@@ -420,7 +431,12 @@ mod client_ffi {
         request_out: *mut *mut u8,
         request_len: *mut usize,
     ) -> i32 {
-        let nulls = [state_out.is_null(), state_len.is_null(), request_out.is_null(), request_len.is_null()];
+        let nulls = [
+            state_out.is_null(),
+            state_len.is_null(),
+            request_out.is_null(),
+            request_len.is_null(),
+        ];
         guard(&nulls, || {
             let (state, request) = client::registration_start(input(password, password_len)?)?;
             output(state, state_out, state_len);
@@ -444,7 +460,12 @@ mod client_ffi {
         export_out: *mut *mut u8,
         export_len: *mut usize,
     ) -> i32 {
-        let nulls = [record_out.is_null(), record_len.is_null(), export_out.is_null(), export_len.is_null()];
+        let nulls = [
+            record_out.is_null(),
+            record_len.is_null(),
+            export_out.is_null(),
+            export_len.is_null(),
+        ];
         guard(&nulls, || {
             let (record, export) = client::registration_finish(
                 input(state, state_len)?,
@@ -468,7 +489,12 @@ mod client_ffi {
         request_out: *mut *mut u8,
         request_len: *mut usize,
     ) -> i32 {
-        let nulls = [state_out.is_null(), state_len.is_null(), request_out.is_null(), request_len.is_null()];
+        let nulls = [
+            state_out.is_null(),
+            state_len.is_null(),
+            request_out.is_null(),
+            request_len.is_null(),
+        ];
         guard(&nulls, || {
             let (state, request) = client::login_start(input(password, password_len)?)?;
             output(state, state_out, state_len);
@@ -492,7 +518,12 @@ mod client_ffi {
         export_out: *mut *mut u8,
         export_len: *mut usize,
     ) -> i32 {
-        let nulls = [finish_out.is_null(), finish_len.is_null(), export_out.is_null(), export_len.is_null()];
+        let nulls = [
+            finish_out.is_null(),
+            finish_len.is_null(),
+            export_out.is_null(),
+            export_len.is_null(),
+        ];
         guard(&nulls, || {
             let (finish, export) = client::login_finish(
                 input(state, state_len)?,
@@ -542,8 +573,14 @@ mod tests {
     #[test]
     fn malformed_input_is_invalid() {
         let setup = server_setup_new();
-        assert_eq!(registration_response(&setup, b"u", "!!").unwrap_err(), Error::Invalid);
-        assert_eq!(registration_response(&[1, 2, 3], b"u", "AAAA").unwrap_err(), Error::Invalid);
+        assert_eq!(
+            registration_response(&setup, b"u", "!!").unwrap_err(),
+            Error::Invalid
+        );
+        assert_eq!(
+            registration_response(&[1, 2, 3], b"u", "AAAA").unwrap_err(),
+            Error::Invalid
+        );
         assert!(!record_check("AAAA"));
         assert_eq!(login_finish(&[0; 10], "AAAA").unwrap_err(), Error::Invalid);
     }
@@ -556,7 +593,10 @@ mod tests {
             assert_eq!(naisho_server_setup_new(&mut ptr, &mut len), NAISHO_OK);
             assert!(len > 0);
             naisho_free(ptr, len);
-            assert_eq!(naisho_server_setup_new(std::ptr::null_mut(), &mut len), NAISHO_INVALID);
+            assert_eq!(
+                naisho_server_setup_new(std::ptr::null_mut(), &mut len),
+                NAISHO_INVALID
+            );
             assert_eq!(naisho_record_check(std::ptr::null(), 5), NAISHO_INVALID);
         }
     }

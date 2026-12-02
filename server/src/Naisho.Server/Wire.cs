@@ -15,7 +15,7 @@ public static class B64
     public static byte[]? Decode(string? text, int min, int max)
     {
         if (text is null || text.Length == 0 && min > 0) return null;
-        if (text.Length > (max + 2) / 3 * 4) return null;
+        if (text.Length > ((long)max + 2) / 3 * 4) return null;
         foreach (var c in text)
         {
             if (c is not ((>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-' or '_')) return null;
