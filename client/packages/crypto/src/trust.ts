@@ -7,7 +7,7 @@ import { open, seal } from './aead.js';
 import { type Bytes, compare, concat, equal, utf8 } from './bytes.js';
 import { decodeCode, encodeCode } from './codes.js';
 import type { IdentityKeys } from './credential.js';
-import { hkdf } from './kdf.js';
+import { hkdf, sha256 } from './kdf.js';
 import { na } from './sodium.js';
 
 export interface TrustCode {
@@ -52,7 +52,21 @@ export async function trustKeysFrom(trustSecret: Bytes): Promise<TrustKeys> {
   return { trustSecret, route: await hkdf(trustSecret, 'naisho/v1/trust-route'), key: await hkdf(trustSecret, 'naisho/v1/trust-key') };
 }
 
-export type TrustMessage = { type: 'confirm'; displayName: string; deviceList?: Bytes; sskSalt?: Bytes } | { type: 'revoke' };
+export type TrustMessage = { type: 'confirm'; displayName: string; deviceList?: Bytes; sskSalt?: Bytes; kc?: Bytes } | { type: 'revoke' };
+
+const codeBytes = (c: TrustCode): Bytes => concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId, c.poolSecret);
+
+/** Hash of both trust codes (sorted), i.e. everything each side saw, ephemeral keys included. */
+export async function trustTranscript(mine: TrustCode, theirs: TrustCode): Promise<Bytes> {
+  const a = codeBytes(mine);
+  const b = codeBytes(theirs);
+  return sha256(concat(utf8('naisho/v1/trust-transcript'), compare(a, b) <= 0 ? concat(a, b) : concat(b, a)));
+}
+
+/** Key confirmation sent in `confirm`: proves the same trust secret and the same transcript on both sides. */
+export function keyConfirmation(trustSecret: Bytes, transcript: Bytes): Promise<Bytes> {
+  return hkdf(trustSecret, 'naisho/v1/trust-confirm', transcript);
+}
 
 /** Encrypted under the trust key and signed with the sender's identity key; bound to the route. */
 export function sealTrustMessage(keys: TrustKeys, identity: IdentityKeys, msg: TrustMessage): Bytes {
@@ -71,6 +85,7 @@ export function openTrustMessage(keys: TrustKeys, body: Bytes): { from: Bytes; m
       const out: TrustMessage = { type: 'confirm', displayName: msg.displayName.slice(0, 200) };
       if (msg.deviceList instanceof Uint8Array && msg.deviceList.length <= 8192) out.deviceList = msg.deviceList;
       if (msg.sskSalt instanceof Uint8Array && msg.sskSalt.length === 32) out.sskSalt = msg.sskSalt;
+      if (msg.kc instanceof Uint8Array && msg.kc.length === 32) out.kc = msg.kc;
       return { from: o.from, msg: out };
     }
     if (msg.type === 'revoke') return { from: o.from, msg };

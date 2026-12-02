@@ -307,3 +307,34 @@ describe('M2: device link codes cannot be ground', () => {
     await expect(waiting).rejects.toThrow('link-commit-mismatch');
   });
 });
+
+describe('M3: trust is settled before anything is shared', () => {
+  it('uploads no SSK wrap before the other side confirmed', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const ta = await a.n.startTrustExchange();
+    const tb = await b.n.startTrustExchange();
+    await ta.acceptTheirCode(tb.myCode.text);
+    void ta.confirm(); // bob never confirms
+    await sleep(500);
+    expect(server.ssk.size).toBe(0);
+    expect((await a.n.contacts())[0]!.state).toBe('pending');
+  });
+
+  it('detects differing transcripts (swapped ephemeral keys) through key confirmation', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const ta = await a.n.startTrustExchange();
+    const tb = await b.n.startTrustExchange();
+    const ra = await ta.acceptTheirCode(tb.myCode.text);
+    await tb.acceptTheirCode(ta.myCode.text);
+    // Bob's view of the exchange differs from alice's (as after a swapped ephemeral key in transit).
+    (b.n as Any).ctx.contacts.get(hex((a.n as Any).ctx.account.identity.pk)).transcript = randomBytes(32);
+    const results = await Promise.allSettled([ta.confirm(), tb.confirm()]);
+    expect(results.map((r) => r.status)).toEqual(['rejected', 'rejected']);
+    expect((await a.n.contacts()).find((x) => x.id === ra.contactId)!.state).toBe('pending');
+    expect(server.ssk.size).toBe(0);
+  });
+});

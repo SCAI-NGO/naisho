@@ -40,7 +40,7 @@ import { safetyCode } from './safety.js';
 import { na, randomBytes, ready, wipe } from './sodium.js';
 import { openStored, sealStored, sskWrapId, unwrapSsk, wrapSsk } from './ssk.js';
 import { type StoredMessage, Store } from './store.js';
-import { type TrustCode, type TrustKeys, decodeTrustCode, deriveTrust, encodeTrustCode, openTrustMessage, sealTrustMessage, trustKeysFrom } from './trust.js';
+import { type TrustCode, type TrustKeys, decodeTrustCode, deriveTrust, encodeTrustCode, keyConfirmation, openTrustMessage, sealTrustMessage, trustKeysFrom, trustTranscript } from './trust.js';
 import { rewrapOuter, unwrapMk, wrapMk } from './wrap.js';
 import { PublishError, RouteSocket, type WebSocketCtor } from './ws.js';
 
@@ -82,6 +82,8 @@ interface DeviceState {
 
 interface ContactRec extends SyncedContact {
   safetyCode: string;
+  transcript?: Bytes; // while pending: hash of both trust codes as this device saw them (key confirmation)
+  wrapPending?: boolean; // trusted, but our SSK wrap upload has not gone through yet
   myConfirmed?: boolean;
   theirConfirmed?: boolean;
 }
@@ -149,7 +151,7 @@ interface Ctx {
   proposals: Map<string, Proposal>;
   delivered: Map<string, Set<string>>;
   deliveredTimer?: ReturnType<typeof setTimeout>;
-  trustWaiters: Map<string, () => void>;
+  trustWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void }>;
   closed: boolean;
 }
 
@@ -493,6 +495,7 @@ class NaishoClient implements Naisho {
       this.watch(c, (await this.trustKeysOf(c, ct)).route, { type: 'trust', cid: ct.id });
     }
     await Promise.all([...c.contacts.values()].filter((x) => x.state === 'trusted').map((x) => this.loadSsks(c, x)));
+    for (const ct of c.contacts.values()) if (ct.state === 'trusted' && ct.wrapPending) await this.putWrapFor(c, ct);
     for (const g of c.groups.values()) if (!g.awaitingTrust && !g.compromised) this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
 
     await this.run(async () => {
@@ -1191,6 +1194,7 @@ class NaishoClient implements Naisho {
             trustedAt: 0,
             trustCursor: 0,
             safetyCode: code,
+            transcript: await trustTranscript(mine, theirs),
           };
           c.contacts.set(id, ct);
           c.trustKeys.set(id, keys);
@@ -1203,15 +1207,16 @@ class NaishoClient implements Naisho {
       async confirm(displayNameForThem?: string) {
         if (cancelled || !contactId) fail('no-code-yet');
         const id = contactId!;
-        const done = new Promise<void>((resolve) => c.trustWaiters.set(id, resolve));
+        const done = new Promise<void>((resolve, reject) => c.trustWaiters.set(id, { resolve, reject }));
         await self.run(async () => {
           const ct = c.contacts.get(id) ?? fail('unknown-contact');
+          if (!ct!.transcript) fail('no-code-yet');
           const keys = await self.trustKeysOf(c, ct!);
-          const { wrapId, wrap } = await wrapSsk(ct!.trustSecret, c.account.identity.pk, c.account.ssk, ownSalt(c.account));
-          await self.api.putSsk(wrapId, wrap);
+          // No SSK wrap yet: it is stored only once both sides confirmed (finishTrust).
           if (displayNameForThem?.trim()) ct!.displayName = displayNameForThem.trim().slice(0, 200);
           const sskSalt = ownSalt(c.account);
-          await self.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'confirm', displayName: c.account.displayName, deviceList: c.account.deviceList, sskSalt: sskSalt.length ? sskSalt : undefined }));
+          const kc = await keyConfirmation(ct!.trustSecret, ct!.transcript!);
+          await self.publish(c, keys.route, 'signal', sealTrustMessage(keys, c.account.identity, { type: 'confirm', displayName: c.account.displayName, deviceList: c.account.deviceList, sskSalt: sskSalt.length ? sskSalt : undefined, kc }));
           await self.save(c);
         });
         await done;
@@ -1230,6 +1235,13 @@ class NaishoClient implements Naisho {
     const fromMe = equal(r.from, c.account.identity.pk);
     if (!fromMe && !equal(r.from, ct.identityKey)) return;
     if (r.msg.type === 'confirm') {
+      // Key confirmation over both trust codes as each side saw them: a man in the middle who swapped the ephemeral
+      // keys (and so knows both trust secrets) cannot make this match without the identity keys' signatures.
+      if (ct.state === 'pending' && (!ct.transcript || !r.msg.kc || !equal(r.msg.kc, await keyConfirmation(ct.trustSecret, ct.transcript)))) {
+        c.trustWaiters.get(ct.id)?.reject(new NaishoError('trust-mismatch'));
+        c.trustWaiters.delete(ct.id);
+        return;
+      }
       if (fromMe) ct.myConfirmed = true;
       else {
         ct.theirConfirmed = true;
@@ -1249,15 +1261,28 @@ class NaishoClient implements Naisho {
     if (l && (!cur || l.version > cur.version)) ct.deviceList = raw.slice();
   }
 
+  /** Stores our SSK wrap for a contact (current generation); retried at the next session start if it fails. */
+  private async putWrapFor(c: Ctx, ct: ContactRec): Promise<void> {
+    const { wrapId, wrap } = await wrapSsk(ct.trustSecret, c.account.identity.pk, c.account.ssk, ownSalt(c.account));
+    try {
+      await this.api.putSsk(wrapId, wrap);
+      ct.wrapPending = undefined;
+    } catch {
+      ct.wrapPending = true;
+    }
+  }
+
   private async finishTrust(c: Ctx, ct: ContactRec): Promise<void> {
     ct.state = 'trusted';
     ct.trustedAt = Date.now();
+    ct.transcript = undefined;
+    await this.putWrapFor(c, ct);
     await this.loadSsk(c, ct).catch(() => undefined);
     this.recheckAwaiting(c);
     await this.save(c);
     await this.selfSync(c, { contact: this.syncedContact(ct) });
     this.emit({ type: 'contacts-changed' });
-    c.trustWaiters.get(ct.id)?.();
+    c.trustWaiters.get(ct.id)?.resolve();
     c.trustWaiters.delete(ct.id);
     // One side creates the 1:1 chat right away, so both find it without a race.
     if (compare(c.account.identity.pk, ct.identityKey) < 0) {
