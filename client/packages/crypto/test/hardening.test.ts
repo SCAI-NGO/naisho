@@ -554,3 +554,31 @@ describe('L1: a hostile server cannot destroy local data', () => {
     await until(async () => (await a.n.messages(aChat)).find((x) => x.id === next.id), 'alice still gets it');
   });
 });
+
+describe('L2: no keys left in memory after logout', () => {
+  it('wipes the identity key, SSKs, signal key and per-contact secrets', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    const b = await registered(server, 'bob');
+    const t = await trust(a, b);
+    const chat = await b.n.openDirectChat(t.aId);
+    const m = await b.n.sendText(chat, 'x');
+    await until(async () => (await a.n.messages(`d:${t.bId}`)).find((x) => x.id === m.id && x.text === 'x'), 'alice reads');
+    const ctx = (a.n as Any).ctx;
+    const keys: Uint8Array[] = [ctx.mk, ctx.account.identity.sk, ctx.account.ssk, ctx.account.signalKey, ctx.account.poolSecret, ...[...ctx.contacts.values()].flatMap((x: Any) => [x.trustSecret, x.poolSecret]), ...ctx.ssks.values(), ...[...ctx.trustKeys.values()].map((k: Any) => k.key)];
+    expect(keys.length).toBeGreaterThan(7);
+    expect(keys.every((k) => k.some((x) => x !== 0))).toBe(true);
+    await a.n.logout();
+    expect(keys.filter((k) => k.some((x) => x !== 0))).toHaveLength(0);
+  });
+
+  it('wipes the export key of a pending link on logout', async () => {
+    const server = new FakeServer();
+    await registered(server, 'alice');
+    const a2 = device(server);
+    await a2.n.login('login-alice', 'pw-alice');
+    const exportKey = (a2.n as Any).pendingLink.exportKey as Uint8Array;
+    await a2.n.logout();
+    expect(exportKey.every((x) => x === 0)).toBe(true);
+  });
+});

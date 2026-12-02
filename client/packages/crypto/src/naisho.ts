@@ -345,6 +345,7 @@ class NaishoClient implements Naisho {
     if (hit!.slot === 1) {
       // Duress (spec §8): the server's Jericho, then the local wipe. No wipe signal here: without a session the
       // server would refuse it, and an extra request would make this login look different from a normal one.
+      wipe(hit!.exportKey);
       await this.api.loginFinish({ loginId: start.loginId, slot: 1, finishLoginRequest: hit!.finishLoginRequest }).catch(() => undefined);
       await this.wipeLocal();
       return { kind: 'fresh' };
@@ -391,6 +392,10 @@ class NaishoClient implements Naisho {
   }
 
   async logout(): Promise<void> {
+    if (this.pendingLink) {
+      wipe(this.pendingLink.exportKey);
+      this.pendingLink = undefined;
+    }
     const c = this.ctx;
     if (!c) return;
     await this.api.logout().catch(() => undefined);
@@ -405,6 +410,15 @@ class NaishoClient implements Naisho {
     c.store.close();
     wipe(c.mk);
     c.mls.free();
+    // Every key this session held in memory (audit L2). JavaScript may have copies we cannot reach (strings,
+    // engine internals), but none of ours stays readable.
+    const a = c.account;
+    for (const k of [a.identity.sk, a.ssk, ...a.sskKeys, a.signalKey, a.poolSecret]) wipe(k);
+    for (const ct of c.contacts.values()) for (const k of [ct.trustSecret, ct.poolSecret]) wipe(k);
+    for (const k of c.ssks.values()) wipe(k);
+    for (const k of c.trustKeys.values()) for (const x of [k.trustSecret, k.key]) wipe(x);
+    c.ssks.clear();
+    c.trustKeys.clear();
     if (this.ctx === c) this.ctx = undefined;
     this.api.token = undefined;
   }
