@@ -148,12 +148,8 @@ describe('crypto core against the real server', () => {
 
   afterAll(async () => {
     for (const p of [ada, bob, carol, bob2]) await p?.n?.logout().catch(() => undefined);
+    await mongo?.close();
     await server?.stop();
-    if (mongo) {
-      await mongo.db(server.database).dropDatabase();
-      await mongo.db(server.keysDatabase).dropDatabase();
-      await mongo.close();
-    }
   });
 
   it('makes the admin with the setup code from stdout, who invites two people', async () => {

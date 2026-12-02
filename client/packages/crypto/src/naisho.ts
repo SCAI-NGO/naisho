@@ -1346,6 +1346,7 @@ class NaishoClient implements Naisho {
       const id = newId();
       const at = Date.now();
       const rec = (await this.storeMessage(c, chatId, id, at, 'self', 'sending', content))!;
+      this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
       const payload: Payload = content.text !== undefined ? { v: 1, id, at, type: 'text', text: content.text } : { v: 1, id, at, type: 'attachment', attachment: content.attachment! };
       try {
         await this.groupSend(c, g, payload);

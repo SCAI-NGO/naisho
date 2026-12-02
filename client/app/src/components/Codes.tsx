@@ -58,7 +58,7 @@ export function CodeShare({ code, label }: { code: ShareCode; label: string }) {
           </Button>
           {left !== null && (
             <span className="font-mono text-xs text-bone-faint">
-              {left > 0 ? `valid for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : 'expired'}
+              {left <= 0 ? 'expired' : left >= 7200 ? `valid for ${Math.floor(left / 3600)} h` : `valid for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`}
             </span>
           )}
         </div>

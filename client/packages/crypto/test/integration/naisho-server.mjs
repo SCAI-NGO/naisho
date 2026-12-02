@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Starts the real Naisho server (the built Release dll) against a fresh pair of MongoDB databases and a temporary
-// data directory, and reads the setup code from its stdout. Used by the integration tests and, from the command
+// data directory, and reads the setup code from its stdout; `stop` drops both databases again. Used by the integration tests and, from the command
 // line, to run a throwaway instance for the browser check:
 //
 //   node test/integration/naisho-server.mjs [port] [extra CORS origin]
@@ -106,6 +106,11 @@ export async function startServer(options = {}) {
         if (child.exitCode === null) child.kill('SIGKILL');
       }
       rmSync(dataPath, { recursive: true, force: true });
+      const { MongoClient } = await import('mongodb');
+      const mongo = await MongoClient.connect(mongoUrl);
+      await mongo.db(database).dropDatabase();
+      await mongo.db(keysDatabase).dropDatabase();
+      await mongo.close();
     },
   };
 }

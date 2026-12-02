@@ -181,6 +181,22 @@ function AttachmentView({ message }: { message: ChatMessage }) {
 
   useEffect(() => () => void (viewing?.url.startsWith('blob:') && URL.revokeObjectURL(viewing.url)), [viewing]);
 
+  // The thumbnail is decrypted on demand and lives only as long as this view.
+  const [thumbnail, setThumbnail] = useState<string | undefined>(a.thumbnail);
+  useEffect(() => {
+    if (a.thumbnail || !a.hasThumbnail || a.expired) return;
+    let live = true;
+    let url: string | undefined;
+    naisho.openAttachment(message.id, undefined, 'thumbnail').then(
+      (t) => (live ? setThumbnail((url = t.url)) : URL.revokeObjectURL(t.url)),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [naisho, message.id, a.thumbnail, a.hasThumbnail, a.expired]);
+
   if (a.expired)
     return (
       <div className="mb-1 rounded-md border border-dashed border-sinew px-3 py-2 text-sm text-bone-faint">
@@ -208,7 +224,7 @@ function AttachmentView({ message }: { message: ChatMessage }) {
     <div className="mb-1">
       {a.isImage ? (
         <button type="button" onClick={open} className="block overflow-hidden rounded-md border border-sinew" aria-label={`Open image ${a.name}`}>
-          {a.thumbnail ? <img src={a.thumbnail} alt="" className="max-h-64 w-full object-cover" /> : <span className="block px-6 py-8 text-sm text-bone-dim">Image · {formatBytes(a.size)}</span>}
+          {thumbnail ? <img src={thumbnail} alt="" className="max-h-64 w-full object-cover" /> : <span className="block px-6 py-8 text-sm text-bone-dim">Image · {formatBytes(a.size)}</span>}
         </button>
       ) : (
         <button type="button" onClick={open} className="flex w-full items-center gap-3 rounded-md border border-sinew bg-oil/40 px-3 py-2.5 text-left">
@@ -261,12 +277,12 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
     }
   };
 
-  const upload = async (blob: Blob, name: string) => {
+  const upload = async (blob: Blob, name: string, thumbnail?: Blob) => {
     const { limits } = await naisho.instance();
     if (blob.size > limits.maxFileBytes) return onError(`Files can be at most ${formatBytes(limits.maxFileBytes)} on this instance.`);
     setProgress(0);
     try {
-      await naisho.sendFile(chat.id, blob, name, setProgress);
+      await naisho.sendFile(chat.id, blob, name, setProgress, thumbnail);
     } catch {
       onError('The file was not sent.');
     } finally {
@@ -282,7 +298,7 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
       // Never fall back to sending the original: it may carry location data.
       return onError('This image could not be prepared, so it was not sent.');
     }
-    await upload(prepared.image, imageName(file.name));
+    await upload(prepared.image, imageName(file.name), prepared.thumbnail);
   };
 
   const picked = (file: File | undefined) => {

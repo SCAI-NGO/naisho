@@ -21,8 +21,19 @@ const devWithoutCsp: Plugin = {
   transformIndexHtml: (html) => html.replace(/<meta\s+http-equiv="Content-Security-Policy"[\s\S]*?\/>/, ''),
 };
 
+// For a local end-to-end check only: `NAISHO_LOCAL_INSTANCE=http://localhost:8080 pnpm build` lets that one plain-HTTP
+// instance (and its ws: socket) through the CSP. Only localhost is accepted; release builds never set it.
+const localInstance = process.env.NAISHO_LOCAL_INSTANCE;
+if (localInstance && !/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(localInstance)) throw new Error('NAISHO_LOCAL_INSTANCE must be http://localhost:<port>');
+const cspLocalInstance: Plugin = {
+  name: 'naisho-csp-local-instance',
+  apply: 'build',
+  transformIndexHtml: (html) =>
+    localInstance ? html.replace("connect-src 'self' https: wss:", `connect-src 'self' https: wss: ${localInstance} ${localInstance.replace(/^http/, 'ws')}`) : html,
+};
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), devWithoutCsp],
+  plugins: [react(), tailwindcss(), devWithoutCsp, cspLocalInstance],
   resolve: {
     alias: [
       { find: /^@naisho\/crypto\/facade$/, replacement: here('../packages/crypto/src/facade.ts') },
