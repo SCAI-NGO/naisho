@@ -36,7 +36,9 @@ dotnet test --solution server/Naisho.slnx                              # NAISHO_
 pnpm -C crypto/naisho-mls build                                         # wasm-pack → client/packages/crypto/wasm
 pnpm install --frozen-lockfile
 pnpm -r test
+pnpm -C client/packages/crypto test:integration                         # real server + MongoDB, end to end
 pnpm -C client/app build
+node client/app/scripts/browser-check.mjs [screenshot dir]              # the built app in Chromium (needs playwright)
 ```
 
 ## Language and style
