@@ -53,7 +53,9 @@ export function Chat() {
   const [leaving, setLeaving] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
 
-  useEffect(() => bottom.current?.scrollIntoView?.({ block: 'end' }), [messages?.length]);
+  useEffect(() => {
+    bottom.current?.scrollIntoView?.({ block: 'end' });
+  }, [messages?.length]);
 
   const names = useMemo(() => new Map((contacts ?? []).map((c) => [c.id, c.displayName])), [contacts]);
   const resolveBlob = useCallback(async (ref: string) => (await naisho.openAttachment(ref)).url, [naisho]);

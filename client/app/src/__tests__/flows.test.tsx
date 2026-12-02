@@ -229,6 +229,18 @@ describe('groups and chats', () => {
     expect(document.querySelector('.katex')).not.toBeNull();
   });
 
+  it('survives browsers whose scrollIntoView returns a promise (Chromium)', async () => {
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = () => Promise.resolve() as unknown as void;
+    try {
+      const { unmount } = await readyAs('mara', '/chat/chat-ines');
+      await screen.findByText('See you at the usual place.');
+      expect(() => unmount()).not.toThrow();
+    } finally {
+      Element.prototype.scrollIntoView = original;
+    }
+  });
+
   it('sends a message and shows its delivery state', async () => {
     await readyAs('mara', '/chat/chat-ines');
     await screen.findByText('See you at the usual place.');

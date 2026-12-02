@@ -61,9 +61,18 @@ function BlobImage({ src, alt }: { src?: string; alt?: string }) {
   useEffect(() => {
     if (!ref || !resolve) return;
     let live = true;
-    resolve(ref).then((u) => live && setUrl(u), () => undefined);
+    let owned: string | null = null;
+    resolve(ref).then(
+      (u) => {
+        owned = u;
+        if (live) setUrl(u);
+        else if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+      },
+      () => undefined,
+    );
     return () => {
       live = false;
+      if (owned?.startsWith('blob:')) URL.revokeObjectURL(owned);
     };
   }, [ref, resolve]);
   if (url) return <img src={url} alt={alt ?? ''} className="md-image" />;
