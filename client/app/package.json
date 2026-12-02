@@ -29,7 +29,7 @@
     "hast-util-to-text": "^4.0.5",
     "highlight.js": "^11.12.0",
     "jsqr": "^1.4.0",
-    "katex": "~0.16.47",
+    "katex": "^0.19.1",
     "lowlight": "^3.3.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
@@ -60,6 +60,6 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
-    "vitest": "^3.2.7"
+    "vitest": "5.1.2"
   }
 }
