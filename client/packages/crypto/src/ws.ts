@@ -174,14 +174,15 @@ export class RouteSocket {
     });
   }
 
-  async publish(route: string, kind: string, body: Uint8Array): Promise<number> {
+  /** `x`: ask the server to delete the message after this many seconds (≥ 60; additions spec C). */
+  async publish(route: string, kind: string, body: Uint8Array, x?: number): Promise<number> {
     await this.whenOnline();
     // A socket that is closing but has not told us yet would swallow the frame.
     if (this.ws?.readyState !== 1) throw new PublishError('disconnected');
     const id = this.nextId++;
     return new Promise<number>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.send({ t: 'pub', id, r: fromB64url(route), k: kind, b: body });
+      this.send({ t: 'pub', id, r: fromB64url(route), k: kind, b: body, x });
     });
   }
 

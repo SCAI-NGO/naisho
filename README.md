@@ -23,6 +23,7 @@ Licence: [AGPL-3.0-or-later](LICENSE). Part of the Tidesson anti-Leviathan line.
 - **OPAQUE login:** the server never sees your password or anything equivalent to it.
 - **Jericho Option** (optional): a second password that, entered at login, **destroys** your account, on every device and on the server. No decoy, no undo.
 - **Everything expires:** messages and attachments are deleted after the admin's retention period, on the server and on the phones.
+- **Disappearing messages:** any member of a chat can set a timer (5 minutes to 1 week); new messages are then deleted on every device and on the server when it runs out. A device that is switched off deletes them when it next runs, and someone can still keep a copy, for example with a screenshot.
 
 ## Threat model
 

@@ -33,7 +33,17 @@ import type {
 import { type DeviceEntry, type DeviceList, listed, openDeviceList, signDeviceList } from './devicelist.js';
 import { hkdf } from './kdf.js';
 import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChannel, linkCommitment, linkKeys } from './link.js';
-import { type AttachmentRef, MAX_TEXT, MAX_THUMBNAIL, type Payload, type SyncedContact, decodePayload, encodePayload, sanitiseFileName } from './messages.js';
+import {
+  type AttachmentRef,
+  DISAPPEAR_OPTIONS,
+  MAX_TEXT,
+  MAX_THUMBNAIL,
+  type Payload,
+  type SyncedContact,
+  decodePayload,
+  encodePayload,
+  sanitiseFileName,
+} from './messages.js';
 import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
 import { opaqueLogin, opaqueReady, opaqueRegister } from './opaque.js';
 import { openPoolEntry, sealPoolEntry } from './pool.js';
@@ -72,6 +82,9 @@ const SECURE_KEYS = ['device-secret', 'device-auth-sk', 'device-auth-pk', 'devic
 const TRANSPORT_CHUNK = 1 << 20;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
+/** Disappearing messages (additions spec C): the purge runs this often while the app is open. */
+const EXPIRY_PURGE_MS = 60_000;
+const MAX_BLOB_TRASH = 1000;
 /** Invite and trust in one (additions spec B): a pending exchange lives at most as long as the longest invite. */
 const INVITE_TRUST_MAX_MS = 7 * DAY;
 const MAX_INVITE_TRUSTS = 50;
@@ -133,11 +146,15 @@ interface ChatMeta {
   // No preview text here: it is computed from the message (sealed under the sender's SSK) when listed, so a revoked
   // SSK takes the preview with it (audit M6).
   last?: { messageId: string; at: number; fromSelf: boolean };
+  /** Disappearing messages (additions spec C): the chat's timer in seconds, and the sender time of that setting. */
+  disappearAfter?: number;
+  disappearSetAt?: number;
 }
 
 interface MessageContent {
   text?: string;
   attachment?: AttachmentRef;
+  system?: { kind: 'timer'; seconds: number };
 }
 
 interface MessageRecord extends StoredMessage {
@@ -145,6 +162,14 @@ interface MessageRecord extends StoredMessage {
   gen?: number; // SSK generation the body is sealed under (absent: 0)
   state: ChatMessage['state'];
   body?: Bytes; // sealed under the sender's SSK; dropped when the sender revokes
+  expiresAt?: number; // disappearing: this device deletes it then (inside the sealed record)
+}
+
+/** A message that disappears (additions spec C); `blobs`: our own uploads, deleted on the server at the same time. */
+interface Expiring {
+  chatId: string;
+  at: number;
+  blobs?: string[];
 }
 
 /** The inviter's half of an invite with trust (additions spec B), kept in the local store until it is answered. */
@@ -201,6 +226,8 @@ interface Ctx {
   trustWaiters: Map<string, { resolve: () => void; reject: (e: Error) => void }>;
   inviteTrusts: InviteTrustRec[];
   inviteeTrust?: InviteeTrustRec;
+  expiring: Map<string, Expiring>; // message id -> when it goes
+  blobTrash: string[]; // own blobs whose deletion has to be retried
   closed: boolean;
 }
 
@@ -549,7 +576,17 @@ class NaishoClient implements Naisho {
       device,
       contacts: new Map((await store.get<ContactRec[]>('contacts'))?.map((x) => [x.id, x]) ?? []),
       groups: new Map((await store.get<GroupRec[]>('groups'))?.map((g) => [hex(g.groupId), g]) ?? []),
-      chats: new Map(((await store.get<[string, ChatMeta][]>('chats')) ?? []).map(([id, m]) => [id, { unread: m.unread, last: m.last?.messageId ? { messageId: m.last.messageId, at: m.last.at, fromSelf: m.last.fromSelf } : undefined }])),
+      chats: new Map(
+        ((await store.get<[string, ChatMeta][]>('chats')) ?? []).map(([id, m]) => [
+          id,
+          {
+            unread: m.unread,
+            last: m.last?.messageId ? { messageId: m.last.messageId, at: m.last.at, fromSelf: m.last.fromSelf } : undefined,
+            disappearAfter: validTimer(m.disappearAfter) ? m.disappearAfter || undefined : undefined,
+            disappearSetAt: Number.isSafeInteger(m.disappearSetAt) ? m.disappearSetAt : undefined,
+          },
+        ]),
+      ),
       trustKeys: new Map(),
       ssks: new Map(),
       theirWraps: new Map(),
@@ -564,8 +601,12 @@ class NaishoClient implements Naisho {
       trustWaiters: new Map(),
       inviteTrusts: (await store.get<InviteTrustRec[]>('invite-trusts')) ?? [],
       inviteeTrust: await store.get<InviteeTrustRec>('invitee-trust'),
+      expiring: new Map((await store.get<[string, Expiring][]>('expiring')) ?? []),
+      blobTrash: (await store.get<string[]>('blob-trash')) ?? [],
       closed: false,
     };
+    // A linked device brings the history: its disappearing messages keep their times.
+    if (initial) for (const m of initial.history) if (typeof m.expiresAt === 'number') c.expiring.set(m.id, { chatId: m.chatId, at: m.expiresAt });
     this.ctx = c;
     this.pendingLink = undefined;
 
@@ -614,8 +655,10 @@ class NaishoClient implements Naisho {
       await this.api.uploadKeyPackages(account.poolId, deviceId, entries.slice(0, -1), entries[entries.length - 1]!);
       await this.save(c);
       await this.purge(c);
+      await this.purgeExpiredIn(c);
     });
     c.timers.push(setInterval(() => void this.run(() => this.purge(c)).catch(() => undefined), 3_600_000));
+    c.timers.push(setInterval(() => void this.run(() => this.purgeExpiredIn(c)).catch(() => undefined), EXPIRY_PURGE_MS));
   }
 
   private cursorOf(c: Ctx, r: string): number {
@@ -660,11 +703,13 @@ class NaishoClient implements Naisho {
       chats: [...c.chats.entries()],
       'invite-trusts': c.inviteTrusts,
       'invitee-trust': c.inviteeTrust,
+      expiring: [...c.expiring.entries()],
+      'blob-trash': c.blobTrash,
     });
   }
 
-  private async publish(c: Ctx, route: Bytes, kind: string, body: Bytes): Promise<number> {
-    return c.socket.publish(b64url(route), kind, body);
+  private async publish(c: Ctx, route: Bytes, kind: string, body: Bytes, x?: number): Promise<number> {
+    return c.socket.publish(b64url(route), kind, body, x);
   }
 
   private async onRouteMessage(c: Ctx, r: string, s: number, k: string, b: Bytes): Promise<void> {
@@ -887,12 +932,13 @@ class NaishoClient implements Naisho {
     return true;
   }
 
-  private async groupSend(c: Ctx, g: GroupRec, payload: Payload): Promise<void> {
+  /** `x`: the server may delete the ciphertext after this many seconds (disappearing messages, additions spec C). */
+  private async groupSend(c: Ctx, g: GroupRec, payload: Payload, x?: number): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       if (!this.sendable(c, g)) fail('chat-not-sendable');
       const ct = c.mls.encrypt(g.groupId, encodePayload(payload));
       try {
-        await this.publish(c, g.route, 'app', ct);
+        await this.publish(c, g.route, 'app', ct, x);
         await this.save(c);
         return;
       } catch (e) {
@@ -1127,7 +1173,9 @@ class NaishoClient implements Naisho {
         if (await c.store.getMessage(payload.id)) return;
         const content: MessageContent = payload.type === 'text' ? { text: payload.text } : { attachment: { ...payload.attachment, name: sanitiseFileName(payload.attachment.name) } };
         const at = Math.min(payload.at, Date.now());
-        const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', content);
+        // A disappearing message goes at this device's receipt time plus its timer (additions spec C).
+        const expiresAt = payload.expiresAfter ? Date.now() + payload.expiresAfter * 1000 : undefined;
+        const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', content, expiresAt);
         if (!rec) return;
         const meta = c.chats.get(chatId) ?? { unread: 0 };
         if (!fromSelf) meta.unread++;
@@ -1135,6 +1183,23 @@ class NaishoClient implements Naisho {
         c.chats.set(chatId, meta);
         if (!fromSelf) this.queueDelivered(c, g, payload.id);
         this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
+        this.emit({ type: 'chats-changed' });
+        return;
+      }
+      case 'chat-settings': {
+        const chatId = this.chatIdOf(g);
+        if (!chatId) return;
+        if (await c.store.getMessage(payload.id)) return;
+        // The newest setting wins, by its sender's time (capped at now, so nobody can pin it with a future time);
+        // every device then ends up with the same timer whatever order concurrent changes arrived in.
+        const at = Math.min(payload.at, Date.now());
+        const meta = c.chats.get(chatId) ?? { unread: 0 };
+        if (at < (meta.disappearSetAt ?? 0)) return;
+        meta.disappearAfter = payload.disappearAfter || undefined;
+        meta.disappearSetAt = at;
+        c.chats.set(chatId, meta);
+        const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', { system: { kind: 'timer', seconds: payload.disappearAfter } });
+        if (rec) this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
         this.emit({ type: 'chats-changed' });
         return;
       }
@@ -1234,13 +1299,27 @@ class NaishoClient implements Naisho {
     }, 200);
   }
 
-  private async storeMessage(c: Ctx, chatId: string, id: string, at: number, sender: string, state: ChatMessage['state'], content: MessageContent): Promise<MessageRecord | null> {
+  private async storeMessage(
+    c: Ctx,
+    chatId: string,
+    id: string,
+    at: number,
+    sender: string,
+    state: ChatMessage['state'],
+    content: MessageContent,
+    expiresAt?: number,
+    ownBlobs?: string[],
+  ): Promise<MessageRecord | null> {
     const ct = sender === 'self' ? undefined : c.contacts.get(sender);
     const gen = ct ? contactGen(ct) : c.account.sskKeys.length - 1;
     const ssk = sender === 'self' ? c.account.ssk : await this.sskOf(c, sender, gen);
     if (!ssk) return null;
-    const rec: MessageRecord = { id, chatId, at, sender, gen, state, body: await sealStored(ssk, id, encode(content, { ignoreUndefined: true })) };
+    const rec: MessageRecord = { id, chatId, at, sender, gen, state, body: await sealStored(ssk, id, encode(content, { ignoreUndefined: true })), expiresAt };
     await c.store.putMessages([rec]);
+    if (expiresAt !== undefined) {
+      c.expiring.set(id, { chatId, at: expiresAt, blobs: ownBlobs?.length ? ownBlobs : undefined });
+      await this.save(c);
+    }
     return rec;
   }
 
@@ -1265,7 +1344,9 @@ class NaishoClient implements Naisho {
   private async toChatMessage(c: Ctx, rec: MessageRecord): Promise<ChatMessage> {
     const content = await this.contentOf(c, rec);
     const msg: ChatMessage = { id: rec.id, chatId: rec.chatId, senderId: rec.sender, at: rec.at, state: rec.state };
+    if (rec.expiresAt !== undefined) msg.expiresAt = rec.expiresAt;
     if (!content) return { ...msg, unreadable: true };
+    if (content.system?.kind === 'timer') msg.system = { kind: 'timer', seconds: content.system.seconds, by: rec.sender };
     if (content.text !== undefined) msg.text = content.text;
     if (content.attachment) {
       const a = content.attachment;
@@ -1744,6 +1825,7 @@ class NaishoClient implements Naisho {
         lastMessage: meta.last && { preview: await this.previewOf(c, meta.last.messageId), at: meta.last.at, fromSelf: meta.last.fromSelf },
         unread: meta.unread,
         compromised: g2.compromised || undefined,
+        disappearAfter: meta.disappearAfter || undefined,
       });
     }
     return [...out.values()].sort((a, b) => (b.lastMessage?.at ?? 0) - (a.lastMessage?.at ?? 0));
@@ -1918,22 +2000,30 @@ class NaishoClient implements Naisho {
     const c = this.c;
     const recs = (await c.store.listMessages(chatId, before ?? Infinity, Math.min(Math.max(limit, 1), 500))) as MessageRecord[];
     const out: ChatMessage[] = [];
-    for (const r of recs) out.push(await this.toChatMessage(c, r));
+    const now = Date.now();
+    // Disappeared but not purged yet (the purge runs every minute): never shown.
+    for (const r of recs) if (r.expiresAt === undefined || r.expiresAt > now) out.push(await this.toChatMessage(c, r));
     return out.reverse();
   }
 
-  private async sendContent(chatId: string, content: MessageContent): Promise<ChatMessage> {
+  /** `expiresAfter`: the chat's timer when the send started (the blobs were uploaded with it already). */
+  private async sendContent(chatId: string, content: MessageContent, expiresAfter = this.timerOf(this.c, chatId)): Promise<ChatMessage> {
     const c = this.c;
     return this.run(async () => {
       const g = this.groupOfChat(c, chatId);
       if (!this.sendable(c, g)) fail('chat-not-sendable');
       const id = newId();
       const at = Date.now();
-      const rec = (await this.storeMessage(c, chatId, id, at, 'self', 'sending', content))!;
+      // The sender's copy goes at its send time plus the timer; its uploads go on the server at the same time.
+      const a = content.attachment;
+      const blobs = a ? [a.blobId, ...(a.thumbnail ? [a.thumbnail.blobId] : [])] : undefined;
+      const rec = (await this.storeMessage(c, chatId, id, at, 'self', 'sending', content, expiresAfter ? at + expiresAfter * 1000 : undefined, blobs))!;
       this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
-      const payload: Payload = content.text !== undefined ? { v: 1, id, at, type: 'text', text: content.text } : { v: 1, id, at, type: 'attachment', attachment: content.attachment! };
+      const x = expiresAfter || undefined;
+      const payload: Payload =
+        content.text !== undefined ? { v: 1, id, at, type: 'text', text: content.text, expiresAfter: x } : { v: 1, id, at, type: 'attachment', attachment: content.attachment!, expiresAfter: x };
       try {
-        await this.groupSend(c, g, payload);
+        await this.groupSend(c, g, payload, x);
         rec.state = 'sent';
       } catch {
         rec.state = 'failed';
@@ -1955,9 +2045,9 @@ class NaishoClient implements Naisho {
     return this.sendContent(chatId, { text: markdown });
   }
 
-  private async uploadBlob(c: Ctx, source: AsyncIterable<Bytes>, size: number, onProgress?: (f: number) => void): Promise<{ blobId: string; key: Bytes; sha256: Bytes }> {
+  private async uploadBlob(c: Ctx, source: AsyncIterable<Bytes>, size: number, onProgress?: (f: number) => void, x?: number): Promise<{ blobId: string; key: Bytes; sha256: Bytes }> {
     const enc = encryptBlob(source, size);
-    const { blobId } = await this.api.createBlob(enc.size, TRANSPORT_CHUNK);
+    const { blobId } = await this.api.createBlob(enc.size, TRANSPORT_CHUNK, x);
     let n = 0;
     let sent = 0;
     for await (const piece of rechunk(enc.chunks, TRANSPORT_CHUNK)) {
@@ -1983,9 +2073,11 @@ class NaishoClient implements Naisho {
     const c = this.c;
     const g = this.groupOfChat(c, chatId);
     if (!this.sendable(c, g)) fail('chat-not-sendable');
-    const main = await this.uploadBlob(c, streamOf(file), file.size, onProgress);
+    const timer = this.timerOf(c, chatId);
+    const x = timer || undefined;
     if (thumbnail && thumbnail.size > MAX_THUMBNAIL) fail('thumbnail-too-large');
-    const thumb = thumbnail ? await this.uploadBlob(c, streamOf(thumbnail), thumbnail.size) : undefined;
+    const main = await this.uploadBlob(c, streamOf(file), file.size, onProgress, x);
+    const thumb = thumbnail ? await this.uploadBlob(c, streamOf(thumbnail), thumbnail.size, undefined, x) : undefined;
     const attachment: AttachmentRef = {
       blobId: main.blobId,
       key: main.key,
@@ -1995,7 +2087,69 @@ class NaishoClient implements Naisho {
       sha256: main.sha256,
       thumbnail: thumb && { blobId: thumb.blobId, key: thumb.key, size: thumbnail!.size },
     };
-    return this.sendContent(chatId, { attachment });
+    return this.sendContent(chatId, { attachment }, timer);
+  }
+
+  private timerOf(c: Ctx, chatId: string): number {
+    return c.chats.get(chatId)?.disappearAfter ?? 0;
+  }
+
+  async setDisappearing(chatId: string, seconds: number): Promise<void> {
+    const c = this.c;
+    if (!(DISAPPEAR_OPTIONS as readonly number[]).includes(seconds)) fail('bad-timer');
+    await this.run(async () => {
+      const g = this.groupOfChat(c, chatId);
+      if (!this.sendable(c, g)) fail('chat-not-sendable');
+      const id = newId();
+      const at = Math.max(Date.now(), (c.chats.get(chatId)?.disappearSetAt ?? 0) + 1);
+      await this.groupSend(c, g, { v: 1, id, at, type: 'chat-settings', disappearAfter: seconds });
+      const meta = c.chats.get(chatId) ?? { unread: 0 };
+      meta.disappearAfter = seconds || undefined;
+      meta.disappearSetAt = at;
+      c.chats.set(chatId, meta);
+      const rec = await this.storeMessage(c, chatId, id, at, 'self', 'sent', { system: { kind: 'timer', seconds } });
+      await this.save(c);
+      if (rec) this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
+      this.emit({ type: 'chats-changed' });
+    });
+  }
+
+  async purgeExpired(): Promise<void> {
+    const c = this.c;
+    await this.run(() => this.purgeExpiredIn(c));
+  }
+
+  /**
+   * Disappearing messages (additions spec C): deletes every message whose time has come, tells the app (which drops
+   * any decrypted copy, thumbnails included), and deletes our own uploads of them on the server.
+   */
+  private async purgeExpiredIn(c: Ctx): Promise<void> {
+    if (c.closed) return;
+    const now = Date.now();
+    const due = [...c.expiring.entries()].filter(([, e]) => e.at <= now);
+    if (!due.length && !c.blobTrash.length) return;
+    if (due.length) {
+      await c.store.deleteMessages(due.map(([id]) => id));
+      const byChat = new Map<string, string[]>();
+      for (const [id, e] of due) {
+        c.expiring.delete(id);
+        byChat.set(e.chatId, [...(byChat.get(e.chatId) ?? []), id]);
+        if (e.blobs) c.blobTrash.push(...e.blobs);
+        const meta = c.chats.get(e.chatId);
+        if (meta?.last?.messageId === id) meta.last = undefined;
+      }
+      for (const [chatId, messageIds] of byChat) this.emit({ type: 'messages-removed', chatId, messageIds });
+      this.emit({ type: 'chats-changed' });
+    }
+    // Own uploads: gone on the server too (it would delete them at `x` anyway). Retried at the next purge.
+    const left: string[] = [];
+    for (const blobId of c.blobTrash.splice(0)) {
+      await this.api.deleteBlob(blobId).catch((e) => {
+        if (!(e instanceof ApiError && e.status === 404)) left.push(blobId);
+      });
+    }
+    c.blobTrash = left.slice(-MAX_BLOB_TRASH);
+    await this.save(c);
   }
 
   async openAttachment(messageId: string, onProgress?: (fraction: number) => void, variant: 'full' | 'thumbnail' = 'full'): Promise<{ url: string; name: string; mime: string }> {
@@ -2061,7 +2215,7 @@ class NaishoClient implements Naisho {
         meta.last = undefined;
         changed = true;
       }
-      if (!meta.last && !meta.unread) c.chats.delete(id);
+      if (!meta.last && !meta.unread && !meta.disappearAfter) c.chats.delete(id);
     }
     if (changed) {
       await this.save(c);
@@ -2632,6 +2786,8 @@ class NaishoClient implements Naisho {
 // ---- small helpers ----
 
 const voteKey = (trustSecret: Bytes): Promise<Bytes> => hkdf(trustSecret, 'naisho/v1/vote-key');
+
+const validTimer = (x: unknown): x is number | undefined => x === undefined || x === 0 || (Number.isSafeInteger(x) && (x as number) >= 60 && (x as number) <= 365 * 86_400);
 
 const EMPTY = new Uint8Array(0);
 

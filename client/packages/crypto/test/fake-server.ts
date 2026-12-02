@@ -44,6 +44,7 @@ interface RouteMsg {
   k: string;
   b: Uint8Array;
   at: number;
+  x?: number; // requested expiry in seconds (additions spec C)
 }
 
 class HttpError extends Error {
@@ -85,7 +86,7 @@ export class FakeServer {
   /** Lengths of every login/finish body (they must all be the same). */
   readonly loginFinishSizes: number[] = [];
   readonly ssk = new Map<string, { owner: string; wrap: string }>();
-  readonly blobs = new Map<string, { owner: string; size: number; chunkSize: number; chunks: Map<number, Uint8Array>; complete: boolean }>();
+  readonly blobs = new Map<string, { owner: string; size: number; chunkSize: number; chunks: Map<number, Uint8Array>; complete: boolean; x?: number }>();
   readonly sockets = new Set<FakeSocket>();
   /** The next publish of this kind is stored, but its ack is lost with the connection. */
   dropNextAck: string | undefined;
@@ -336,7 +337,7 @@ export class FakeServer {
 
       case 'POST /routes/:': {
         this.session(token, 'any');
-        return { s: this.post(arg(1), body.k as string, fromB64url(body.b as string)) };
+        return { s: this.post(arg(1), body.k as string, fromB64url(body.b as string), body.x) };
       }
 
       case 'PUT /pools/:': {
@@ -441,11 +442,12 @@ export class FakeServer {
         const s = this.session(token);
         const a = this.accounts.get(s.accountId)!;
         const size = body.size as number;
+        if (body.x !== undefined && (!Number.isSafeInteger(body.x) || (body.x as number) < 60)) throw new HttpError(400, 'bad-request');
         if (size > this.settings.maxFileBytes * 1.2) throw new HttpError(413, 'too-large');
         if (a.usageBytes + size > a.quotaBytes) throw new HttpError(413, 'quota');
         a.usageBytes += size;
         const blobId = b64url(randomBytes(16));
-        this.blobs.set(blobId, { owner: s.accountId, size, chunkSize: body.chunkSize as number, chunks: new Map(), complete: false });
+        this.blobs.set(blobId, { owner: s.accountId, size, chunkSize: body.chunkSize as number, chunks: new Map(), complete: false, x: body.x as number | undefined });
         return { blobId };
       }
 
@@ -561,14 +563,15 @@ export class FakeServer {
   }
 
   /** Stores a message on a route; throws `epoch-closed` after the route's commit. Returns the seq. */
-  post(route: string, k: string, b: Uint8Array): number {
+  post(route: string, k: string, b: Uint8Array, x?: unknown): number {
     if (!['app', 'commit', 'welcome', 'signal'].includes(k)) throw new HttpError(400, 'bad-request');
+    if (x !== undefined && (!Number.isSafeInteger(x) || (x as number) < 60)) throw new HttpError(400, 'bad-request');
     if (b.length > 256 * 1024 + 1024) throw new HttpError(413, 'too-large');
     const r = this.routes.get(route) ?? { msgs: [], committed: false, seq: 0 };
     this.routes.set(route, r);
     if ((k === 'app' || k === 'commit') && r.committed) throw new HttpError(409, 'epoch-closed');
     if (k === 'commit') r.committed = true;
-    const m = { s: ++r.seq, k, b: b.slice(), at: Date.now() };
+    const m: RouteMsg = { s: ++r.seq, k, b: b.slice(), at: Date.now(), x: x as number | undefined };
     r.msgs.push(m);
     for (const sock of this.sockets) if (sock.routes.has(route)) sock.deliver({ t: 'msg', r: fromB64url(route), s: m.s, k, b: m.b, at: m.at });
     return m.s;
@@ -599,7 +602,7 @@ export class FakeServer {
         break;
       case 'pub':
         try {
-          const seq = this.post(b64url(f.r as Uint8Array), f.k as string, f.b as Uint8Array);
+          const seq = this.post(b64url(f.r as Uint8Array), f.k as string, f.b as Uint8Array, f.x);
           if (this.dropNextAck === f.k) {
             // Malicious or unlucky: stored, but the connection dies before the ack.
             this.dropNextAck = undefined;

@@ -9,6 +9,14 @@ import { padBucket, unpadBucket } from './padding.js';
 export const MAX_TEXT = 64 * 1024;
 export const MAX_THUMBNAIL = 4 << 20;
 
+/** Disappearing messages (additions spec C): the timers the app offers, in seconds (0 = off). */
+export const DISAPPEAR_OPTIONS = [0, 300, 3600, 86_400, 604_800] as const;
+/** A received timer is accepted within these bounds (a newer client may offer others); 60 s is the server's floor. */
+export const MIN_EXPIRES_AFTER = 60;
+export const MAX_EXPIRES_AFTER = 365 * 86_400;
+
+const expiresAfterOk = (x: unknown): boolean => x === undefined || (Number.isSafeInteger(x) && (x as number) >= MIN_EXPIRES_AFTER && (x as number) <= MAX_EXPIRES_AFTER);
+
 export interface AttachmentRef {
   blobId: string;
   key: Bytes;
@@ -35,8 +43,9 @@ export interface SyncedContact {
 }
 
 export type Body =
-  | { type: 'text'; text: string }
-  | { type: 'attachment'; attachment: AttachmentRef }
+  | { type: 'text'; text: string; expiresAfter?: number } // expiresAfter: seconds, the chat's timer when sent (spec C)
+  | { type: 'attachment'; attachment: AttachmentRef; expiresAfter?: number }
+  | { type: 'chat-settings'; disappearAfter: number } // seconds, 0 = off
   | { type: 'delivered'; ids: string[] }
   | { type: 'add-proposal'; candidateIdentityKey: Bytes; proposalId: string }
   | { type: 'add-vote'; proposalId: string; sealed: Bytes } // AEAD under HKDF(trustSecret with the proposer, "naisho/v1/vote-key")
@@ -91,13 +100,15 @@ export function decodePayload(bytes: Bytes): Payload | null {
   if (!p || typeof p !== 'object' || p.v !== 1 || !str(p.id, 64) || typeof p.at !== 'number') return null;
   switch (p.type) {
     case 'text':
-      return str(p.text, MAX_TEXT) ? (p as Payload) : null;
+      return str(p.text, MAX_TEXT) && expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
+    case 'chat-settings':
+      return p.disappearAfter === 0 || (expiresAfterOk(p.disappearAfter) && p.disappearAfter !== undefined) ? (p as Payload) : null;
     case 'attachment': {
       const a = p.attachment as Record<string, unknown> | undefined;
       if (!a || !str(a.blobId, 128) || !bin(a.key, 32) || !str(a.name, 1024) || !str(a.mime, 256) || !Number.isSafeInteger(a.size) || (a.size as number) < 0 || !bin(a.sha256, 32)) return null;
       const t = a.thumbnail as Record<string, unknown> | undefined;
       if (t !== undefined && (!str(t.blobId, 128) || !bin(t.key, 32) || !Number.isSafeInteger(t.size) || (t.size as number) < 0 || (t.size as number) > MAX_THUMBNAIL)) return null;
-      return p as Payload;
+      return expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
     }
     case 'delivered':
       return Array.isArray(p.ids) && p.ids.length <= 1000 && p.ids.every((i) => str(i, 64)) ? (p as Payload) : null;

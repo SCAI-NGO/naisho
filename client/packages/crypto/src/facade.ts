@@ -39,6 +39,8 @@ export interface ChatSummary {
   lastMessage?: { preview: string; at: number; fromSelf: boolean };
   unread: number;
   compromised?: boolean; // someone untrusted was added: the app shows a warning and disables sending (spec §6)
+  /** Disappearing messages (additions spec C): the chat's timer in seconds; absent or 0 = off. */
+  disappearAfter?: number;
 }
 
 export interface Attachment {
@@ -61,6 +63,10 @@ export interface ChatMessage {
   attachment?: Attachment;
   state: 'sending' | 'sent' | 'delivered' | 'failed';
   unreadable?: boolean; // the sender's SSK was revoked: content is gone
+  /** When this device deletes the message (disappearing messages, additions spec C). */
+  expiresAt?: number;
+  /** A line about the chat rather than a message: someone (`by`) set the timer to `seconds` (0 = off). */
+  system?: { kind: 'timer'; seconds: number; by: string | 'self' };
 }
 
 export interface DeviceInfo {
@@ -163,6 +169,7 @@ export type NaishoEvent =
   | { type: 'contacts-changed' }
   | { type: 'group-add-result'; chatId: string; contactId: string; ok: boolean } // ok=false: not everyone trusts them
   | { type: 'connection'; online: boolean }
+  | { type: 'messages-removed'; chatId: string; messageIds: string[] } // disappeared: drop them and any decrypted copy
   | { type: 'wiped' }; // the account was destroyed elsewhere (Jericho on another device)
 
 export interface Naisho {
@@ -209,6 +216,13 @@ export interface Naisho {
    */
   openAttachment(messageId: string, onProgress?: (fraction: number) => void, variant?: 'full' | 'thumbnail'): Promise<{ url: string; name: string; mime: string }>;
   markRead(chatId: string): Promise<void>;
+  /**
+   * Disappearing messages (additions spec C): 0 (off), 300, 3600, 86400 or 604800 seconds. Every member sees a system
+   * line; new messages carry the timer.
+   */
+  setDisappearing(chatId: string, seconds: number): Promise<void>;
+  /** Deletes what has disappeared now (the core also does it at start and every minute); the app calls it on resume. */
+  purgeExpired(): Promise<void>;
 
   // Devices, security, storage
   devices(): Promise<DeviceInfo[]>;

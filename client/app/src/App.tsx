@@ -5,7 +5,7 @@ import { MemoryRouter, Navigate, Route, Routes, useLocation, useNavigate } from 
 import { useApp, useNaisho } from './core/app';
 import { TabLayout, ToastHost } from './components/Layout';
 import { Spinner } from './components/ui';
-import { onBackButton } from './platform/native';
+import { onBackButton, onResume } from './platform/native';
 import { Admin } from './screens/Admin';
 import { Chat } from './screens/Chat';
 import { ChatList } from './screens/ChatList';
@@ -46,12 +46,29 @@ function InviteeGate() {
   return null;
 }
 
+/** Disappearing messages: what has gone is deleted when the app comes back (the core also purges every minute). */
+function PurgeOnResume() {
+  const naisho = useNaisho();
+  useEffect(() => {
+    const purge = () => void naisho.purgeExpired().catch(() => undefined);
+    const visible = () => document.visibilityState === 'visible' && purge();
+    document.addEventListener('visibilitychange', visible);
+    const off = onResume(purge);
+    return () => {
+      document.removeEventListener('visibilitychange', visible);
+      off();
+    };
+  }, [naisho]);
+  return null;
+}
+
 function Ready({ initialPath }: { initialPath: string }) {
   // A memory router: no URLs in any history, nothing that survives the app.
   return (
     <MemoryRouter initialEntries={[initialPath]}>
       <AndroidBack />
       <InviteeGate />
+      <PurgeOnResume />
       <ToastHost>
         <Routes>
           <Route element={<TabLayout />}>

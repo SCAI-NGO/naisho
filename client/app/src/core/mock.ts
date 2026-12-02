@@ -227,6 +227,10 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     emit({ type: 'message', message: m });
     emit({ type: 'chats-changed' });
   };
+  const expiry = (chatId: string) => {
+    const t = chat(chatId).disappearAfter;
+    return t ? Date.now() + t * 1000 : undefined;
+  };
   const progress = async (onProgress?: (f: number) => void) => {
     for (let i = 1; i <= 5; i++) {
       await wait(null, delayMs / 3);
@@ -443,7 +447,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
 
     async sendText(chatId, markdown) {
       if (chat(chatId).compromised) throw new Error('sending disabled');
-      const m: ChatMessage = { id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), text: markdown, state: 'sending' };
+      const m: ChatMessage = { id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), text: markdown, state: 'sending', expiresAt: expiry(chatId) };
       push(m, markdown.slice(0, 80));
       deliver(m);
       return { ...m };
@@ -455,7 +459,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       const isImage = file.type.startsWith('image/');
       const thumbnail = isImage && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : undefined;
       const m: ChatMessage = {
-        id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), state: 'sending',
+        id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), state: 'sending', expiresAt: expiry(chatId),
         attachment: { blobId: 'b-' + digits(8), name, mime: file.type || 'application/octet-stream', size: file.size, isImage, thumbnail },
       };
       push(m, isImage ? 'Image' : name);
@@ -471,6 +475,30 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       if (a.isImage) return { url: svgUrl(200, a.name), name: a.name, mime: a.mime }; // fresh: the app revokes it
       const blob = new Blob(['mock attachment'], { type: a.mime });
       return { url: URL.createObjectURL(blob), name: a.name, mime: a.mime };
+    },
+
+    async setDisappearing(chatId, seconds) {
+      if (![0, 300, 3600, 86_400, 604_800].includes(seconds)) throw codedError('bad-timer');
+      const c = chat(chatId);
+      if (c.compromised) throw new Error('sending disabled');
+      await wait(null, delayMs / 2);
+      c.disappearAfter = seconds || undefined;
+      const m: ChatMessage = { id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), state: 'sent', system: { kind: 'timer', seconds, by: 'self' } };
+      const list = s.messages.get(chatId) ?? [];
+      list.push(m);
+      s.messages.set(chatId, list);
+      emit({ type: 'message', message: m });
+      emit({ type: 'chats-changed' });
+    },
+
+    async purgeExpired() {
+      const now = Date.now();
+      for (const [chatId, list] of s.messages) {
+        const gone = list.filter((m) => m.expiresAt !== undefined && m.expiresAt <= now).map((m) => m.id);
+        if (!gone.length) continue;
+        s.messages.set(chatId, list.filter((m) => !gone.includes(m.id)));
+        emit({ type: 'messages-removed', chatId, messageIds: gone });
+      }
     },
 
     async markRead(chatId) {

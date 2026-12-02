@@ -261,8 +261,9 @@ export class Api {
 
   // Blobs
 
-  createBlob(size: number, chunkSize: number) {
-    return this.call<{ blobId: string }>('POST', '/api/v1/blobs', { size, chunkSize });
+  /** `x`: the server deletes the blob after this many seconds (≥ 60; additions spec C). */
+  createBlob(size: number, chunkSize: number, x?: number) {
+    return this.call<{ blobId: string }>('POST', '/api/v1/blobs', x === undefined ? { size, chunkSize } : { size, chunkSize, x });
   }
 
   putBlobChunk(blobId: string, n: number, data: Bytes) {

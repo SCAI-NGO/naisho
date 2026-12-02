@@ -14,6 +14,7 @@ import { Markdown } from '../markdown/Markdown';
 import { DOCUMENT_HINT, imageName, isImageFile, prepareImage } from '../media/image';
 import { openableName, openWithOs } from '../platform/native';
 import { CameraCapture } from '../components/Camera';
+import { shortTimer, timerLine, TimerIcon, TimerPicker, formatTimer } from '../components/Disappearing';
 
 const MAX_TEXT_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
@@ -30,6 +31,10 @@ function useMessages(chatId: string) {
         void naisho.markRead(chatId);
       } else if (e.type === 'message-state' && e.chatId === chatId) {
         setMessages((ms) => ms?.map((m) => (m.id === e.messageId ? { ...m, state: e.state } : m)) ?? ms);
+      } else if (e.type === 'messages-removed' && e.chatId === chatId) {
+        // Disappeared: the bubbles go, and with them every decrypted copy they held (thumbnails, opened files).
+        const gone = new Set(e.messageIds);
+        setMessages((ms) => ms?.filter((m) => !gone.has(m.id)) ?? ms);
       }
     });
     void naisho.markRead(chatId);
@@ -53,6 +58,7 @@ export function Chat() {
   const messages = useMessages(chatId);
   const [adding, setAdding] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const [timer, setTimer] = useState(false);
   const bottom = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -76,14 +82,28 @@ export function Chat() {
         title={chat ? cleanName(chat.title) : ''}
         back="/"
         right={
-          chat?.kind === 'group' && (
+          chat && (
             <div className="flex gap-1">
-              <Button variant="quiet" className="min-h-9 px-2 text-sm" onClick={() => setAdding(true)} disabled={chat.compromised}>
-                Add
+              <Button
+                variant="quiet"
+                className="min-h-9 px-2 text-sm"
+                onClick={() => setTimer(true)}
+                disabled={chat.compromised}
+                aria-label={`Disappearing messages: ${formatTimer(chat.disappearAfter ?? 0)}`}
+              >
+                <TimerIcon />
+                {chat.disappearAfter ? <span data-testid="chat-timer">{shortTimer(chat.disappearAfter)}</span> : null}
               </Button>
-              <Button variant="quiet" className="min-h-9 px-2 text-sm" onClick={() => setLeaving(true)}>
-                Leave
-              </Button>
+              {chat.kind === 'group' && (
+                <>
+                  <Button variant="quiet" className="min-h-9 px-2 text-sm" onClick={() => setAdding(true)} disabled={chat.compromised}>
+                    Add
+                  </Button>
+                  <Button variant="quiet" className="min-h-9 px-2 text-sm" onClick={() => setLeaving(true)}>
+                    Leave
+                  </Button>
+                </>
+              )}
             </div>
           )
         }
@@ -97,9 +117,13 @@ export function Chat() {
       <div className="flex-1 overflow-y-auto px-3 py-4">
         {messages?.length === 0 && <EmptyState title="Nothing here yet">Messages disappear after the instance’s retention period.</EmptyState>}
         <ol className="flex flex-col gap-2.5">
-          {messages?.map((m) => (
-            <MessageBubble key={m.id} message={m} senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null} />
-          ))}
+          {messages?.map((m) =>
+            m.system ? (
+              <SystemLine key={m.id} text={timerLine(m.system.by === 'self' ? 'You' : (names.get(m.system.by) ?? 'Someone'), m.system.seconds)} />
+            ) : (
+              <MessageBubble key={m.id} message={m} senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null} />
+            ),
+          )}
         </ol>
         <div ref={bottom} />
       </div>
@@ -115,6 +139,7 @@ export function Chat() {
           }}
         />
       )}
+      {timer && chat && <TimerPicker current={chat.disappearAfter ?? 0} onPick={(s) => naisho.setDisappearing(chat.id, s)} onClose={() => setTimer(false)} />}
       {leaving && chat && (
         <ConfirmDialog
           title="Leave this group?"
@@ -130,6 +155,17 @@ export function Chat() {
         </ConfirmDialog>
       )}
     </div>
+  );
+}
+
+function SystemLine({ text }: { text: string }) {
+  return (
+    <li className="flex justify-center">
+      <p className="flex items-center gap-1.5 rounded-full border border-sinew px-3 py-1 text-xs text-bone-faint">
+        <TimerIcon className="h-3.5 w-3.5" />
+        {text}
+      </p>
+    </li>
   );
 }
 
@@ -163,6 +199,12 @@ function MessageBubble({ message: m, senderName }: { message: ChatMessage; sende
           </>
         )}
         <div className="mt-1 flex items-center justify-end gap-2 text-[0.7rem] text-bone-faint">
+          {m.expiresAt !== undefined && (
+            <span title="Disappears" className="inline-flex">
+              <TimerIcon className="h-3 w-3" />
+              <span className="sr-only">Disappears</span>
+            </span>
+          )}
           <time dateTime={new Date(m.at).toISOString()}>{formatTime(m.at)}</time>
           {self && <StateMark state={m.state} />}
         </div>
