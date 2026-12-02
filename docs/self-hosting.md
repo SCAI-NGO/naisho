@@ -100,6 +100,14 @@ The Naisho server logs only warnings and errors and never request bodies, identi
 
 Admins set how long messages and attachments are kept (default 30 days each, separately). Lowering a value also deletes existing content older than the new limit, on the server and on every phone at its next start.
 
+### The PWA and CORS
+
+The instance serves only the API, never the app's code. The browser app (PWA) comes from its own static origin, by default the official one on GitHub Pages (`https://scai-ngo.github.io`), which the server allows in CORS out of the box. `Naisho__Cors__PwaOrigins` (environment `NAISHO_PWA_ORIGINS` in the compose file) is a comma-separated list of the PWA origins your instance accepts: set it empty to allow none, or add the host name of a PWA you serve yourself (e.g. `https://chat-app.example.org`, on a different host name from the instance). Serving the PWA yourself puts code delivery and the API back into one operator's hands; the official origin or the Android app is the stronger choice. Other extra origins (a development server) go in `Naisho__Cors__Origins__0`, `__1`, and so on. Cross-origin calls carry only `Authorization`, `Content-Type` and `X-Naisho-Reauth`; no cookies are used and no response header is exposed.
+
+### Push
+
+Notifications are content-free wake-ups (no payload, no sender, no chat). The server sends them to the push service a device registered (Web Push: Google, Mozilla, Apple; UnifiedPush: the distributor the phone uses), signed with the instance's VAPID key, which the server creates on first start and keeps sealed in `naisho-keys` like its other secrets. `Naisho__Push__Subject` sets the contact the push services see (`mailto:` or `https:`), by default `Naisho__PublicUrl`. The server needs outbound HTTPS to the internet for this; it connects only to public addresses on port 443. The database holds each registration (its endpoint and a hash of the device's wake token, for 30 days) and nothing that links it to an account or a device.
+
 ### Updates
 
 ```sh

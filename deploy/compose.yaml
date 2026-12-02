@@ -125,6 +125,9 @@ services:
       Naisho__PublicUrl: ${NAISHO_PUBLIC_URL:-}
       # Only behind a reverse proxy that is the only way in: rate limits then use the proxy's X-Forwarded-For.
       Naisho__Proxy__Trusted: ${NAISHO_TRUSTED_PROXY:-false}
+      # Origins of the PWA allowed to call the API (comma-separated): the official one on GitHub Pages by default;
+      # add your own PWA host name if you serve the PWA yourself (docs/self-hosting.md), or set it empty for none.
+      Naisho__Cors__PwaOrigins: ${NAISHO_PWA_ORIGINS:-https://scai-ngo.github.io}
       # Logging: warnings and errors only, never request bodies, identifiers or addresses.
       Logging__LogLevel__Default: Warning
       TZ: UTC

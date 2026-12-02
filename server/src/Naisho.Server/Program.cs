@@ -42,12 +42,13 @@ builder.WebHost.ConfigureKestrel(k =>
 builder.Services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = false);
 builder.Services.ConfigureHttpJsonOptions(o => Json.Configure(o.SerializerOptions));
 
-var corsOrigins = CorsPolicy.AppOrigins
-    .Concat(builder.Configuration.GetSection("Naisho:Cors:Origins").Get<string[]>() ?? [])
-    .Select(o => o.Trim().TrimEnd('/')).Where(o => o.Length > 0).Distinct().ToArray();
+var corsOptions = builder.Configuration.GetSection("Naisho:Cors").Get<CorsOptions>() ?? new CorsOptions();
+var corsOrigins = corsOptions.AllowedOrigins();
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
     .WithOrigins(corsOrigins)
     .WithMethods("GET", "POST", "PUT", "PATCH", "DELETE")
+    // Exactly the request headers the clients send (the PWA calls cross-origin with a session and a re-auth
+    // token); no response header is exposed beyond the CORS-safelisted ones.
     .WithHeaders("Authorization", "Content-Type", ReauthTokens.Header)
     .SetPreflightMaxAge(TimeSpan.FromMinutes(10))));
 
