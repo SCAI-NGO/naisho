@@ -63,8 +63,7 @@ public static class BlobEndpoints
             read += n;
         }
         if (await body.ReadAsync(new byte[1], ct) != 0) return Err.Bad("chunk-length");
-        await blobs.WriteChunkAsync(blob, index, data, ct);
-        return Results.NoContent();
+        return await blobs.WriteChunkAsync(blob, index, data, ct) ? Results.NoContent() : Err.NotFound();
     }
 
     private static async Task<IResult> Status(string blobId, HttpContext http, Db db, CancellationToken ct)

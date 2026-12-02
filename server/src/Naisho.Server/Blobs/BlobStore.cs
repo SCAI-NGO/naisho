@@ -88,21 +88,36 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
                 CreatedAt = time.GetUtcNow().UtcDateTime,
             };
             await db.Blobs.InsertOneAsync(blob, cancellationToken: ct);
+            // The file exists from here on; chunk writes only ever open it (audit L5).
+            var path = PathOf(blob.Id);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using (File.OpenHandle(path, FileMode.CreateNew, FileAccess.Write)) { }
             instanceUsage += charged;
             return (blob.Id, null);
         }
         finally { reserve.Release(); }
     }
 
-    public async Task WriteChunkAsync(BlobDoc blob, int index, byte[] data, CancellationToken ct)
+    /// <summary>Writes a chunk; false when the blob was deleted meanwhile (its file is not brought back).</summary>
+    public async Task<bool> WriteChunkAsync(BlobDoc blob, int index, byte[] data, CancellationToken ct)
     {
         var path = PathOf(blob.Id);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        using (var handle = File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
+        // Open, never create (audit L5): a chunk racing a deletion must not leave a file without a record behind.
+        try
         {
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
             await RandomAccess.WriteAsync(handle, data, (long)index * blob.ChunkSize, ct);
         }
-        await db.Blobs.UpdateOneAsync(b => b.Id == blob.Id, Builders<BlobDoc>.Update.AddToSet(b => b.Received, index), cancellationToken: ct);
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+        var updated = await db.Blobs.UpdateOneAsync(b => b.Id == blob.Id, Builders<BlobDoc>.Update.AddToSet(b => b.Received, index), cancellationToken: ct);
+        if (updated.MatchedCount == 0)
+        {
+            // Deleted while the chunk was written: the record is gone, so the file goes too.
+            DeleteFile(blob.Id);
+            return false;
+        }
+        return true;
     }
 
     public async Task<byte[]> ReadChunkAsync(BlobDoc blob, int index, CancellationToken ct)

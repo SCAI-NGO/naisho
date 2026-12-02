@@ -65,6 +65,29 @@ public sealed class BlobTests(NaishoFactory factory) : IClassFixture<NaishoFacto
         Assert.False(File.Exists(factory.Get<BlobStore>().PathOf(Server.B64.Exact(blobId, 32)!)));
     }
 
+    /// <summary>Audit L5: a chunk that arrives after (or while) its blob is deleted does not bring the file back.</summary>
+    [Fact]
+    public async Task A_late_chunk_does_not_recreate_a_deleted_blob()
+    {
+        var (_, user) = await api.AdminAndUserAsync();
+        using var client = api.Client(user.Session);
+        var blobId = await CreateAsync(client, 2048);
+        var id = Server.B64.Exact(blobId, 32)!;
+        var store = factory.Get<BlobStore>();
+        Assert.True(File.Exists(store.PathOf(id)));
+        var record = await factory.Db.Blobs.Find(b => b.Id == id).FirstAsync();
+        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync($"/api/v1/blobs/{blobId}")).StatusCode);
+        // What the chunk endpoint does with the record it read before the deletion.
+        Assert.False(await store.WriteChunkAsync(record, 0, TestApi.Random(1024), CancellationToken.None));
+        Assert.False(File.Exists(store.PathOf(id)));
+        // Deleted between the write and the record update: the file goes again.
+        var second = Server.B64.Exact(await CreateAsync(client, 2048), 32)!;
+        var secondRecord = await factory.Db.Blobs.Find(b => b.Id == second).FirstAsync();
+        await factory.Db.Blobs.DeleteOneAsync(b => b.Id == second);
+        Assert.False(await store.WriteChunkAsync(secondRecord, 0, TestApi.Random(1024), CancellationToken.None));
+        Assert.False(File.Exists(store.PathOf(second)));
+    }
+
     [Fact]
     public async Task Chunks_must_have_their_exact_length()
     {
