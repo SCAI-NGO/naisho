@@ -102,16 +102,20 @@ public sealed class MessageDoc
 public sealed class PoolDoc
 {
     [BsonId] public byte[] Id { get; set; } = [];
+    /// <summary>Unique: an account owns one pool.</summary>
     public byte[] Owner { get; set; } = [];
     public DateTime CreatedAt { get; set; }
+    /// <summary>Bumped by every upload, which serialises uploads to the pool.</summary>
+    public long Rev { get; set; }
 }
 
+/// <summary>A pool entry: opaque ciphertext sealed by the client (spec §6.1).</summary>
+[BsonIgnoreExtraElements]
 public sealed class KeyPackageDoc
 {
     [BsonId] public ObjectId Id { get; set; }
     public byte[] PoolId { get; set; } = [];
     public byte[] DeviceId { get; set; } = [];
-    public byte[] WelcomeRoute { get; set; } = [];
     public byte[] Data { get; set; } = [];
     public bool LastResort { get; set; }
     public DateTime CreatedAt { get; set; }

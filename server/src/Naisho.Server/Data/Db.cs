@@ -77,7 +77,7 @@ public sealed class Db
         await Logins.Indexes.CreateManyAsync([Asc<LoginDoc>("accountId"), Ttl<LoginDoc>("expiresAt")], ct);
         await Messages.Indexes.CreateOneAsync(new CreateIndexModel<MessageDoc>(
             Builders<MessageDoc>.IndexKeys.Ascending(m => m.Route).Ascending(m => m.Seq), new CreateIndexOptions { Unique = true }), cancellationToken: ct);
-        await Pools.Indexes.CreateManyAsync([Asc<PoolDoc>("owner")], ct);
+        await EnsureUniqueAsync(Pools, "owner", ct);
         await KeyPackages.Indexes.CreateManyAsync([
             new CreateIndexModel<KeyPackageDoc>(Builders<KeyPackageDoc>.IndexKeys
                 .Ascending(k => k.PoolId).Ascending(k => k.DeviceId).Ascending(k => k.LastResort).Ascending(k => k.CreatedAt)),
@@ -89,6 +89,19 @@ public sealed class Db
         await OpaqueRecords.Indexes.CreateManyAsync([Asc<OpaqueRecordDoc>("accountId")], ct);
         await Wraps.Indexes.CreateManyAsync([Asc<WrapDoc>("accountId"), Ttl<WrapDoc>("pendingExpiresAt")], ct);
         await SskWraps.Indexes.CreateManyAsync([Asc<SskWrapDoc>("owner")], ct);
+    }
+
+    /// <summary>A unique ascending index on <paramref name="field"/>; an older non-unique one of the same name is
+    /// replaced.</summary>
+    private static async Task EnsureUniqueAsync<T>(IMongoCollection<T> collection, string field, CancellationToken ct)
+    {
+        var model = new CreateIndexModel<T>(Builders<T>.IndexKeys.Ascending(field), new CreateIndexOptions { Unique = true });
+        try { await collection.Indexes.CreateOneAsync(model, cancellationToken: ct); }
+        catch (MongoCommandException e) when (e.Code is 85 or 86)
+        {
+            await collection.Indexes.DropOneAsync(field + "_1", ct);
+            await collection.Indexes.CreateOneAsync(model, cancellationToken: ct);
+        }
     }
 
     /// <summary>The server's secrets, created once: the first writer wins, so concurrent starts agree.</summary>

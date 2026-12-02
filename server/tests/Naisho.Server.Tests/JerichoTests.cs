@@ -36,8 +36,8 @@ public sealed class JerichoTests
         Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync($"/api/v1/pools/{TestApi.B64(poolId)}/keypackages", TestApi.Body(new
         {
             deviceId = victim.DeviceId,
-            welcomeRoute = TestApi.B64(TestApi.Random(32)),
-            keyPackages = new[] { TestApi.B64(TestApi.Random(300)), TestApi.B64(TestApi.Random(300)) },
+            entries = new[] { TestApi.B64(TestApi.Random(300)) },
+            lastResort = TestApi.B64(TestApi.Random(300)),
         }))).StatusCode);
 
         var wrapId = TestApi.Random(32);

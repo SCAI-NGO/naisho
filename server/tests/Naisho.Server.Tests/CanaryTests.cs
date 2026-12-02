@@ -86,7 +86,7 @@ public sealed class CanaryTests
         await client.PutAsync($"/api/v1/pools/{TestApi.B64(pool)}", null);
         await client.PostAsync($"/api/v1/pools/{TestApi.B64(pool)}/keypackages", TestApi.Body(new
         {
-            deviceId = user.DeviceId, welcomeRoute = TestApi.B64(Seed(32)), keyPackages = new[] { TestApi.B64(Seed(400)), TestApi.B64(Seed(400)) },
+            deviceId = user.DeviceId, entries = new[] { TestApi.B64(Seed(400)) }, lastResort = TestApi.B64(Seed(400)),
         }));
         await client.PostAsync($"/api/v1/pools/{TestApi.B64(pool)}/claim", null);
         var wrapId = Seed(32);

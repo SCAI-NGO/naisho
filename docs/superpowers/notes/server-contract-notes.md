@@ -20,8 +20,8 @@ something open, and the places where it deviates. Each wants either a line in th
 - **Login names** are normalised to Unicode NFC and lower-cased (invariant culture) before hashing; 1–64 characters,
   no control characters. The server does not trim.
 - **Ids and sizes.** `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId`: 16 bytes. Routes, pool ids,
-  SSK wrap ids, blob ids: 32 bytes. Wrapped MKs: 48–1024 bytes. SSK wraps: 1–256 bytes. KeyPackages: ≤ 8 KiB,
-  ≤ 50 per upload, ≤ 200 consumable per device and pool. All base64url without padding, canonical (one spelling
+  SSK wrap ids, blob ids: 32 bytes. Wrapped MKs: 48–1024 bytes. SSK wraps: 1–256 bytes. Pool entries: ≤ 16 KiB,
+  ≤ 100 per upload, ≤ 100 consumable per device and pool; one pool per account. All base64url without padding, canonical (one spelling
   per value).
 - **`GET /api/v1/devices`** → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]`, own account only.
 - **SSK wraps.** `PUT /api/v1/ssk/{wrapId}` body `{ wrap }`; `GET` answers `{ wrap }` (404 when absent).

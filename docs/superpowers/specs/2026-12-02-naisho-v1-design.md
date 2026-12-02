@@ -143,7 +143,7 @@ A **route** is a 32-byte identifier (base64url on the wire). Knowing it is the c
 | Route | Id |
 |---|---|
 | MLS group, epoch *n* | `MLS-Exporter("naisho/v1/route", groupId, 32)` of epoch *n* |
-| Device welcome inbox | random, published with the device's KeyPackages |
+| Device welcome inbox | random, sealed inside the device's pool entries (§6.1) |
 | Trust channel A↔B | `HKDF(trustSecret, "naisho/v1/trust-route")` |
 | Device link | `HKDF(linkSecret, "naisho/v1/link-route")` |
 | Account device signals | random, in account state (wipe signal to own devices) |
@@ -188,7 +188,7 @@ A client resends an app message whose publish was cut off by a dropping connecti
 
 ### 5.1.1 Errors and identifiers
 
-Every 4xx answer is `{ "error": "<code>" }` and names nothing (codes: `bad-request`, `unauthorised`, `forbidden`, `not-found`, `rate-limited`, `too-large`, `invalid-code`, `invalid-login-name`, `login-name-taken`, `instance-full`, `registration-expired`, `rewraps-required`, `device-public-key-required`, `epoch-closed`, `no-wrap`, `too-many-devices`, `unknown-device`, `pool-full`, `quota`, `chunk-length`, `incomplete`, `complete`, `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`, `reauth-required`). Binary values are base64url without padding and must be canonical. Sizes: `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId` 16 bytes; routes, pool ids, SSK wrap ids, blob ids 32 bytes; MK wraps 48–1024 bytes; SSK wraps ≤ 256 bytes; KeyPackages ≤ 8 KiB, ≤ 50 per upload.
+Every 4xx answer is `{ "error": "<code>" }` and names nothing (codes: `bad-request`, `unauthorised`, `forbidden`, `not-found`, `rate-limited`, `too-large`, `invalid-code`, `invalid-login-name`, `login-name-taken`, `instance-full`, `registration-expired`, `rewraps-required`, `device-public-key-required`, `epoch-closed`, `no-wrap`, `too-many-devices`, `unknown-device`, `pool-full`, `quota`, `chunk-length`, `incomplete`, `complete`, `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`, `reauth-required`). Binary values are base64url without padding and must be canonical. Sizes: `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId` 16 bytes; routes, pool ids, SSK wrap ids, blob ids 32 bytes; MK wraps 48–1024 bytes; SSK wraps ≤ 256 bytes; pool entries ≤ 16 KiB, ≤ 100 per upload and ≤ 100 stored per device.
 
 The WebSocket must stay able to carry a second, high-frequency binary stream type later (voice, brief §15): frame type `t` is the extension point.
 
@@ -211,9 +211,9 @@ Registrations are held **in the server's memory only**, never in a database (aud
 
 Each account has a random 32-byte `poolId` (in account state, shared with contacts in the trust exchange).
 
-- `PUT /api/v1/pools/{poolId}` (full session) claims the pool for the account (first writer wins; owner stored for Jericho).
-- `POST /api/v1/pools/{poolId}/keypackages` `{ deviceId, welcomeRoute, keyPackages: [b64] }` (owner). The last one is a last-resort package that is never consumed.
-- `POST /api/v1/pools/{poolId}/claim` (any full session) → `[{ deviceId, welcomeRoute, keyPackage }]`, one per active device of the pool's account.
+- `PUT /api/v1/pools/{poolId}` (full session) claims the pool for the account (first writer wins; owner stored for Jericho). An account owns **one** pool: claiming its own again is fine, a second id → `409 pool-full`, another account's → `403`.
+- `POST /api/v1/pools/{poolId}/keypackages` `{ deviceId, entries: [b64], lastResort: b64 }` (owner; `deviceId` an active device of the account). Entries are **opaque ciphertext** to the server (≤ 16 KiB each, 0–100 per upload, ≤ 100 stored per device, else `409 pool-full`): the client seals the KeyPackage together with the device's welcome route so that only holders of the pool id (the account's contacts) can open them; the sealing is the crypto core's (client/packages/crypto). `lastResort` replaces the device's previous last-resort entry and is never consumed. Audit M7: in plaintext, the KeyPackages (credential, keys) and welcome routes linked the pool, and so the account, to its devices for anyone with the database.
+- `POST /api/v1/pools/{poolId}/claim` (any full session) → `[{ deviceId, entry }]`, one per active device of the pool's account (the oldest entry, else the last-resort one).
 
 ### 6.2 1:1 chats
 
