@@ -31,7 +31,7 @@ COPY --from=build /app .
 COPY --from=opaque /src/crypto/naisho-opaque/target/release/libnaisho_opaque.so ./
 COPY LICENSE THIRD-PARTY-NOTICES.md ./
 RUN printf '%s\n' "$VERSION ($GIT_SHA, $BUILT_AT)" > /app/VERSION
-ENV ASPNETCORE_URLS=http://+:8080 \
+ENV ASPNETCORE_HTTP_PORTS=8080 \
     Naisho__DataPath=/data
 EXPOSE 8080
 # Blob files live here; owned by the app user so the named volume starts out writable for it.
