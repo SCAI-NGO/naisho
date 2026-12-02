@@ -95,6 +95,9 @@ body {
     border-radius: 14px;
     border: 1px solid var(--color-sinew);
     overflow-wrap: anywhere;
+    /* Nothing a message contains may paint outside its bubble (no fake dialogs drawn over the app). */
+    overflow: hidden;
+    contain: paint;
   }
   .bubble-other {
     background: var(--color-oil-2);
@@ -216,6 +219,16 @@ body {
 .md .math-display {
   overflow-x: auto;
   overflow-y: hidden;
+  contain: paint;
+}
+/* Inline formulas are clipped to their own box too; `clip` (unlike `hidden`) keeps the text baseline. */
+.md .math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow: clip;
+  overflow-clip-margin: 0.15em;
+  contain: paint;
+  vertical-align: baseline;
 }
 .md .katex {
   font-size: 1.08em;

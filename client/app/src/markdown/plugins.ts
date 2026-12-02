@@ -39,6 +39,61 @@ function sourceAsCode(source: string, display: boolean): Element {
   return display ? { type: 'element', tagName: 'pre', properties: {}, children: [code] } : code;
 }
 
+// Commands that move or overlap output, or paint boxes, are disarmed: a formula could otherwise draw text outside
+// its message (a fake dialog over the app). Spacing commands vanish with their argument; overlap and box commands
+// keep only their content. (KaTeX counts a string macro's arguments by the highest #n, so every one is mentioned.)
+const DROP = '\\@firstoftwo{}{#1}';
+const KEEP_CONTENT = '#1';
+export const DISARMED_MACROS: Record<string, string> = {
+  '\\kern': DROP,
+  '\\mkern': DROP,
+  '\\mskip': DROP,
+  '\\hskip': DROP,
+  '\\hspace': DROP,
+  '\\vspace': DROP,
+  '\\mathllap': KEEP_CONTENT,
+  '\\mathrlap': KEEP_CONTENT,
+  '\\mathclap': KEEP_CONTENT,
+  '\\llap': KEEP_CONTENT,
+  '\\rlap': KEEP_CONTENT,
+  '\\clap': KEEP_CONTENT,
+  '\\smash': KEEP_CONTENT,
+  '\\raisebox': '\\@firstoftwo{#2}{#1}',
+  '\\colorbox': '\\@firstoftwo{#2}{#1}',
+  '\\fcolorbox': '\\@firstoftwo{#3}{#1#2}',
+};
+
+/** Largest offset or extent (em) a KaTeX layout style may have; anything beyond is shown as source. */
+export const MAX_MATH_OFFSET_EM = 20;
+const MOVING = /^(margin(-[a-z]+)?|top|bottom|left|right|height|vertical-align|padding(-[a-z]+)?|border(-[a-z]+)?-width|min-height|max-height)$/;
+
+/** True if a style moves or stretches the output further than MAX_MATH_OFFSET_EM, or uses a unit we do not expect. */
+export function oversizedStyle(style: string): boolean {
+  for (const decl of style.split(';')) {
+    const colon = decl.indexOf(':');
+    if (colon < 0) continue;
+    const prop = decl.slice(0, colon).trim().toLowerCase();
+    if (!MOVING.test(prop)) continue;
+    for (const m of decl.slice(colon + 1).matchAll(/(-?\d*\.?\d+)\s*([a-z%]*)/gi)) {
+      const n = Math.abs(parseFloat(m[1]!));
+      const unit = m[2]!.toLowerCase();
+      if (n === 0) continue;
+      if (unit !== 'em' || n > MAX_MATH_OFFSET_EM) return true;
+    }
+  }
+  return false;
+}
+
+function hasOversizedStyle(nodes: ElementContent[]): boolean {
+  for (const n of nodes) {
+    if (n.type !== 'element') continue;
+    const style = n.properties?.style;
+    if (typeof style === 'string' && oversizedStyle(style)) return true;
+    if (hasOversizedStyle(n.children)) return true;
+  }
+  return false;
+}
+
 export function renderMath(source: string, display: boolean): ElementContent[] {
   try {
     const html = katex.renderToString(source, {
@@ -49,8 +104,10 @@ export function renderMath(source: string, display: boolean): ElementContent[] {
       maxSize: KATEX_MAX_SIZE,
       maxExpand: KATEX_MAX_EXPAND,
       output: 'htmlAndMathml',
+      macros: { ...DISARMED_MACROS }, // KaTeX writes \def into this object: a fresh copy per formula
     });
-    return fromHtml(html, { fragment: true }).children as ElementContent[];
+    const nodes = fromHtml(html, { fragment: true }).children as ElementContent[];
+    return hasOversizedStyle(nodes) ? [sourceAsCode(source, display)] : nodes;
   } catch {
     return [sourceAsCode(source, display)];
   }
