@@ -114,3 +114,11 @@ cd crypto/naisho-opaque/tests && pnpm install --frozen-lockfile --ignore-workspa
 - `Directory.Build.props` now disables SourceLink: the repository uses SHA-256 object ids, which SourceLink refuses
   as commit hashes, and the build failed with it on.
 - The CI server job needs `cargo` (it already runs `cargo test`), since the test project builds the test library.
+
+## Resolved in integration (2026-12-02)
+
+The spec now states the final contract. Kept as the server had it: the login signature over the raw `loginId`
+bytes, `GET /devices` as `{ deviceId, publicKey, state, createdAt }`, `GET /instance` with the limits at top level,
+binary ids in WebSocket frames, the pending scope, owner-only blob status, `{ error }` bodies. Changed here:
+`register/finish` answers `isAdmin`; publishing to one route is serialised, so concurrent posts are delivered in
+sequence order (before, a subscriber could skip a message for good).

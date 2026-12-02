@@ -74,9 +74,11 @@ All derivations: HKDF-SHA-256 (WebCrypto on the client), `info` strings start wi
 ### 3.1 MK wrap (C4)
 
 ```
-inner = AEAD(key = HKDF(deviceSecret, "naisho/v1/mk-inner"),       pt = MK,    ad = accountId ‖ deviceId)
-outer = AEAD(key = HKDF(exportKey,    "naisho/v1/mk-outer"),       pt = inner, ad = accountId ‖ deviceId)
+inner = AEAD(key = HKDF(deviceSecret, "naisho/v1/mk-inner"),       pt = MK,    ad = accountId ‖ devicePublicKey)
+outer = AEAD(key = HKDF(exportKey,    "naisho/v1/mk-outer"),       pt = inner, ad = accountId ‖ devicePublicKey)
 ```
+
+`accountId` is its 16 raw bytes, `devicePublicKey` the device auth key (32 bytes). Not the `deviceId`: the server assigns that only in `register/finish`, which already carries the first wrap, so the client could not bind it; the device public key is just as unique and known at every point (registration, link step 5, login, the rewrap through `GET /devices`).
 
 The server stores `outer` per active device in the keys database. Password change: the client (logged in, so it has the old export key and enters the new password) fetches every device's `outer`, opens the outer layer with the old export key and closes it with the new one; the inner layers are untouched.
 
@@ -94,22 +96,25 @@ Cipher suite: identical to `@serenity-kit/opaque` 1.x default (Ristretto255 OPRF
 
 1. `POST /api/v1/register/start` `{ code, loginName, registrationRequest }` — `code` is an invite code or the setup token. Validates the code (not consumed yet), checks the login name is free, creates a pending registration (10 min TTL) with a fresh `accountId`. → `{ registrationId, accountId, registrationResponse }`.
 2. Client: `finishRegistration` → `registrationRecord`, `exportKey`. Generates MK, deviceSecret, device auth key, identity key, SSK; computes the MK wrap.
-3. `POST /api/v1/register/finish` `{ registrationId, registrationRecord, devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), device, session. → `{ accountId, deviceId, session }`.
+3. `POST /api/v1/register/finish` `{ registrationId, registrationRecord, devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), device, session. → `{ accountId, deviceId, session, isAdmin }`.
+
+Login names are normalised to Unicode NFC and lower-cased (invariant culture) before hashing; 1–64 characters, no control characters, not trimmed by the server.
 
 ### 4.2 Login (C3)
 
 1. `POST /api/v1/login/start` `{ loginName, startLoginRequests: [slot0, slot1] }` → `{ loginId, loginResponses: [r0, r1] }`. Missing slot or unknown login name → dummy record (opaque-ke `None`), indistinguishable. Unknown login names use a stable fake identifier `HMAC(serverKey, loginNameHash)`.
 2. Client tries `finishLogin` on both responses; at most one succeeds.
-3. `POST /api/v1/login/finish` `{ loginId, slot, finishLoginRequest, deviceId?, deviceSignature? }`
-   - slot 0, `deviceId` active and `deviceSignature` = Ed25519(device auth key, `"naisho/v1/login" ‖ loginId`) valid → `{ session, accountId, deviceId, wrappedMk, isAdmin }` (full scope).
-   - slot 0, device unknown/absent → `{ session, accountId }` with scope `pending-device` (device linking only, §7). Body carries `devicePublicKey`; the server creates a *pending* device. → also `pendingDeviceId`.
+3. `POST /api/v1/login/finish` `{ loginId, slot, finishLoginRequest, deviceId?, deviceSignature?, devicePublicKey? }`
+   - slot 0, `deviceId` active and `deviceSignature` = Ed25519(device auth key, UTF-8(`"naisho/v1/login"`) ‖ the 16 raw bytes of `loginId`) valid → `{ session, accountId, deviceId, wrappedMk, isAdmin }` (full scope). A `deviceId` naming an active device with a missing or wrong signature is a generic `401`, never a silent downgrade to a pending device.
+   - slot 0, device unknown/absent → `{ session, accountId, pendingDeviceId }` with scope `pending-device` (device linking only, §7). The body must carry `devicePublicKey` (else `400 device-public-key-required`); the server creates a *pending* device. The client always sends `devicePublicKey` in slot 0 (the server uses it only for this case).
    - slot 1 → **Jericho** (§8). → `{ jericho: true }`.
    - wrong/failed → `401` (generic).
+   - Each `loginId` takes one finish attempt and lives 2 minutes.
 4. Login attempts are rate-limited per login name hash and per IP (in memory, short TTL; IPs are never stored).
 
 ### 4.3 Sessions
 
-Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `deviceId`, scope, `expiresAt` (12 h, sliding on use). `Authorization: Bearer …`. The WebSocket passes it as the first frame (never in the URL). `POST /api/v1/logout` deletes it.
+Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `deviceId`, scope, `expiresAt` (12 h, sliding on use; `pending-device` sessions 1 h, sliding). `Authorization: Bearer …`. The WebSocket passes it as the first frame (never in the URL). `POST /api/v1/logout` deletes it.
 
 ### 4.4 Password and duress password
 
@@ -118,6 +123,7 @@ Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `de
 - `GET /api/v1/account/wraps` → `[{ deviceId, wrappedMk }]` (full session; for the rewrap).
 - `DELETE /api/v1/account/opaque/1` removes the duress password.
 - The client refuses a duress password equal to the real one (it checks by running a login against slot 0 with the candidate before registering slot 1).
+- Whether a duress password is set is not asked of the server (no endpoint): the flag lives in the account state and is synced to the account's devices over the self group.
 
 ---
 
@@ -133,13 +139,13 @@ A **route** is a 32-byte identifier (base64url on the wire). Knowing it is the c
 | Device link | `HKDF(linkSecret, "naisho/v1/link-route")` |
 | Account device signals | random, in account state (wipe signal to own devices) |
 
-Server storage per message: `{ route, seq (per route, monotonically increasing), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`.
+Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`.
 
 **One commit per route:** a route accepts at most one `commit`. After it, any further `app` or `commit` → error `epoch-closed`. Welcome and signal routes take no commits.
 
 ### 5.1 WebSocket `/api/v1/ws`
 
-Binary frames, MessagePack maps. First client frame `{ t: "auth", session }`; the server closes the socket on anything else.
+Binary frames, MessagePack maps with string keys. Route ids (`r`, `routes[].r`, `unsub` entries), SSK wrap ids (`wraps`, `w`) and bodies (`b`) are MessagePack **binary** (ids exactly 32 bytes); `after`, `s` and `at` (Unix milliseconds) are integers. A `pub`'s `id` is an integer or a string of ≤ 64 bytes, echoed unchanged in `ack`/`nack`. A malformed frame gets `{ t: "nack", e: "bad-request" }`. First client frame `{ t: "auth", session }` within 10 s; the server closes the socket on anything else, on text frames and on frames over 256 KiB + 4 KiB. At most 1000 entries per `sub`/`unsub`/`watch` frame, 5000 routes and 5000 watched wraps per socket. A socket closes when its session ends.
 
 Client → server:
 
@@ -161,7 +167,13 @@ Server → client:
 | `{ t: "revoked", w }` | SSK wrap `w` was deleted |
 | `{ t: "pong" }` | |
 
-HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }`.
+HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
+
+A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way.
+
+### 5.1.1 Errors and identifiers
+
+Every 4xx answer is `{ "error": "<code>" }` and names nothing (codes: `bad-request`, `unauthorised`, `forbidden`, `not-found`, `rate-limited`, `too-large`, `invalid-code`, `invalid-login-name`, `login-name-taken`, `instance-full`, `registration-expired`, `rewraps-required`, `device-public-key-required`, `epoch-closed`, `no-wrap`, `too-many-devices`, `unknown-device`, `pool-full`, `quota`, `chunk-length`, `incomplete`, `complete`, `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`). Binary values are base64url without padding and must be canonical. Sizes: `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId` 16 bytes; routes, pool ids, SSK wrap ids, blob ids 32 bytes; MK wraps 48–1024 bytes; SSK wraps ≤ 256 bytes; KeyPackages ≤ 8 KiB, ≤ 50 per upload.
 
 The WebSocket must stay able to carry a second, high-frequency binary stream type later (voice, brief §15): frame type `t` is the extension point.
 
@@ -180,7 +192,7 @@ The WebSocket must stay able to carry a second, high-frequency binary stream typ
 
 ### 6.1 KeyPackages
 
-Each account has a random `poolId` (in account state, shared with contacts in the trust exchange).
+Each account has a random 32-byte `poolId` (in account state, shared with contacts in the trust exchange).
 
 - `PUT /api/v1/pools/{poolId}` (full session) claims the pool for the account (first writer wins; owner stored for Jericho).
 - `POST /api/v1/pools/{poolId}/keypackages` `{ deviceId, welcomeRoute, keyPackages: [b64] }` (owner). The last one is a last-resort package that is never consumed.
@@ -188,7 +200,9 @@ Each account has a random `poolId` (in account state, shared with contacts in th
 
 ### 6.2 1:1 chats
 
-A 1:1 chat is an MLS group containing all devices of both accounts. Created by either side after the trust exchange; the Welcome goes to each device's welcome route; the group's id and display data travel inside MLS.
+A 1:1 chat is an MLS group containing all devices of both accounts. After the trust exchange the side with the lexicographically smaller identity key creates it; if both create one anyway, both serve the same chat and sending uses the one with the smaller group id. The Welcome goes to each device's welcome route.
+
+A welcome-route body is MessagePack `{ w: <MLS Welcome>, m: AEAD(MLS-Exporter("naisho/v1/group-meta", groupId, 32), { kind, name }, ad = groupId) }`: the group's kind (`self`, `direct`, `group`) and name travel with the Welcome, readable only by members of the new epoch, so a joiner never sees a message before it knows what the group is. There is no separate `group-meta` message.
 
 ### 6.3 Groups with the unanimity rule (brief §4.5)
 
@@ -209,10 +223,12 @@ The devices of one account form a self group. It carries: new/revoked contacts (
 
 Existing device **A** (full session), new device **B** (password login → `pending-device` session, `pendingDeviceId`).
 
+A `pending-device` session may use routes (HTTP and WebSocket: the link channel), `PUT /devices/self/wrap` and `logout`, nothing else. It cannot tell a link route from any other, so it can read and post any route whose id it knows: a capability holder who also knows the password (README threat model). A pending device not approved within 1 hour disappears with its wrap; at most 5 per account (the oldest goes); a password change removes them.
+
 1. A: Settings → Devices → "Link a new device". A creates `linkSecret` (32 B) and shows it as **QR and copy/paste code** (`naisho-link:` + base32 Crockford of `version ‖ linkSecret`, grouped in fives). Valid 10 minutes.
 2. B: after logging in, shows "Scan the code from your other device" (camera) or "Paste code".
 3. Both derive `linkRoute` and `linkKey = HKDF(linkSecret, "naisho/v1/link-key")`. B posts `hello { pendingDeviceId, devicePublicKey, ephX25519 }` encrypted under linkKey; A answers with its ephemeral key; both derive `channelKey = HKDF(linkSecret ‖ X25519(ephA, ephB), "naisho/v1/link-channel")`. Both show a 6-digit confirmation code derived from the transcript; the user confirms on A.
-4. A verifies `pendingDeviceId`/`devicePublicKey` against `GET /api/v1/devices` (pending devices are listed with their public key), then sends over the channel: MK, account state, and local history (≤ retention), chunked.
+4. A verifies `pendingDeviceId`/`devicePublicKey` against `GET /api/v1/devices` → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]` (own account, pending devices included), then sends over the channel: MK, account state, and local history (≤ retention), chunked (≤ 128 KiB per part).
 5. B computes its MK wrap and calls `PUT /api/v1/devices/self/wrap` `{ wrappedMk }` (pending scope).
 6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve`; the server activates the device and upgrades B's session to full scope.
 7. B uploads KeyPackages; A adds B to the self group and to every group of the account.
@@ -231,7 +247,7 @@ Server, in one transaction where MongoDB allows, then best effort:
 2. Messages already in routes stay until their TTL (they are unreadable ciphertext, and routes are not linked to the account).
 3. Response `{ jericho: true }`. The client wipes: local DB, deviceSecret, device auth key, every cache; then shows the first-run screen.
 
-The account's other devices learn it at their next login attempt (generic failure → local data stays encrypted under an MK whose wraps no longer exist). An online own device receives a wipe signal on the account signal route, posted by the duress client before it wipes (best effort).
+The account's other devices learn it at their next login attempt (generic failure → local data stays encrypted under an MK whose wraps no longer exist). Only "Destroy my account now" (a full session) posts a wipe signal on the account signal route first, which online own devices act on. A duress login does not: it has no session to post with, and an extra request would make it look different from a normal login.
 
 The duress client must not show anything distinguishing during the event: the same spinner as a normal login, then the first-run screen.
 
@@ -241,7 +257,7 @@ The duress client must not show anything distinguishing during the event: the sa
 
 - Each account has one SSK (in account state, same on all its devices).
 - For each trusted contact the account stores `sskWrap = AEAD(HKDF(trustSecret, "naisho/v1/ssk-wrap-key/" ‖ ownerIdentityKey), SSK)` at `wrapId = HKDF(trustSecret, "naisho/v1/ssk-wrap-id/" ‖ ownerIdentityKey)`.
-- `PUT /api/v1/ssk/{wrapId}` (owner, full session), `GET /api/v1/ssk/{wrapId}` (any full session), `DELETE /api/v1/ssk/{wrapId}` (owner).
+- `PUT /api/v1/ssk/{wrapId}` `{ wrap }` (owner, full session), `GET /api/v1/ssk/{wrapId}` → `{ wrap }` or `404` (any full session), `DELETE /api/v1/ssk/{wrapId}` (owner).
 - Recipients store each received message as `AEAD(HKDF(SSK_sender, "naisho/v1/msg/" ‖ messageId), message)` in the local DB. The sender's SSK is fetched at session start, held in memory only, and dropped on `revoked`.
 - Own sent messages are stored under the own SSK.
 - Revoking trust deletes the wrap for that contact, so the contact loses access to the history at once.
@@ -250,16 +266,16 @@ The duress client must not show anything distinguishing during the event: the sa
 
 ## 10. Messages and attachments
 
-Application payload inside MLS (MessagePack): `{ v: 1, id, type, at, … }`, `type ∈ { text, attachment, delivered, add-proposal, add-vote, profile, group-meta, self-sync, … }`. Text ≤ 64 KiB. Envelope padded to buckets 512 B, 2 KiB, 8 KiB, 32 KiB, 128 KiB, 256 KiB before MLS encryption.
+Application payload inside MLS (MessagePack): `{ v: 1, id, type, at, … }`, `type ∈ { text, attachment, delivered, add-proposal, add-vote, profile, self-sync }`. Text ≤ 64 KiB. Envelope padded to buckets 512 B, 2 KiB, 8 KiB, 32 KiB, 128 KiB, 256 KiB before MLS encryption.
 
-Delivery state: *sent* = server ack; *delivered* = first `delivered` from another account's device (no read receipts).
+Delivery state: *sent* = server ack; *delivered* = first `delivered` from another account's device (no read receipts). Every receiving device sends `delivered { ids }`, batched per group within 200 ms.
 
 ### 10.1 Attachments
 
-- Per file: random 32-byte key, libsodium `secretstream` (XChaCha20-Poly1305) in 64 KiB plaintext chunks; the whole ciphertext is padded to a Padmé bucket (padding sits inside the stream, after the final content chunk marker, so it is authenticated).
-- Upload: `POST /api/v1/blobs` `{ size, chunkSize }` → `{ blobId }` (quota checked and reserved for the uploader); `PUT /api/v1/blobs/{id}/chunks/{n}` (raw bytes, ≤ chunkSize); `GET /api/v1/blobs/{id}` → `{ size, chunkSize, received: [n…], complete }` (resume); `POST /api/v1/blobs/{id}/complete`. Download: `GET /api/v1/blobs/{id}/chunks/{n}` (full session). `DELETE /api/v1/blobs/{id}` (owner).
-- Upload transport chunk: 1 MiB.
-- The MLS message carries `{ blobId, key, name, mime, size, sha256, thumbnail?: { blobId, key } }`.
+- Per file: random 32-byte key, libsodium `secretstream` (XChaCha20-Poly1305) over the plaintext stream `u64be(length) ‖ content ‖ zeros`, padded to its Padmé size; every chunk but the last holds exactly 64 KiB, the last is tagged `FINAL`. Length prefix and padding are inside the stream, so they are authenticated, and the ciphertext size is a function of the Padmé bucket alone.
+- Upload: `POST /api/v1/blobs` `{ size, chunkSize }` → `{ blobId }` (quota checked and reserved for the uploader); `PUT /api/v1/blobs/{id}/chunks/{n}` (raw bytes, ≤ chunkSize); `GET /api/v1/blobs/{id}` → `{ size, chunkSize, received: [n…], complete }` (resume; owner only); `POST /api/v1/blobs/{id}/complete`. Download: `GET /api/v1/blobs/{id}/chunks/{n}` (any full session, complete blobs only; `application/octet-stream`). `DELETE /api/v1/blobs/{id}` (owner). Every chunk but the last is exactly `chunkSize` bytes (1 KiB–1 MiB), chunks count from 0.
+- Upload transport chunk: 1 MiB. A downloader takes the sizes from the message, never from the server: the ciphertext size follows from `size`, and the chunks from the 1 MiB transport chunk.
+- The MLS message carries `{ blobId, key, name, mime, size, sha256, thumbnail?: { blobId, key, size } }` (the thumbnail's plaintext size, ≤ 4 MiB).
 - Images: decoded and re-encoded client-side (canvas → JPEG/WebP) which drops all EXIF/GPS; thumbnail ≤ 320 px as separate blob. Camera via Capacitor Camera.
 - Other files: decrypted to a temp file, opened with the OS, temp file deleted when the app returns.
 - Blobs expire after the attachment retention regardless of downloads.
@@ -274,7 +290,7 @@ Byte-based per uploader account, charged with the padded size at `POST /blobs`. 
 
 In person, mutual:
 
-1. Each side shows a QR (also as copy/paste code `naisho-trust:`…): `{ v, identityKey, ephX25519, nonce(16), poolId }`.
+1. Each side shows a QR (also as copy/paste code `naisho-trust:`…): `version(1) ‖ identityKey(32) ‖ ephX25519(32) ‖ nonce(16) ‖ poolId(32)` in Crockford base32, groups of five, with a CRC-32 against typos.
 2. Each side scans the other's (or pastes). Both compute `trustSecret = HKDF(X25519(ephA, ephB) ‖ sorted(nonces), "naisho/v1/trust", sorted(identityKeys))`.
 3. Both show the safety code: 6 groups of 5 digits from `SHA-512(sorted(identityKeys))`; the users compare and confirm.
 4. Over the trust route (encrypted with keys from trustSecret, signed with identity keys) they exchange profile (display name, avatar later) and confirm; each side then stores its SSK wrap for the other and the contact becomes **trusted** on both sides only after both confirmations arrived.
@@ -286,7 +302,7 @@ The server sees two posts to a random route and two SSK wrap uploads; nothing na
 
 ## 12. Retention (brief §4.8)
 
-Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: TTL indexes on route messages and blob records (+ a sweeper deleting blob files); lowering a value updates the TTL index (`collMod`) and the sweeper purges older blobs. Clients learn the values at login (`ok` frame, `GET /api/v1/instance`) and purge local messages and cached files past them on start and every hour.
+Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: TTL indexes on route messages and blob records (+ a sweeper deleting blob files); lowering a value updates the TTL index (`collMod`) and the sweeper purges older blobs. Clients learn the values at login (`ok` frame, `GET /api/v1/instance` → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`) and purge local messages and cached files past them on start and every hour.
 
 ---
 
@@ -309,7 +325,7 @@ First start with no admin: the server generates a setup token and prints it to t
 - MongoDB: database `naisho` (accounts, devices, sessions, invites, registrations, logins, routes, pools, blobs, settings, push) and `naisho-keys` (opaque records, OPAQUE server setup, device wraps, SSK wraps). Backups exclude `naisho-keys` (docs/self-hosting.md).
 - Blob files on disk under `/data/blobs/{aa}/{blobId}`.
 - No request logging, no IP logging; ASP.NET logging at Warning, never logs bodies, routes or ids. Rate limits in memory.
-- Security headers on every response; CORS allows only the app's origins (`capacitor://localhost`, `https://localhost`, `http://localhost` for the Android WebView; dev origin configurable).
+- Security headers on every response; CORS allows only the app's origins (`capacitor://localhost`, `https://localhost`, `http://localhost` for the Android WebView; more through `Naisho__Cors__Origins__0…`, e.g. a dev server). The WebSocket refuses other browser origins too.
 - Health: `GET /healthz`.
 
 ---
@@ -320,13 +336,14 @@ First start with no admin: the server generates a setup token and prints it to t
 - Screens (brief §10): first run (join with invite code / link this device), login, chat list, chat, trust (show/scan/paste), settings (profile, devices, duress, storage, admin section for admins), Jericho setup.
 - Markdown: `react-markdown` + `remark-gfm` + `remark-math` + `rehype-katex` (`trust: false`, `maxSize`, `maxExpand`, input ≤ 64 KiB), no raw HTML, images only from in-app blobs, links shown as text and opened only after confirmation, no previews.
 - Design: biomechanical, quiet; palette oil-black, bone, muted flesh, verdigris; signal red for Jericho; Inter/IBM Plex Sans for text, IBM Plex Mono for codes; display font only for headings; respects `prefers-reduced-motion`. Original artwork only.
-- Content-Security-Policy in `index.html`: `default-src 'self'; connect-src 'self' https: wss:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'`.
+- Content-Security-Policy in `index.html`: `default-src 'self'; connect-src 'self' https: wss:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'`. Only for a local end-to-end check, a build with `NAISHO_LOCAL_INSTANCE=http://localhost:<port>` adds that one origin (and its `ws:`) to `connect-src`.
 - No telemetry, no crash reporting, no remote fonts (fonts are bundled).
 
 ---
 
 ## 16. Testing
 
+- End to end: `pnpm -C client/packages/crypto test:integration` drives crypto-core clients against the real server and MongoDB (setup code, invites, trust, chat with delivered receipts, a 5 MB attachment, the unanimity vote, device linking, SSK revoke, duress login) and searches both databases, the blob files and the server output for every plaintext; `client/app/scripts/browser-check.mjs` does the same core flow with the built app in Chromium.
 - Server: xUnit against a real MongoDB (`NAISHO_TEST_MONGO`): auth flows incl. dummy records and duress, one-commit-per-route, quota, retention TTL, Jericho deletes everything, **canary test**: seeded strings never appear in the DB or logs.
 - OPAQUE interop: the server's Rust library against `@serenity-kit/opaque` client (Node test).
 - Crypto core: Vitest; wrap/unwrap property tests; code encoding round trips; secretstream + padding; MLS: create, add, welcome, message, removal, untrusted-add rejection.

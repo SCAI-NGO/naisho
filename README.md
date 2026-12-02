@@ -62,6 +62,7 @@ Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 - **No account recovery.** Lose your password, or lose your only device, and the account is gone; the admin can invite you again. Link a second device if that matters to you.
 - **No offline history.** Opening the app and reading history needs the server: that is what makes revoking trust and the Jericho Option work.
 - **Session ↔ mailbox correlation in RAM** (above). Unlinkable access tokens (RFC 9474 blind signatures) are planned.
+- **A password alone opens a link session.** Someone who knows your password can start linking a device. That device stays pending (it cannot read your messages or keys) until one of your existing devices approves it after you compare a confirmation code; it disappears after an hour. Its session can only reach mailboxes whose ids it already knows.
 - **Document metadata** (PDF and Office author names etc.) is not stripped; the app says so when you attach one.
 - **Push wake-ups** (UnifiedPush) are supported by the server; the Android client integration follows. Until then the app fetches messages when opened.
 - **iOS** later (APNs without payload).

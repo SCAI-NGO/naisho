@@ -88,3 +88,12 @@ needs the server to agree (marked **server**) or the spec to be updated (marked 
 - Key rotation after a device is removed (the removed device leaves all groups, but its copy of MK, the identity key
   and the SSK are not rotated).
 - Client-side enforcement of `maxGroupMembers` (the server's limit applies).
+
+## Resolved in integration (2026-12-02)
+
+The spec now states the final contract, including deviations 10–14 and 16–21 above. Changed here to match the
+server: the login signature covers the raw `loginId` bytes (5), WebSocket ids are MessagePack binary (1), `GET
+/devices` is read as `{ deviceId, publicKey, state, createdAt }` (8), `GET /instance` is mapped to `InstanceInfo`,
+pool ids are 32 bytes. Attachments download without the owner-only blob status: sizes come from the message, and a
+thumbnail reference carries its size. Own sent messages are emitted as `message` events; an app message cut off by a
+dropping connection is sent again.
