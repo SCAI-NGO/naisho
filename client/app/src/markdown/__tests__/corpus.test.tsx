@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { Markdown, safeUrl } from '../Markdown';
 import { MAX_INPUT_CHARS, MAX_MATH_CHARS } from '../limits';
 
-const corpus: Record<string, string> = {
+const corpus = {
   scriptTag: 'hello <script>window.__pwned = 1</script> world',
   scriptBlock: '<script>\nwindow.__pwned = 1\n</script>',
   imgOnerror: '<img src=x onerror="window.__pwned=1">',
@@ -55,7 +55,7 @@ const corpus: Record<string, string> = {
   codeHugeHighlight: '```javascript\n' + 'const a = "x";\n'.repeat(5000) + '```',
   footnote: 'text[^1]\n\n[^1]: <script>window.__pwned=1</script> note',
   oversized: 'a'.repeat(MAX_INPUT_CHARS + 50_000),
-};
+} satisfies Record<string, string>;
 
 function assertInert(container: HTMLElement) {
   expect(container.querySelectorAll('script, iframe, object, embed, style, link, meta, base, form, video, audio, source').length).toBe(0);
