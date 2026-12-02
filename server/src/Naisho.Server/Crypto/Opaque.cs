@@ -77,6 +77,9 @@ public static unsafe class Opaque
     /// malformed request.</summary>
     public static (string Response, byte[] State)? LoginStart(byte[] setup, string? record, string userId, string request)
     {
+        // An empty record is refused, not passed on: `fixed` would turn its empty array into a null pointer, which
+        // the library reads as "no record" and answers with a dummy one.
+        if (record is { Length: 0 }) return null;
         var user = Encoding.UTF8.GetBytes(userId);
         var req = Encoding.ASCII.GetBytes(request);
         var rec = record is null ? null : Encoding.ASCII.GetBytes(record);

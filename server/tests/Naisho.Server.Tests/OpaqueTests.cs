@@ -67,4 +67,14 @@ public sealed class OpaqueTests
         Assert.False(Opaque.LoginFinish(second.State, finish));
         Assert.True(Opaque.LoginFinish(first.State, finish));
     }
+
+    /// <summary>Audit (info): an empty stored record is an error, never silently the dummy record of an unknown name.</summary>
+    [Fact]
+    public void An_empty_record_is_refused_not_taken_for_none()
+    {
+        var setup = Opaque.CreateSetup();
+        var (_, request) = OpaqueClient.LoginStart("pw");
+        Assert.NotNull(Opaque.LoginStart(setup, null, "user", request));
+        Assert.Null(Opaque.LoginStart(setup, "", "user", request));
+    }
 }

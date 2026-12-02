@@ -98,7 +98,15 @@ fn no_identifiers() -> Identifiers<'static> {
 
 pub fn server_setup_new() -> Vec<u8> {
     let setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-    setup.serialize().to_vec()
+    take_zeroizing(setup.serialize())
+}
+
+/// The bytes of a serialised secret as a `Vec`, with the intermediate array wiped: `serialize()` returns it by
+/// value, and a plain `to_vec()` would leave that copy of the server setup or the login state behind.
+fn take_zeroizing<L: ArrayLength<u8>>(mut bytes: GenericArray<u8, L>) -> Vec<u8> {
+    let out = bytes.to_vec();
+    bytes.as_mut_slice().zeroize();
+    out
 }
 
 fn decode_setup(setup: &[u8]) -> Result<ServerSetup<DefaultCipherSuite>> {
@@ -151,7 +159,7 @@ pub fn login_start(
         .map_err(|_| Error::Invalid)?;
     Ok((
         BASE64.encode(result.message.serialize()),
-        result.state.serialize().to_vec(),
+        take_zeroizing(result.state.serialize()),
     ))
 }
 
@@ -559,6 +567,16 @@ mod tests {
                 false
             }
         }
+    }
+
+    #[test]
+    fn take_zeroizing_keeps_the_bytes() {
+        let array = GenericArray::<u8, generic_array::typenum::U4>::clone_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(take_zeroizing(array), vec![1, 2, 3, 4]);
+        let state = login_start(&server_setup_new(), None, b"u", &client::login_start(b"pw").unwrap().1)
+            .unwrap()
+            .1;
+        assert!(ServerLogin::<DefaultCipherSuite>::deserialize(&state).is_ok());
     }
 
     #[test]
