@@ -179,6 +179,9 @@ public sealed class ServerKeysDoc
     public byte[] LoginSalt { get; set; } = [];
     /// <summary>Keys the fake OPAQUE identifier of unknown login names.</summary>
     public byte[] HmacKey { get; set; } = [];
+    /// <summary>The three secrets above, sealed with the KEK (audit M8); the stored document holds only this, and the
+    /// fields above stay empty there.</summary>
+    [BsonIgnoreIfNull] public byte[]? Sealed { get; set; }
 }
 
 public sealed class OpaqueRecordDoc

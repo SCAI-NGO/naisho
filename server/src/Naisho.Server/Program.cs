@@ -83,7 +83,9 @@ var app = builder.Build();
 {
     var db = app.Services.GetRequiredService<Db>();
     await db.CreateIndexesAsync(CancellationToken.None);
-    app.Services.GetRequiredService<ServerSecrets>().Set(await db.LoadOrCreateServerKeysAsync(CancellationToken.None));
+    var kek = Kek.Load(app.Services.GetRequiredService<IOptions<NaishoOptions>>().Value, app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Naisho.Keys"));
+    app.Services.GetRequiredService<ServerSecrets>().Set(await db.LoadOrCreateServerKeysAsync(kek, CancellationToken.None));
+    System.Security.Cryptography.CryptographicOperations.ZeroMemory(kek);
     await app.Services.GetRequiredService<InstanceSettings>().LoadAsync(CancellationToken.None);
     await app.Services.GetRequiredService<SetupToken>().InitialiseAsync(CancellationToken.None);
 }

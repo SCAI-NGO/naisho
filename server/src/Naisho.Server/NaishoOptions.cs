@@ -22,6 +22,8 @@ public sealed class NaishoOptions
 
     public LimitsOptions Limits { get; set; } = new();
 
+    public KeysOptions Keys { get; set; } = new();
+
     public string EffectivePublicUrl => string.IsNullOrWhiteSpace(PublicUrl) ? "http://localhost:8080" : PublicUrl.TrimEnd('/');
 }
 
@@ -53,6 +55,16 @@ public sealed class MongoOptions
         if (EffectivePassword() is { } password) settings.Credential = MongoCredential.CreateCredential("admin", User, password);
         return settings;
     }
+}
+
+/// <summary>The key-encryption key of the server's secrets (audit M8); see <see cref="Auth.Kek"/>.</summary>
+public sealed class KeysOptions
+{
+    /// <summary>The KEK itself, base64 of 32 bytes. Prefer <see cref="KekFile"/>: environment variables leak.</summary>
+    public string? Kek { get; set; }
+
+    /// <summary>A file holding the KEK in base64 (a Docker secret).</summary>
+    public string? KekFile { get; set; }
 }
 
 public sealed class ProxyOptions

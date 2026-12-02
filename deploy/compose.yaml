@@ -84,6 +84,9 @@ services:
       Naisho__Mongo__ConnectionString: mongodb://mongo:27017/?directConnection=true
       # Optional; set, the server signs in to MongoDB as `naisho` (see the mongo service).
       Naisho__Mongo__Password: ${NAISHO_MONGO_PASSWORD:-}
+      # The key that seals the server's secrets in naisho-keys (docs/self-hosting.md). Unset, the server makes
+      # /data/kek; better a Docker secret: Naisho__Keys__KekFile: /run/secrets/naisho-kek
+      Naisho__Keys__KekFile: ${NAISHO_KEK_FILE:-}
       # Where the app reaches this instance; invite codes carry it.
       Naisho__PublicUrl: ${NAISHO_PUBLIC_URL:-}
       # Only behind a reverse proxy that is the only way in: rate limits then use the proxy's X-Forwarded-For.

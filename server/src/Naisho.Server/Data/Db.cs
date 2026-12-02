@@ -111,20 +111,27 @@ public sealed class Db
         }
     }
 
-    /// <summary>The server's secrets, created once: the first writer wins, so concurrent starts agree.</summary>
-    public async Task<ServerKeysDoc> LoadOrCreateServerKeysAsync(CancellationToken ct)
+    /// <summary>The server's secrets, created once: the first writer wins, so concurrent starts agree. They are stored
+    /// sealed with the KEK (audit M8); secrets stored in the clear by an older version are sealed on the way.</summary>
+    public async Task<ServerKeysDoc> LoadOrCreateServerKeysAsync(byte[] kek, CancellationToken ct)
     {
         var existing = await ServerKeys.Find(k => k.Id == ServerKeysDoc.ServerId).FirstOrDefaultAsync(ct);
-        if (existing is not null) return existing;
+        if (existing is { Sealed: { Length: > 0 } stored }) return Auth.Kek.Open(kek, stored);
+        if (existing is not null)
+        {
+            var sealedDoc = new ServerKeysDoc { Sealed = Auth.Kek.Seal(kek, existing) };
+            await ServerKeys.ReplaceOneAsync(k => k.Id == ServerKeysDoc.ServerId && k.Sealed == null, sealedDoc, cancellationToken: ct);
+            return await LoadOrCreateServerKeysAsync(kek, ct);
+        }
         var keys = new ServerKeysDoc
         {
             OpaqueSetup = Crypto.Opaque.CreateSetup(),
             LoginSalt = Hashing.Random(32),
             HmacKey = Hashing.Random(32),
         };
-        try { await ServerKeys.InsertOneAsync(keys, cancellationToken: ct); }
+        try { await ServerKeys.InsertOneAsync(new ServerKeysDoc { Sealed = Auth.Kek.Seal(kek, keys) }, cancellationToken: ct); }
         catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { }
-        return await ServerKeys.Find(k => k.Id == ServerKeysDoc.ServerId).FirstAsync(ct);
+        return await LoadOrCreateServerKeysAsync(kek, ct);
     }
 
     /// <summary>Runs <paramref name="work"/> in a transaction across both databases (one replica set).</summary>

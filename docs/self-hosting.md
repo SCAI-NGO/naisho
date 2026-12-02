@@ -42,6 +42,16 @@ docker compose exec mongo mongodump --db naisho --archive > naisho-$(date +%F).a
 
 The consequence is deliberate: if the server's disk dies, every account has to be invited again. Naisho is for transient communication; messages and attachments expire after 30 days anyway.
 
+### The key-encryption key
+
+The server's own secrets in `naisho-keys` (the OPAQUE server setup, the salt of login-name hashes and an HMAC key) are stored encrypted under a key-encryption key (KEK) that is not in the database, so a copy of the database alone cannot be used to test login names or to answer logins as the server. Without configuration the server makes one at first start in the data volume (`/data/kek`, readable by the server's user only) and warns at every start. Better, keep it apart from the data, as a Docker secret:
+
+```sh
+head -c 32 /dev/urandom | base64 > naisho-kek   # once; keep it like a password, never in the repository
+```
+
+and give the server `Naisho__Keys__KekFile=/run/secrets/naisho-kek` (or the value itself in `Naisho__Keys__Kek`, which is weaker: environment variables show up in `docker inspect`). To move an instance that used `/data/kek`, copy that file's content into the secret. With a wrong or lost KEK the server refuses to start; there is no recovery, as with a lost `naisho-keys`.
+
 ### Disk encryption
 
 Use full-disk encryption on the server (LUKS) so a seized or decommissioned disk reveals nothing, not even the ciphertext and its timing.

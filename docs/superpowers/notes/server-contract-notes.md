@@ -76,8 +76,9 @@ something open, and the places where it deviates. Each wants either a line in th
     `naisho-invite:<publicUrl>#<secret>`; without `Naisho__PublicUrl` it names `http://localhost:8080` and prints
     a warning line.
 11. **"Data protection of the setup secret"** (plan Task 5) is read as: the OPAQUE server setup, the login-name salt
-    and the HMAC key live only in `naisho-keys`, which backups leave out. They are not additionally encrypted at
-    rest; that would need a key from outside the database (an env secret) and is a candidate for the audit.
+    and the HMAC key live only in `naisho-keys`, which backups leave out. Since audit M8 they are also sealed
+    (AES-256-GCM) under a key-encryption key from outside the database: `Naisho__Keys__KekFile`,
+    `Naisho__Keys__Kek`, or else `{DataPath}/kek` (0600, made on first start; the server warns at every start).
 12. **Rate limits** (memory only, keyed by HMAC of the address or login hash): register 10 per 5 min per address;
     login 30 per 5 min per address; publish 600 per minute per session; KeyPackage claims 30 per minute per session.
     IPv6 addresses count per /64. `X-Forwarded-For` (its last entry) only with `Naisho__Proxy__Trusted=true`.
