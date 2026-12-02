@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import type { ChatMessage, ChatSummary, Contact } from '@naisho/crypto/facade';
 import { useNaisho } from '../core/app';
 import { useLive } from '../core/useLive';
+import { cleanName, contactLabels } from '../core/text';
 import { ConfirmDialog, Dialog } from '../components/Dialog';
 import { useToast } from '../components/Layout';
 import { EmptyState } from '../components/Ornaments';
-import { Button, formatBytes, formatTime, TopBar } from '../components/ui';
-import { BlobResolverContext, Markdown } from '../markdown/Markdown';
+import { Button, formatBytes, formatTime, PRIVATE_INPUT, TopBar } from '../components/ui';
+import { Markdown } from '../markdown/Markdown';
 import { DOCUMENT_HINT, imageName, isImageFile, prepareImage } from '../media/image';
-import { isNative, openWithOs, takePhoto } from '../platform/native';
+import { openableName, openWithOs } from '../platform/native';
+import { CameraCapture } from '../components/Camera';
 
 const MAX_TEXT_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
@@ -57,8 +59,7 @@ export function Chat() {
     bottom.current?.scrollIntoView?.({ block: 'end' });
   }, [messages?.length]);
 
-  const names = useMemo(() => new Map((contacts ?? []).map((c) => [c.id, c.displayName])), [contacts]);
-  const resolveBlob = useCallback(async (ref: string) => (await naisho.openAttachment(ref)).url, [naisho]);
+  const names = useMemo(() => contactLabels(contacts ?? []), [contacts]);
 
   if (chats && !chat) {
     return (
@@ -72,7 +73,7 @@ export function Chat() {
   return (
     <div className="flex h-dvh flex-col">
       <TopBar
-        title={chat?.title ?? ''}
+        title={chat ? cleanName(chat.title) : ''}
         back="/"
         right={
           chat?.kind === 'group' && (
@@ -93,17 +94,15 @@ export function Chat() {
           write here could be read by them.
         </div>
       )}
-      <BlobResolverContext.Provider value={resolveBlob}>
-        <div className="flex-1 overflow-y-auto px-3 py-4">
-          {messages?.length === 0 && <EmptyState title="Nothing here yet">Messages disappear after the instance’s retention period.</EmptyState>}
-          <ol className="flex flex-col gap-2.5">
-            {messages?.map((m) => (
-              <MessageBubble key={m.id} message={m} senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null} />
-            ))}
-          </ol>
-          <div ref={bottom} />
-        </div>
-      </BlobResolverContext.Provider>
+      <div className="flex-1 overflow-y-auto px-3 py-4">
+        {messages?.length === 0 && <EmptyState title="Nothing here yet">Messages disappear after the instance’s retention period.</EmptyState>}
+        <ol className="flex flex-col gap-2.5">
+          {messages?.map((m) => (
+            <MessageBubble key={m.id} message={m} senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null} />
+          ))}
+        </ol>
+        <div ref={bottom} />
+      </div>
       {chat && <Composer chat={chat} onError={(t) => toast(t, 'alert')} />}
       {adding && chat && contacts && (
         <AddMember
@@ -178,6 +177,7 @@ function AttachmentView({ message }: { message: ChatMessage }) {
   const a = message.attachment!;
   const [progress, setProgress] = useState<number | null>(null);
   const [viewing, setViewing] = useState<{ url: string; name: string } | null>(null);
+  const [confirmActive, setConfirmActive] = useState(false);
 
   useEffect(() => () => void (viewing?.url.startsWith('blob:') && URL.revokeObjectURL(viewing.url)), [viewing]);
 
@@ -204,7 +204,10 @@ function AttachmentView({ message }: { message: ChatMessage }) {
       </div>
     );
 
-  const open = async () => {
+  // Files another app could run or render as a web page are opened only as raw data, and only after a warning.
+  const active = !a.isImage && openableName(a.name).renamed;
+  const open = async (confirmed = false) => {
+    if (active && !confirmed) return setConfirmActive(true);
     setProgress(0);
     try {
       const file = await naisho.openAttachment(message.id, setProgress);
@@ -223,11 +226,11 @@ function AttachmentView({ message }: { message: ChatMessage }) {
   return (
     <div className="mb-1">
       {a.isImage ? (
-        <button type="button" onClick={open} className="block overflow-hidden rounded-md border border-sinew" aria-label={`Open image ${a.name}`}>
+        <button type="button" onClick={() => void open()} className="block overflow-hidden rounded-md border border-sinew" aria-label={`Open image ${a.name}`}>
           {thumbnail ? <img src={thumbnail} alt="" className="max-h-64 w-full object-cover" /> : <span className="block px-6 py-8 text-sm text-bone-dim">Image · {formatBytes(a.size)}</span>}
         </button>
       ) : (
-        <button type="button" onClick={open} className="flex w-full items-center gap-3 rounded-md border border-sinew bg-oil/40 px-3 py-2.5 text-left">
+        <button type="button" onClick={() => void open()} className="flex w-full items-center gap-3 rounded-md border border-sinew bg-oil/40 px-3 py-2.5 text-left">
           <svg viewBox="0 0 24 24" className="h-7 w-7 shrink-0 text-flesh" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
             <path d="M6 3h8l4 4v14H6z M14 3v4h4" />
           </svg>
@@ -238,6 +241,22 @@ function AttachmentView({ message }: { message: ChatMessage }) {
         </button>
       )}
       {progress !== null && <progress className="mt-1 h-1 w-full accent-verdigris" value={progress} max={1} aria-label="Decrypting" />}
+      {confirmActive && (
+        <ConfirmDialog
+          title="Open this file as raw data?"
+          confirmLabel="Open as .bin"
+          onCancel={() => setConfirmActive(false)}
+          onConfirm={() => {
+            setConfirmActive(false);
+            void open(true);
+          }}
+        >
+          <p className="text-bone-dim">
+            Files of this type can run code or show web pages in the app that opens them. It is handed over as{' '}
+            <span className="break-all font-mono text-bone">{openableName(a.name).name}</span>, which apps treat as plain data.
+          </p>
+        </ConfirmDialog>
+      )}
       {viewing && (
         <Dialog title={viewing.name} onClose={() => setViewing(null)}>
           <img src={viewing.url} alt="" className="max-h-[70vh] w-full rounded-md object-contain" />
@@ -259,7 +278,7 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
   const [progress, setProgress] = useState<number | null>(null);
   const [pendingDoc, setPendingDoc] = useState<File | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const cameraInput = useRef<HTMLInputElement>(null);
+  const [camera, setCamera] = useState(false);
   const bytes = useMemo(() => encoder.encode(text).length, [text]);
   const disabled = !!chat.compromised;
 
@@ -296,26 +315,24 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
       prepared = await prepareImage(file);
     } catch {
       // Never fall back to sending the original: it may carry location data.
-      return onError('This image could not be prepared, so it was not sent.');
+      return onError('This image could not be prepared, so it was not sent. The original may carry location data.');
     }
     await upload(prepared.image, imageName(file.name), prepared.thumbnail);
   };
 
-  const picked = (file: File | undefined) => {
+  const picked = async (file: File | undefined) => {
     if (!file) return;
-    if (isImageFile(file)) void sendImage(file);
+    // Anything that looks like an image by type, name or content is re-encoded or refused, never sent as is.
+    let image = true;
+    try {
+      image = await isImageFile(file);
+    } catch {
+      // Unreadable: treat it as an image, which then fails to decode and is not sent.
+    }
+    if (image) void sendImage(file);
     else setPendingDoc(file);
   };
 
-  const camera = async () => {
-    if (!isNative()) return cameraInput.current?.click();
-    try {
-      const photo = await takePhoto();
-      if (photo) await sendImage(photo);
-    } catch {
-      // Cancelled or no camera.
-    }
-  };
 
   return (
     <div className="border-t border-sinew bg-oil-2 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
@@ -323,7 +340,7 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
       {bytes > MAX_TEXT_BYTES * 0.9 && <p className="mb-1 text-xs text-flesh">{`${Math.round(bytes / 1024)} of 64 KiB`}</p>}
       <div className="flex items-end gap-1.5">
         <IconButton label="Attach file" onClick={() => fileInput.current?.click()} disabled={disabled} d="M16 7l-7.5 7.5a2.5 2.5 0 0 0 3.5 3.5L19.5 10a4.5 4.5 0 0 0-6.4-6.4L5.6 11.1a6.5 6.5 0 0 0 9.2 9.2L20 15" />
-        <IconButton label="Take photo" onClick={camera} disabled={disabled} d="M4 8h3l2-3h6l2 3h3v11H4z M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" />
+        <IconButton label="Take photo" onClick={() => setCamera(true)} disabled={disabled} d="M4 8h3l2-3h6l2 3h3v11H4z M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z" />
         <label className="sr-only" htmlFor="composer">
           Message
         </label>
@@ -334,13 +351,23 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
           disabled={disabled}
           placeholder={disabled ? 'Sending is switched off' : 'Message'}
           onChange={(e) => setText(e.target.value)}
+          {...PRIVATE_INPUT}
           className="max-h-40 min-h-11 flex-1 resize-none rounded-md border border-sinew bg-oil-3 px-3 py-2.5 text-[0.95rem] text-bone placeholder:text-bone-faint focus:border-verdigris focus:outline-none"
           style={{ fieldSizing: 'content' } as React.CSSProperties}
         />
         <IconButton label="Send" onClick={send} disabled={disabled || sending || !text.trim() || bytes > MAX_TEXT_BYTES} primary d="M4 12l16-8-6 16-2.5-6.5z" />
       </div>
-      <input ref={fileInput} type="file" className="hidden" onChange={(e) => (picked(e.target.files?.[0]), (e.target.value = ''))} />
-      <input ref={cameraInput} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => (picked(e.target.files?.[0]), (e.target.value = ''))} />
+      <input ref={fileInput} type="file" className="hidden" onChange={(e) => (void picked(e.target.files?.[0]), (e.target.value = ''))} />
+      {camera && (
+        // In the app, not the system camera: the photo never touches the disk or the gallery.
+        <CameraCapture
+          onClose={() => setCamera(false)}
+          onPhoto={(photo) => {
+            setCamera(false);
+            void sendImage(photo);
+          }}
+        />
+      )}
       {pendingDoc && (
         <ConfirmDialog
           title="Send this file?"
@@ -378,6 +405,7 @@ function IconButton({ label, d, onClick, disabled, primary }: { label: string; d
 }
 
 function AddMember({ chat, contacts, onClose, onAdd }: { chat: ChatSummary; contacts: Contact[]; onClose: () => void; onAdd: (id: string) => void }) {
+  const labels = contactLabels(contacts);
   const candidates = contacts.filter((c) => c.state === 'trusted' && !chat.memberIds.includes(c.id));
   return (
     <Dialog title="Add someone" onClose={onClose}>
@@ -387,7 +415,7 @@ function AddMember({ chat, contacts, onClose, onAdd }: { chat: ChatSummary; cont
         {candidates.map((c) => (
           <li key={c.id}>
             <button type="button" className="w-full rounded-md px-3 py-2.5 text-left text-bone hover:bg-oil-3" onClick={() => onAdd(c.id)}>
-              {c.displayName}
+              {labels.get(c.id)}
             </button>
           </li>
         ))}

@@ -91,6 +91,32 @@ export function memoryStore(): PlatformSecureStore {
   };
 }
 
+/**
+ * Wipes must not fail half-way (Jericho, spec §8): `clear` is retried, and if it keeps failing every known key is
+ * removed one by one before the failure is reported.
+ */
+export function withReliableClear(store: PlatformSecureStore, knownKeys: readonly string[] = WIPE_KEYS, pauseMs = 200): PlatformSecureStore {
+  return {
+    ...store,
+    async clear() {
+      let last: unknown;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          return await store.clear();
+        } catch (e) {
+          last = e;
+          await new Promise((r) => setTimeout(r, pauseMs));
+        }
+      }
+      await Promise.allSettled(knownKeys.map((k) => store.remove(k)));
+      for (const k of knownKeys) if ((await store.get(k).catch(() => null)) !== null) throw last;
+    },
+  };
+}
+
+/** Every key the core keeps in the secure store (client/packages/crypto/src/naisho.ts). */
+const WIPE_KEYS = ['login', 'device-id', 'device-secret', 'device-auth-sk', 'device-auth-pk'];
+
 export async function createSecureStore(): Promise<PlatformSecureStore> {
   if (Capacitor.isNativePlatform()) return nativeStore();
   if (typeof indexedDB === 'undefined') return memoryStore();

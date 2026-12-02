@@ -25,11 +25,26 @@ const devWithoutCsp: Plugin = {
 // instance (and its ws: socket) through the CSP. Only localhost is accepted; release builds never set it.
 const localInstance = process.env.NAISHO_LOCAL_INSTANCE;
 if (localInstance && !/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(localInstance)) throw new Error('NAISHO_LOCAL_INSTANCE must be http://localhost:<port>');
+// …and never in a build that could become an app: not for Capacitor, not for a release.
+const releaseEnv = ['CAPACITOR_SYNC', 'NAISHO_RELEASE', 'CAPACITOR_PLATFORM_NAME'].filter((k) => process.env[k]);
+if (localInstance && releaseEnv.length) throw new Error(`NAISHO_LOCAL_INSTANCE must not be set together with ${releaseEnv.join(', ')}`);
 const cspLocalInstance: Plugin = {
   name: 'naisho-csp-local-instance',
   apply: 'build',
   transformIndexHtml: (html) =>
-    localInstance ? html.replace("connect-src 'self' https: wss:", `connect-src 'self' https: wss: ${localInstance} ${localInstance.replace(/^http/, 'ws')}`) : html,
+    localInstance ? html.replace("connect-src 'self' blob: https: wss:", `connect-src 'self' blob: https: wss: ${localInstance} ${localInstance.replace(/^http/, 'ws')}`) : html,
+};
+
+// A worker has no `document`: in the worker bundle, packages that offer a DOM-based browser build get their plain
+// JavaScript build instead (micromark's entity decoder).
+const workerWithoutDom: Plugin = {
+  name: 'naisho-worker-without-dom',
+  enforce: 'pre',
+  async resolveId(source, importer, options) {
+    if (source !== 'decode-named-character-reference') return null;
+    const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+    return resolved ? { ...resolved, id: resolved.id.replace(/index\.dom\.js$/, 'index.js') } : null;
+  },
 };
 
 export default defineConfig({
@@ -47,6 +62,8 @@ export default defineConfig({
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 2000,
   },
+  // The Markdown worker (src/markdown/worker.ts) is a module worker, served from 'self' like every other script.
+  worker: { format: 'es', plugins: () => [workerWithoutDom] },
   server: { port: 5173, strictPort: true },
   preview: { port: 4173, strictPort: true },
   test: {

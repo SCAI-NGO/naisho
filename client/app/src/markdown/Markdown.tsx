@@ -1,52 +1,58 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Message rendering. No raw HTML, nothing fetched: images resolve only to in-app blobs, links open only after the
-// user confirmed the full URL, math and highlighting are bounded. See schema.ts and plugins.ts.
+// Message rendering. No raw HTML, nothing fetched: images are a neutral placeholder, links open only after the user
+// confirmed the full URL, math and highlighting are bounded. Parsing and sanitising run in a worker with a time
+// limit (render.ts, pipeline.ts); this file only turns the finished, sanitised tree into React elements.
 
-import { Component, createContext, memo, useContext, useEffect, useState, type ReactNode } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
-import rehypeSanitize from 'rehype-sanitize';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
+import { Component, memo, useEffect, useState, type ReactNode } from 'react';
+import { toJsxRuntime, type Components } from 'hast-util-to-jsx-runtime';
+import { Fragment, jsx, jsxs } from 'react/jsx-runtime';
 import { ConfirmDialog } from '../components/Dialog';
 import { openExternal } from '../platform/native';
-import { isPathological, MAX_INPUT_CHARS } from './limits';
-import { rehypeBoundedMath, rehypeLocalHighlight } from './plugins';
-import { outputSchema, userSchema } from './schema';
+import { checkLink } from './links';
+import { truncate } from './pipeline';
+import { cached, renderMarkdown, type Rendered } from './render';
 
-export const BLOB_SCHEME = 'naisho-blob:';
-
-/** Resolves `naisho-blob:<ref>` to an object URL the app owns. Absent → images stay placeholders. */
-export const BlobResolverContext = createContext<((ref: string) => Promise<string>) | null>(null);
-
-export function safeUrl(url: string, key: string): string {
-  const u = url.trim();
-  if (key === 'src') return u.startsWith(BLOB_SCHEME) ? u : '';
-  if (key === 'href') return /^(https?:\/\/|mailto:)/i.test(u) ? u : '';
-  return '';
-}
+export { safeUrl, truncate } from './pipeline';
 
 function ExternalLink({ href, children }: { href?: string; children?: ReactNode }) {
   const [asking, setAsking] = useState(false);
-  if (!href) return <span className="md-link-dead">{children}</span>;
+  const link = href ? checkLink(href) : null;
+  if (!link) return <span className="md-link-dead">{children}</span>;
   return (
     <>
       <button type="button" className="md-link" onClick={() => setAsking(true)}>
         {children}
       </button>
-      {asking && (
+      {asking && !link.ok && (
+        <ConfirmDialog title="This link is not opened" confirmLabel="OK" onCancel={() => setAsking(false)} onConfirm={() => setAsking(false)}>
+          <p className="text-bone-dim" data-testid="link-refused">
+            {link.reason}
+          </p>
+        </ConfirmDialog>
+      )}
+      {asking && link.ok && (
         <ConfirmDialog
           title="Open this link?"
-          confirmLabel="Open in browser"
+          confirmLabel={link.scheme === 'mailto' ? 'Open in mail app' : 'Open in browser'}
           onCancel={() => setAsking(false)}
           onConfirm={() => {
             setAsking(false);
-            openExternal(href);
+            openExternal(link.href);
           }}
         >
-          <p className="text-bone-dim">It opens outside Naisho, in your browser. The site will see your IP address.</p>
-          <p className="mt-3 break-all rounded-md bg-oil-3 p-3 font-mono text-sm text-bone" data-testid="link-url">
-            {href}
+          <p className="text-bone-dim">
+            {link.scheme === 'mailto' ? 'It opens outside Naisho, in your mail app.' : 'It opens outside Naisho, in your browser. The site will see your IP address.'}
+          </p>
+          {link.host && (
+            <p className="mt-3 break-all font-mono text-lg font-semibold text-bone" data-testid="link-host">
+              {link.host}
+            </p>
+          )}
+          {link.idn && <p className="mt-1 text-sm text-flesh">An international address, written in its encoded form. Check it carefully: it may imitate another.</p>}
+          {link.scheme === 'http' && <p className="mt-1 text-sm text-flesh">Not encrypted: anyone on the network can read and change what you see there.</p>}
+          <p className="mt-3 break-all rounded-md bg-oil-3 p-3 font-mono text-sm text-bone-dim" data-testid="link-url">
+            {link.shown}
           </p>
         </ConfirmDialog>
       )}
@@ -54,48 +60,9 @@ function ExternalLink({ href, children }: { href?: string; children?: ReactNode 
   );
 }
 
-function BlobImage({ src, alt }: { src?: string; alt?: string }) {
-  const resolve = useContext(BlobResolverContext);
-  const [url, setUrl] = useState<string | null>(null);
-  const ref = src?.startsWith(BLOB_SCHEME) ? src.slice(BLOB_SCHEME.length) : null;
-  useEffect(() => {
-    if (!ref || !resolve) return;
-    let live = true;
-    let owned: string | null = null;
-    resolve(ref).then(
-      (u) => {
-        owned = u;
-        if (live) setUrl(u);
-        else if (u.startsWith('blob:')) URL.revokeObjectURL(u);
-      },
-      () => undefined,
-    );
-    return () => {
-      live = false;
-      if (owned?.startsWith('blob:')) URL.revokeObjectURL(owned);
-    };
-  }, [ref, resolve]);
-  if (url) return <img src={url} alt={alt ?? ''} className="md-image" />;
-  return (
-    <span className="md-image-placeholder" role="img" aria-label={alt ? `Image not loaded: ${alt}` : 'Image not loaded'}>
-      {alt ? `Image not loaded: ${alt}` : 'Image not loaded'}
-    </span>
-  );
-}
-
-const components: Components = {
-  a: ({ href, children }) => <ExternalLink href={href}>{children}</ExternalLink>,
-  img: ({ src, alt }) => <BlobImage src={typeof src === 'string' ? src : undefined} alt={alt} />,
+const components: Partial<Components> = {
+  a: ({ href, children }: { href?: string; children?: ReactNode }) => <ExternalLink href={href}>{children}</ExternalLink>,
 };
-
-// Two distinct plugin functions: unified merges repeated uses of the *same* plugin into one, which would silently
-// drop the first sanitising pass.
-const sanitizeUserContent = () => rehypeSanitize(userSchema);
-const sanitizeRendered = () => rehypeSanitize(outputSchema);
-
-export function truncate(text: string): string {
-  return text.length > MAX_INPUT_CHARS ? text.slice(0, MAX_INPUT_CHARS) + '\n\n… (message cut at 64 KiB)' : text;
-}
 
 function PlainText({ text }: { text: string }) {
   return <p className="md-plain whitespace-pre-wrap">{text}</p>;
@@ -112,27 +79,32 @@ class PlainOnError extends Component<{ text: string; children: ReactNode }, { fa
   }
 }
 
+function Tree({ tree }: { tree: NonNullable<Rendered> }) {
+  return toJsxRuntime(tree, { Fragment, jsx, jsxs, components, ignoreInvalidStyle: true, passKeys: true, passNode: false });
+}
+
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const input = truncate(text);
-  if (isPathological(input))
-    return (
-      <div className="md">
-        <PlainText text={input} />
-      </div>
-    );
+  // undefined: still being parsed (shown as plain text meanwhile); null: plain text for good.
+  const [state, setState] = useState<{ text: string; tree: Rendered | undefined }>(() => ({ text: input, tree: cached(input) }));
+  const tree = state.text === input ? state.tree : cached(input);
+  useEffect(() => {
+    if (tree !== undefined) return;
+    let live = true;
+    void renderMarkdown(input).then((t) => live && setState({ text: input, tree: t }));
+    return () => {
+      live = false;
+    };
+  }, [input, tree]);
   return (
     <div className="md">
-      <PlainOnError text={input}>
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkMath]}
-          rehypePlugins={[sanitizeUserContent, rehypeBoundedMath, rehypeLocalHighlight, sanitizeRendered]}
-          skipHtml
-          urlTransform={safeUrl}
-          components={components}
-        >
-          {input}
-        </ReactMarkdown>
-      </PlainOnError>
+      {tree ? (
+        <PlainOnError text={input}>
+          <Tree tree={tree} />
+        </PlainOnError>
+      ) : (
+        <PlainText text={input} />
+      )}
     </div>
   );
 });

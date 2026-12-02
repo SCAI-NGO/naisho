@@ -5,9 +5,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Naisho, Session } from '@naisho/crypto/facade';
 import { connect as defaultConnect, instanceFromInvite, type Connect } from './naisho';
-import { createSecureStore, type PlatformSecureStore } from '../platform/secureStore';
-import { forgetEverything, rememberInstance, storedInstance } from '../platform/prefs';
-import { onResume, purgeOpenedFiles } from '../platform/native';
+import { createSecureStore, withReliableClear, type PlatformSecureStore } from '../platform/secureStore';
+import { connectionsLocked, lockConnectionsTo } from '../platform/csp';
+import { onResume, purgeOpenedFiles, wipeWebViewData } from '../platform/native';
+
+// rememberedLogin() reads only the secure store, so any client can answer it; this one never connects anywhere.
+const PROBE_INSTANCE = 'https://naisho.invalid';
 
 export type Phase =
   | { kind: 'boot' }
@@ -70,7 +73,7 @@ export function AppProvider({
   const clientFor = useCallback(
     async (url: string) => {
       if (client.current?.url === url) return client.current.naisho;
-      store.current ??= await (secureStore ?? createSecureStore)();
+      store.current ??= withReliableClear(await (secureStore ?? createSecureStore)());
       setHardwareBacked(store.current.hardwareBacked);
       const n = await connect({ instanceUrl: url, secureStore: store.current });
       client.current = { url, naisho: n };
@@ -82,7 +85,10 @@ export function AppProvider({
   );
 
   const becomeFresh = useCallback(() => {
-    forgetEverything();
+    // Best effort and in the background: the first run is shown at once, whatever these leave behind.
+    const wipes = Promise.allSettled([purgeOpenedFiles(), wipeWebViewData()]);
+    // The connection lock (csp.ts) cannot be lifted: start the app afresh, which also drops everything in memory.
+    if (connectionsLocked() && import.meta.env.MODE !== 'test') void wipes.then(() => location.reload());
     client.current = null;
     setNaisho(null);
     setInstanceUrl(null);
@@ -93,18 +99,32 @@ export function AppProvider({
     void purgeOpenedFiles();
     const off = onResume(() => void purgeOpenedFiles());
     (async () => {
-      const url = storedInstance();
-      if (!url) return setPhase({ kind: 'first-run' });
+      // The instance is remembered only by the core, in the secure store (never in plain web storage).
+      let remembered: { instanceUrl: string; loginName: string } | null = null;
       try {
-        const n = await clientFor(url);
-        const remembered = await n.rememberedLogin();
-        setPhase({ kind: 'login', loginName: remembered?.loginName ?? '' });
+        store.current ??= withReliableClear(await (secureStore ?? createSecureStore)());
+        const probe = await connect({ instanceUrl: PROBE_INSTANCE, secureStore: store.current });
+        remembered = await probe.rememberedLogin();
       } catch {
-        setPhase({ kind: 'login', loginName: '' });
+        remembered = null;
+      }
+      if (!remembered) return setPhase({ kind: 'first-run' });
+      try {
+        await clientFor(remembered.instanceUrl);
+        setPhase({ kind: 'login', loginName: remembered.loginName });
+      } catch {
+        // Offline or the like: still a login screen; logging in tries to connect again.
+        setInstanceUrl(remembered.instanceUrl);
+        setPhase({ kind: 'login', loginName: remembered.loginName });
       }
     })();
     return off;
-  }, [clientFor]);
+  }, [clientFor, connect, secureStore]);
+
+  // With a session open, connections are narrowed to this instance (a second CSP, csp.ts).
+  useEffect(() => {
+    if (phase.kind === 'ready' && instanceUrl) lockConnectionsTo(instanceUrl);
+  }, [phase.kind, instanceUrl]);
 
   useEffect(() => {
     if (!naisho) return;
@@ -124,16 +144,28 @@ export function AppProvider({
         if (!url) throw new Error('not an invite code');
         const n = await clientFor(url);
         const session = await n.register(inviteCode.trim(), loginName, password, displayName);
-        rememberInstance(url);
         setPhase({ kind: 'ready', session });
       },
       async login(loginName, password, url) {
         const target = url ?? instanceUrl;
         if (!target) throw new Error('no instance');
         const n = await clientFor(target);
-        const result = await n.login(loginName, password);
+        const before = await n.rememberedLogin().catch(() => null);
+        let result;
+        try {
+          result = await n.login(loginName, password);
+        } catch (e) {
+          // A duress login whose local wipe failed part-way must not look different from a wrong password, nor
+          // leave the device half-wiped: if the remembered login vanished during the attempt, the wipe ran, so
+          // finish it and show the first run. Otherwise the caller shows the same generic error as always.
+          const after = await n.rememberedLogin().catch(() => null);
+          if (before && !after) {
+            await store.current?.clear().catch(() => undefined);
+            return becomeFresh();
+          }
+          throw e;
+        }
         if (result.kind === 'fresh') return becomeFresh();
-        rememberInstance(target);
         if (result.kind === 'link-required') return setPhase({ kind: 'link' });
         setPhase({ kind: 'ready', session: result.session });
       },

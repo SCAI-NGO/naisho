@@ -242,9 +242,9 @@ function ChangePassword() {
   };
   return (
     <form className="flex flex-col gap-3 rounded-md border border-sinew p-3" onSubmit={submit}>
-      <Field label="Current password" type="password" autoComplete="current-password" value={old} onChange={(e) => setOld(e.target.value)} />
-      <Field label="New password" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} hint={`At least ${MIN_PASSWORD} characters.`} />
-      <Field label="Repeat new password" type="password" autoComplete="new-password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+      <Field label="Current password" type="password" value={old} onChange={(e) => setOld(e.target.value)} />
+      <Field label="New password" type="password" value={next} onChange={(e) => setNext(e.target.value)} hint={`At least ${MIN_PASSWORD} characters.`} />
+      <Field label="Repeat new password" type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
       {state === 'error' && <ErrorLine>The password was not changed. Check the current password.</ErrorLine>}
       {state === 'done' && <p className="text-sm text-verdigris-bright">Password changed on all your devices.</p>}
       <div className="flex gap-3">

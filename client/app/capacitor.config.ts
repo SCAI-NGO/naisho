@@ -12,7 +12,9 @@ const config: CapacitorConfig = {
   },
   android: {
     allowMixedContent: false,
-    captureInput: true,
+    // The keyboard talks to the WebView's own input connection, which PrivateWebView marks
+    // IME_FLAG_NO_PERSONALIZED_LEARNING (Capacitor's captured input would bypass that flag).
+    captureInput: false,
     webContentsDebuggingEnabled: false,
   },
   plugins: {

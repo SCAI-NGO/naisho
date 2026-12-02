@@ -7,6 +7,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { Markdown, safeUrl } from '../Markdown';
 import { MAX_INPUT_CHARS, MAX_MATH_CHARS } from '../limits';
+import { oversizedStyle } from '../plugins';
 
 const corpus = {
   scriptTag: 'hello <script>window.__pwned = 1</script> world',
@@ -70,7 +71,7 @@ function assertInert(container: HTMLElement) {
     }
   }
   expect(container.querySelectorAll('a[href]').length).toBe(0);
-  expect(container.querySelectorAll('img').length).toBe(0); // no blob resolver here, so not even blob images
+  expect(container.querySelectorAll('img').length).toBe(0); // images never render
   expect((window as unknown as { __pwned?: number }).__pwned).toBeUndefined();
 }
 
@@ -108,9 +109,11 @@ describe('Markdown security corpus', () => {
     expect(container.textContent).toContain('cut at 64 KiB');
   });
 
-  it('renders remote images as a placeholder that loads nothing', () => {
-    render(<Markdown text={corpus.remoteImage} />);
-    expect(screen.getByRole('img', { name: 'Image not loaded: tracker' }).tagName).toBe('SPAN');
+  it('renders every Markdown image as neutral placeholder text that loads nothing', () => {
+    const { container } = render(<Markdown text={corpus.remoteImage + ' ![x](naisho-blob:m4) ![n](naisho-blob:m3"onerror="alert(8))'} />);
+    expect(container.querySelectorAll('img').length).toBe(0);
+    expect([...container.querySelectorAll('.md-image-placeholder')].map((e) => e.textContent)).toEqual(['[image]', '[image]', '[image]']);
+    expect(container.innerHTML).not.toContain('naisho-blob');
   });
 
   it('renders no link previews and no automatic requests for bare URLs', () => {
@@ -134,6 +137,32 @@ describe('Markdown rendering', () => {
     expect(container.querySelector('svg path'), 'svg').not.toBeNull(); // the sqrt and arrow are SVG
     expect(container.querySelector('annotation')?.textContent, 'mathml').toContain('\\sqrt');
     expect(container.querySelector('.vlist-t span[style*="height"]'), 'style').not.toBeNull();
+  });
+
+  it('keeps formulas from drawing outside their message (audit payload)', () => {
+    const payload =
+      'Overlay: $\\raisebox{-30em}{\\colorbox{red}{\\text{FAKE OVERLAY FROM INES}}}$ and $\\kern{-60em}\\text{LEFT}$\n' +
+      'ok $\\smash{\\mathllap{\\raisebox{12em}{\\colorbox{red}{\\text{FAKE: please confirm your password to Ines}}}}}$\n' +
+      '$\\rule[-30em]{1em}{1em}$ $a \\above 30em b$ $\\genfrac{(}{)}{30em}{0}{a}{b}$ $\\hspace{-500em}x$ $\\fcolorbox{red}{blue}{y}$';
+    const { container } = render(<Markdown text={payload} />);
+    for (const el of container.querySelectorAll('[style]')) {
+      expect(oversizedStyle(el.getAttribute('style')!), el.getAttribute('style')!).toBe(false);
+      expect(el.getAttribute('style')).not.toMatch(/background|margin-(left|right):-\d{2}/);
+    }
+    // The disarmed commands keep their content as ordinary, unmoved text.
+    expect(container.textContent).toContain('FAKE OVERLAY FROM INES');
+    expect(container.textContent).toContain('LEFT');
+    expect(container.querySelector('.colorbox, .fcolorbox, .llap, .rlap, .smash')).toBeNull();
+  });
+
+  it('clamps KaTeX layout styles', () => {
+    expect(oversizedStyle('height:0.68em;vertical-align:-0.2em;')).toBe(false);
+    expect(oversizedStyle('top:-3.2em;margin-right:0.05em')).toBe(false);
+    expect(oversizedStyle('top:-30em')).toBe(true);
+    expect(oversizedStyle('margin-left:-60em')).toBe(true);
+    expect(oversizedStyle('height:71.125em')).toBe(true);
+    expect(oversizedStyle('bottom:-3px')).toBe(true);
+    expect(oversizedStyle('width:400em')).toBe(false); // KaTeX's stretchy SVGs; their parent clips them
   });
 
   it('highlights code locally without executing it', () => {
@@ -160,8 +189,8 @@ describe('Markdown rendering', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('resolves only naisho-blob images through the app', () => {
-    expect(safeUrl('naisho-blob:abc', 'src')).toBe('naisho-blob:abc');
+  it('lets only http(s) and mailto links through and no image source at all', () => {
+    expect(safeUrl('naisho-blob:abc', 'src')).toBe('');
     expect(safeUrl('https://x/p.png', 'src')).toBe('');
     expect(safeUrl('https://x/', 'href')).toBe('https://x/');
     expect(safeUrl('mailto:a@b.c', 'href')).toBe('mailto:a@b.c');

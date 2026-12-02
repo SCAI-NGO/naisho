@@ -11,6 +11,8 @@ import { Button, ErrorLine, Field, Section, Spinner, TopBar } from '../component
 
 export const JERICHO_PHRASE = 'destroy everything';
 export const DESTROY_PHRASE = 'destroy my account now';
+const DESTROY_ATTEMPTS = 3;
+const RETRY_PAUSE_MS = 400;
 
 const matches = (typed: string, phrase: string) => typed.trim().toLowerCase() === phrase;
 
@@ -48,8 +50,26 @@ export function Jericho() {
   const [replacing, setReplacing] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [destroying, setDestroying] = useState(false);
+  const [destroyFailed, setDestroyFailed] = useState(false);
 
   if (destroying) return <Spinner />;
+
+  // The device is shown as fresh only once the wipe really happened; a failed attempt is retried, then reported.
+  const destroy = async () => {
+    setDestroying(true);
+    setDestroyFailed(false);
+    for (let attempt = 0; attempt < DESTROY_ATTEMPTS; attempt++) {
+      try {
+        await naisho.destroyAccount();
+        becomeFresh();
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, RETRY_PAUSE_MS));
+      }
+    }
+    setDestroying(false);
+    setDestroyFailed(true);
+  };
 
   return (
     <>
@@ -89,16 +109,7 @@ export function Jericho() {
           />
         )}
 
-        <DestroyNow
-          onDestroy={async () => {
-            setDestroying(true);
-            try {
-              await naisho.destroyAccount();
-            } finally {
-              becomeFresh();
-            }
-          }}
-        />
+        <DestroyNow onDestroy={destroy} failed={destroyFailed} />
       </div>
       {removing && (
         <ConfirmDialog
@@ -144,14 +155,11 @@ function SetJericho({ onDone }: { onDone: () => void }) {
   return (
     <Section title="Set the Jericho password" tone="danger">
       <form className="flex flex-col gap-4" onSubmit={submit}>
-        <Field label="Your current password" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
-        <Field label="Jericho password" type="password" autoComplete="off" value={jericho} onChange={(e) => setJericho(e.target.value)} hint="At least 8 characters." />
-        <Field label="Repeat Jericho password" type="password" autoComplete="off" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+        <Field label="Your current password" type="password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+        <Field label="Jericho password" type="password" value={jericho} onChange={(e) => setJericho(e.target.value)} hint="At least 8 characters." />
+        <Field label="Repeat Jericho password" type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
         <Field
           label={`To confirm, type “${JERICHO_PHRASE}”`}
-          autoComplete="off"
-          autoCapitalize="off"
-          spellCheck={false}
           value={phrase}
           onChange={(e) => setPhrase(e.target.value)}
           hint="Entering the Jericho password at login destroys your account and all its messages on every device and on the server. It cannot be undone."
@@ -166,13 +174,21 @@ function SetJericho({ onDone }: { onDone: () => void }) {
   );
 }
 
-function DestroyNow({ onDestroy }: { onDestroy: () => void }) {
+function DestroyNow({ onDestroy, failed }: { onDestroy: () => void; failed: boolean }) {
   const [phrase, setPhrase] = useState('');
   const [asking, setAsking] = useState(false);
   return (
     <Section title="Destroy my account now" tone="danger">
       <p className="mb-4 text-[0.95rem] leading-relaxed text-bone-dim">The same as entering the Jericho password: everything listed above happens now.</p>
-      <Field label={`To confirm, type “${DESTROY_PHRASE}”`} autoComplete="off" autoCapitalize="off" spellCheck={false} value={phrase} onChange={(e) => setPhrase(e.target.value)} />
+      <Field label={`To confirm, type “${DESTROY_PHRASE}”`} value={phrase} onChange={(e) => setPhrase(e.target.value)} />
+      {failed && (
+        <div className="mt-4">
+          <ErrorLine>
+            Your account could not be destroyed completely. Nothing is shown as gone until it is. Try again; if it keeps failing, uninstall Naisho from
+            this device.
+          </ErrorLine>
+        </div>
+      )}
       <Button variant="danger" className="mt-4 w-full" disabled={!matches(phrase, DESTROY_PHRASE)} onClick={() => setAsking(true)}>
         Destroy my account
       </Button>

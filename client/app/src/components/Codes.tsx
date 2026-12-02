@@ -7,6 +7,7 @@ import QRCode from 'qrcode';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ShareCode } from '@naisho/crypto/facade';
 import { copyText } from '../platform/native';
+import { useCamera } from './Camera';
 import { Button, ErrorLine, TextArea } from './ui';
 
 export function QrCode({ text, className = '' }: { text: string; className?: string }) {
@@ -73,53 +74,52 @@ export function CodeShare({ code, label }: { code: ShareCode; label: string }) {
 // We deliberately do not use Google ML Kit, which reports usage metrics to Google.
 function WebScanner({ onResult, onClose }: { onResult: (text: string) => void; onClose: () => void }) {
   const video = useRef<HTMLVideoElement>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [live, setLive] = useState(false);
+  const error = useCamera(video, () => setLive(true));
+  const result = useRef(onResult);
+  result.current = onResult;
   useEffect(() => {
-    let stream: MediaStream | null = null;
+    if (!live) return;
     let raf = 0;
     let stopped = false;
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    (async () => {
-      try {
-        const { default: jsQR } = await import('jsqr');
-        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-        if (stopped || !video.current) return;
-        video.current.srcObject = stream;
-        await video.current.play();
-        const tick = () => {
-          const v = video.current;
-          if (stopped || !v || !ctx) return;
-          if (v.videoWidth) {
-            canvas.width = v.videoWidth;
-            canvas.height = v.videoHeight;
-            ctx.drawImage(v, 0, 0);
-            const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const found = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
-            if (found?.data) return onResult(found.data);
-          }
-          raf = requestAnimationFrame(tick);
-        };
-        tick();
-      } catch {
-        setError('The camera is not available. Paste the code instead.');
-      }
-    })();
+    void import('jsqr').then(({ default: jsQR }) => {
+      const tick = () => {
+        const v = video.current;
+        if (stopped || !v || !ctx) return;
+        if (v.videoWidth) {
+          canvas.width = v.videoWidth;
+          canvas.height = v.videoHeight;
+          ctx.drawImage(v, 0, 0);
+          const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const found = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+          if (found?.data) return result.current(found.data);
+        }
+        raf = requestAnimationFrame(tick);
+      };
+      tick();
+    });
     return () => {
       stopped = true;
       cancelAnimationFrame(raf);
-      stream?.getTracks().forEach((t) => t.stop());
     };
-  }, [onResult]);
+  }, [live]);
   return (
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-oil p-4">
       <video ref={video} className="frame aspect-square w-full max-w-sm object-cover" muted playsInline />
-      {error && <ErrorLine>{error}</ErrorLine>}
+      {error && <ErrorLine>{`${error} Paste the code instead.`}</ErrorLine>}
       <Button variant="ghost" onClick={onClose}>
         Cancel
       </Button>
     </div>
   );
+}
+
+/** A scanned QR code: accepted only with the expected prefix, exactly like pasted text. */
+export function checkScanned(raw: string, prefix: string): { ok: true; code: string } | { ok: false; text: string } {
+  const scanned = raw.trim();
+  return scanned.toLowerCase().startsWith(prefix) ? { ok: true, code: scanned } : { ok: false, text: scanned.slice(0, 4096) };
 }
 
 /** Receives a code: scan with the camera, or paste the text. */
@@ -172,7 +172,10 @@ export function CodeInput({
         <WebScanner
           onResult={(r) => {
             setScanning(false);
-            onCode(r.trim());
+            // A scanned code is checked like a pasted one; a code of another kind lands in the field, with the error.
+            const scanned = checkScanned(r, prefix);
+            if (scanned.ok) onCode(scanned.code);
+            else setText(scanned.text);
           }}
           onClose={() => setScanning(false)}
         />

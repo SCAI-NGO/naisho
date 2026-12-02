@@ -18,28 +18,29 @@
     "@aparajita/capacitor-secure-storage": "^7.1.6",
     "@capacitor/android": "^7.6.11",
     "@capacitor/app": "^7.1.2",
-    "@capacitor/camera": "^7.0.5",
     "@capacitor/core": "^7.6.11",
     "@capacitor/filesystem": "^7.1.9",
-    "@capacitor/share": "^7.0.4",
     "@fontsource-variable/syne": "^5.3.0",
     "@fontsource/ibm-plex-mono": "^5.3.0",
     "@fontsource/ibm-plex-sans": "^5.3.0",
     "@naisho/crypto": "workspace:*",
-    "hast-util-from-html-isomorphic": "^2.0.0",
+    "hast-util-from-html": "^2.1.0",
+    "hast-util-to-jsx-runtime": "^2.3.7",
     "hast-util-to-text": "^4.0.5",
     "highlight.js": "^11.12.0",
     "jsqr": "^1.4.0",
-    "katex": "~0.16.47",
+    "katex": "^0.19.1",
     "lowlight": "^3.3.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-markdown": "^10.1.0",
     "react-router": "^7.18.7",
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
     "remark-math": "^6.0.0",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "unified": "^11.0.5",
     "unist-util-visit": "^5.2.0"
   },
   "devDependencies": {
@@ -59,6 +60,6 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
-    "vitest": "^3.2.7"
+    "vitest": "5.1.2"
   }
 }

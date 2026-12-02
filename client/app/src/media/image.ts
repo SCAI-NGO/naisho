@@ -35,9 +35,25 @@ export function fit(width: number, height: number, maxEdge: number): { width: nu
 
 export const browserCodec: ImageCodec = {
   async decode(file) {
-    // `from-image` applies the EXIF orientation to the pixels, so dropping EXIF does not turn photos sideways.
-    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    return { width: bitmap.width, height: bitmap.height, source: bitmap, close: () => bitmap.close() };
+    try {
+      // `from-image` applies the EXIF orientation to the pixels, so dropping EXIF does not turn photos sideways.
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      return { width: bitmap.width, height: bitmap.height, source: bitmap, close: () => bitmap.close() };
+    } catch {
+      // Formats createImageBitmap does not take from a Blob (SVG among them): decode through an <img>, which runs
+      // no scripts and loads nothing else.
+      const url = URL.createObjectURL(file);
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        if (!img.naturalWidth || !img.naturalHeight) throw new Error('no size');
+        return { width: img.naturalWidth, height: img.naturalHeight, source: img, close: () => URL.revokeObjectURL(url) };
+      } catch (e) {
+        URL.revokeObjectURL(url);
+        throw e;
+      }
+    }
   },
   async encode(source, width, height, quality) {
     const canvas = document.createElement('canvas');
@@ -86,8 +102,40 @@ export async function prepareImage(file: Blob, codec: ImageCodec = browserCodec)
   }
 }
 
-export function isImageFile(file: Blob): boolean {
-  return /^image\/(jpeg|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.type);
+const IMAGE_EXTENSION = /\.(jpe?g|jfif|png|apng|gif|webp|bmp|dib|heic|heics|heif|heifs|hif|avif|avifs|tiff?|dng|cr2|cr3|nef|nrw|arw|orf|rw2|raf|srw|pef|raw|svgz?|ico|jxl|jp2)$/i;
+const FTYP_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'mif2', 'avif', 'avis', 'crx ']);
+
+/** True if the first bytes are those of an image format that can carry camera metadata (EXIF, GPS, XMP). */
+export function hasImageSignature(b: Uint8Array): boolean {
+  const at = (i: number, ...bytes: number[]) => bytes.every((x, k) => b[i + k] === x);
+  const text = (i: number, s: string) => at(i, ...Array.from(s, (c) => c.charCodeAt(0)));
+  return (
+    at(0, 0xff, 0xd8, 0xff) || // JPEG
+    at(0, 0x89, 0x50, 0x4e, 0x47) || // PNG
+    text(0, 'GIF8') ||
+    (text(0, 'RIFF') && text(8, 'WEBP')) ||
+    text(0, 'BM') ||
+    at(0, 0x49, 0x49, 0x2a, 0x00) || // TIFF little-endian (also DNG and most camera raw formats)
+    at(0, 0x4d, 0x4d, 0x00, 0x2a) || // TIFF big-endian
+    at(0, 0x49, 0x49, 0x2b, 0x00) || // BigTIFF
+    at(0, 0x4d, 0x4d, 0x00, 0x2b) ||
+    at(0, 0x49, 0x49, 0x55, 0x00) || // Panasonic RW2
+    text(0, 'FUJIFILMCCD-RAW') ||
+    at(0, 0xff, 0x0a) || // JPEG XL codestream
+    at(0, 0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20) || // JPEG XL container
+    at(0, 0x00, 0x00, 0x00, 0x0c, 0x6a, 0x50, 0x20, 0x20) || // JPEG 2000
+    (text(4, 'ftyp') && FTYP_BRANDS.has(String.fromCharCode(b[8] ?? 0, b[9] ?? 0, b[10] ?? 0, b[11] ?? 0))) // HEIC/HEIF/AVIF/CR3
+  );
+}
+
+/**
+ * True if the file must be treated as an image: re-encoded without metadata, or not sent at all. Decided by the
+ * declared type, the name and the file's first bytes, so an image the system did not label is never sent as is.
+ */
+export async function isImageFile(file: Blob): Promise<boolean> {
+  if (/^image\//i.test(file.type)) return true;
+  if (file instanceof File && IMAGE_EXTENSION.test(file.name)) return true;
+  return hasImageSignature(await readBytes(file.slice(0, 32)));
 }
 
 /** File name for a re-encoded image: same stem, .jpg. */
@@ -96,4 +144,4 @@ export function imageName(name: string): string {
   return `${stem}.jpg`;
 }
 
-export const DOCUMENT_HINT = 'Documents can carry author names and other metadata.';
+export const DOCUMENT_HINT = 'Files are sent exactly as they are. Documents can carry author names, location data and other metadata.';

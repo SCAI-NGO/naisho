@@ -14,12 +14,33 @@ export const MAX_HIGHLIGHT_CHARS = 32 * 1024;
 
 /**
  * Inputs shaped to make the Markdown parser slow or recurse deeply (measured: 20 000 nested brackets take seconds,
- * 5 000 nested quotes overflow the stack). Such messages are shown as plain text instead of being parsed.
+ * 5 000 nested quotes overflow the stack, 3 000 list markers on one line block for seconds). Such messages are shown
+ * as plain text instead of being parsed.
  */
 export const MAX_QUOTE_DEPTH = 32;
 export const MAX_INDENT = 128;
 export const MAX_BRACKETS = 2000;
 export const MAX_EMPHASIS_MARKS = 5000;
+/** List and quote containers opened on one line ("- - > 1. x"): each one nests a block in the one before. */
+export const MAX_CONTAINER_DEPTH = 16;
+/** All container markers of a message together. */
+export const MAX_CONTAINER_MARKERS = 5000;
+/** The rendered tree: elements in total and nesting depth. Larger trees are shown as plain text. */
+export const MAX_TREE_NODES = 20_000;
+export const MAX_TREE_DEPTH = 96;
+/** Parsing runs in a worker; if it takes longer than this, the worker is killed and the message shown as plain text. */
+export const RENDER_TIMEOUT_MS = 1500;
+
+// The containers at the start of a line: block quotes (">", no space needed) and list markers ("-", "*", "+", "1.",
+// "1)"), which only open a list when followed by a space or the end of the line.
+const CONTAINERS = /^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$)))+/;
+const CONTAINER = /(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]|$))/g;
+
+/** Number of list and quote containers opened at the start of `line`. */
+export function containerDepth(line: string): number {
+  const m = CONTAINERS.exec(line);
+  return m ? (m[0].match(CONTAINER)?.length ?? 0) : 0;
+}
 
 export function isPathological(text: string): boolean {
   let brackets = 0;
@@ -30,6 +51,7 @@ export function isPathological(text: string): boolean {
     else if (c === 42 /* * */ || c === 95 /* _ */ || c === 126 /* ~ */) marks++;
   }
   if (brackets > MAX_BRACKETS || marks > MAX_EMPHASIS_MARKS) return true;
+  let containers = 0;
   for (const line of text.split('\n')) {
     let depth = 0;
     let indent = 0;
@@ -39,6 +61,10 @@ export function isPathological(text: string): boolean {
       else break;
     }
     if (depth > MAX_QUOTE_DEPTH || indent > MAX_INDENT) return true;
+    const nested = containerDepth(line);
+    if (nested > MAX_CONTAINER_DEPTH) return true;
+    containers += nested;
+    if (containers > MAX_CONTAINER_MARKERS) return true;
   }
   return false;
 }

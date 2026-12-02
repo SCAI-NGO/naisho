@@ -44,7 +44,7 @@ function digits(n: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => String(b % 10)).join('');
 }
 
-function svgDataUrl(hue: number, label: string): string {
+function svgUrl(hue: number, label: string): string {
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="220" viewBox="0 0 320 220">` +
     `<defs><radialGradient id="g" cx="40%" cy="35%" r="80%"><stop offset="0" stop-color="hsl(${hue} 22% 52%)"/>` +
@@ -52,7 +52,9 @@ function svgDataUrl(hue: number, label: string): string {
     `<rect width="320" height="220" fill="url(#g)"/>` +
     `<path d="M0 170 C80 120 140 210 320 140 L320 220 L0 220Z" fill="hsl(${hue} 15% 8% / .7)"/>` +
     `<text x="16" y="204" font-family="sans-serif" font-size="13" fill="#e8e0cf" opacity=".7">${label}</text></svg>`;
-  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  // A blob: URL like the real core's, since the CSP allows no data: images. (jsdom has no createObjectURL.)
+  if (typeof URL.createObjectURL !== 'function') return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  return URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
 }
 
 interface State {
@@ -85,7 +87,7 @@ function seed(): State {
     },
     {
       id: 'm4', chatId: 'chat-ines', senderId: 'c-ines', at: now - 4 * HOUR, state: 'delivered',
-      attachment: { blobId: 'b1', name: 'harbour.jpg', mime: 'image/jpeg', size: 412_331, isImage: true, thumbnail: svgDataUrl(160, 'harbour.jpg') },
+      attachment: { blobId: 'b1', name: 'harbour.jpg', mime: 'image/jpeg', size: 412_331, isImage: true, thumbnail: svgUrl(160, 'harbour.jpg') },
     },
     {
       id: 'm5', chatId: 'chat-ines', senderId: 'c-ines', at: now - 3 * HOUR, state: 'delivered',
@@ -151,7 +153,9 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
   const listeners = new Set<(e: NaishoEvent) => void>();
   const emit = (e: NaishoEvent) => listeners.forEach((l) => l(e));
   let s = seed();
-  let remembered: { instanceUrl: string; loginName: string } | null = null;
+  // Like the core: the remembered login (and with it the instance) lives in the secure store, under 'login'.
+  const remember = (loginName: string) =>
+    options.secureStore.set('login', new TextEncoder().encode(JSON.stringify({ instanceUrl: options.instanceUrl, loginName })));
 
   const requireSession = () => {
     if (!s.session) throw new Error('not logged in');
@@ -164,7 +168,6 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
   });
   const wipe = async () => {
     s = seed();
-    remembered = null;
     await options.secureStore.clear();
   };
   const chat = (id: string) => {
@@ -211,7 +214,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       s.messages = new Map();
       s.devices = [s.devices[0]!];
       s.session = newSession(loginName);
-      remembered = { instanceUrl: options.instanceUrl, loginName };
+      await remember(loginName);
       return s.session;
     },
 
@@ -222,7 +225,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
         return { kind: 'fresh' };
       }
       if (password === 'wrong' || password.length < 4) throw new Error('login failed');
-      remembered = { instanceUrl: options.instanceUrl, loginName };
+      await remember(loginName);
       if (loginName.toLowerCase() === 'newdevice') return { kind: 'link-required' };
       s.session = newSession(loginName);
       return { kind: 'ok', session: s.session };
@@ -231,7 +234,15 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     async logout() {
       s.session = null;
     },
-    rememberedLogin: () => wait(remembered, 0),
+    async rememberedLogin() {
+      const v = await options.secureStore.get('login');
+      if (!v) return null;
+      try {
+        return JSON.parse(new TextDecoder().decode(v)) as { instanceUrl: string; loginName: string };
+      } catch {
+        return null;
+      }
+    },
 
     startDeviceLink(): DeviceLinkOffer {
       let cancelled = false;
@@ -260,7 +271,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
         async complete(onProgress) {
           await wait(null, delayMs * 3);
           await progress(onProgress);
-          s.session = newSession(remembered?.loginName ?? '');
+          s.session = newSession((await naisho.rememberedLogin())?.loginName ?? '');
           return s.session;
         },
         cancel: () => undefined,
@@ -374,7 +385,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       const m = [...s.messages.values()].flat().find((x) => x.id === messageId);
       const a = m?.attachment;
       if (!a || a.expired) throw new Error('attachment expired');
-      if (a.isImage) return { url: a.thumbnail ?? svgDataUrl(200, a.name), name: a.name, mime: a.mime };
+      if (a.isImage) return { url: svgUrl(200, a.name), name: a.name, mime: a.mime }; // fresh: the app revokes it
       const blob = new Blob(['mock attachment'], { type: a.mime });
       return { url: URL.createObjectURL(blob), name: a.name, mime: a.mime };
     },
