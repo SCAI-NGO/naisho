@@ -148,9 +148,13 @@ A **route** is a 32-byte identifier (base64url on the wire). Knowing it is the c
 | Device link | `HKDF(linkSecret, "naisho/v1/link-route")` |
 | Account device signals | random, in account state (wipe signal to own devices) |
 
-Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`.
+Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`. The route's head and the message are written in one transaction that the client cannot interrupt.
 
-**One commit per route:** a route accepts at most one `commit`. After it, any further `app` or `commit` → error `epoch-closed`. Welcome and signal routes take no commits.
+**Sequence numbers** are large: a route's first message gets `UnixMillis × 1000 + 1`, later ones count up by one (audit L4: a head that expired with its messages and comes back must never reuse a number a client's cursor has passed). They stay below 2^53. Clients must not assume they start at 1 or are small; `after=0` still means "from the start".
+
+**One commit per route:** a route accepts at most one `commit`. After it, any further `app` or `commit` → error `epoch-closed`. `welcome` and `signal` are a namespace of their own on the same sequence: always accepted, also after a commit, and they never block one (audit M2: otherwise anyone who knows a group route could freeze it with one signal, and anyone who learnt an inbox route could close it with a commit). Clients ignore `welcome`/`signal` on group routes and `app`/`commit` on inbox, link, trust and signal routes.
+
+**Junk commits.** Only members know a group's route, so only a member can post a commit that the others cannot apply (a garbage or malicious commit) and so stall the group at that epoch; it is a member's denial of service, as disruptive as leaving and no more. Recovery is the clients': a member whose current route holds a commit it cannot apply marks the group stalled; the member with the smallest identity key creates a new MLS group with the remaining trusted members (Welcomes to their devices, §6.2, unanimity not needed for existing members) and the stalled group is archived locally. The server does not judge commits.
 
 ### 5.1 WebSocket `/api/v1/ws`
 
@@ -178,7 +182,7 @@ Server → client:
 | `{ t: "revoked", w }` | SSK wrap `w` was deleted |
 | `{ t: "pong" }` | |
 
-HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
+HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
 
 A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way.
 

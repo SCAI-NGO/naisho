@@ -12,8 +12,15 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
 {
     public static readonly string[] Kinds = ["app", "commit", "welcome", "signal"];
     public const int MaxBacklogPage = 500;
+    /// <summary>The bodies one page of <see cref="ReadAsync"/> carries at most (audit M5); a page holds at least one
+    /// message, so every message can be read.</summary>
+    public const long MaxPageBytes = 8L << 20;
 
     public static bool IsKind(string? kind) => kind is not null && Kinds.Contains(kind);
+
+    /// <summary>The one-commit rule applies to these kinds only (spec §5): welcome and signal are a namespace of
+    /// their own on the same route, never closed by a commit and never blocking one (audit M2).</summary>
+    public static bool IsGroupKind(string kind) => kind is "app" or "commit";
 
     // Publishing to one route is serialised (one server process per instance): a sequence number is allocated
     // before its message is stored, so without this a later message could be stored and delivered before an
@@ -34,52 +41,54 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
         finally { stripe.Release(); }
     }
 
+    /// <summary>The first sequence number of a new head: time-based (Unix milliseconds × 1000), so a head that expired
+    /// and comes back never reuses a number a client's cursor has already passed (audit L4). Stays below 2^53 (a
+    /// JavaScript number) for the next two centuries.</summary>
+    public long FirstSeq() => time.GetUtcNow().ToUnixTimeMilliseconds() * 1000;
+
     private async Task<(long Seq, string? Error)> PublishLockedAsync(byte[] route, string kind, byte[] body, CancellationToken ct)
     {
+        // Under the route's lock: nothing else changes this head meanwhile.
+        var head = await db.RouteHeads.Find(h => h.Id == route).FirstOrDefaultAsync(ct);
+        var group = IsGroupKind(kind);
+        if (group && head is { Committed: true }) return (0, "epoch-closed");
+
         var now = time.GetUtcNow().UtcDateTime;
-        // The head allocates sequence numbers and enforces one commit per route: the filter matches only a route that
-        // can take this kind; when it cannot, the upsert collides with the existing head (duplicate key) instead.
-        var filter = Builders<RouteHeadDoc>.Filter.Eq(h => h.Id, route);
-        var update = Builders<RouteHeadDoc>.Update.Inc(h => h.Seq, 1).Set(h => h.UpdatedAt, now);
-        switch (kind)
-        {
-            case "app":
-                filter &= Builders<RouteHeadDoc>.Filter.Ne(h => h.Committed, true);
-                break;
-            case "commit":
-                filter &= Builders<RouteHeadDoc>.Filter.Ne(h => h.Committed, true) & Builders<RouteHeadDoc>.Filter.Ne(h => h.Plain, true);
-                update = update.Set(h => h.Committed, true);
-                break;
-            default:
-                update = update.Set(h => h.Plain, true);
-                break;
-        }
+        var seq = Math.Max(head?.Seq ?? 0, head is null ? FirstSeq() : 0) + 1;
+        var message = new MessageDoc { Route = route, Seq = seq, Kind = kind, Body = body, CreatedAt = now };
+        var update = Builders<RouteHeadDoc>.Update.Set(h => h.Seq, seq).Set(h => h.UpdatedAt, now);
+        if (kind == "commit") update = update.Set(h => h.Committed, true);
 
-        RouteHeadDoc? head = null;
-        for (var attempt = 0; head is null; attempt++)
+        // The head and the message together or not at all, and not stopped halfway by a client that hangs up: a head
+        // marked committed without its commit would close the route for good (audit M2).
+        await db.InTransactionAsync(async (tx, c) =>
         {
-            try
-            {
-                head = await db.RouteHeads.FindOneAndUpdateAsync(filter, update,
-                    new FindOneAndUpdateOptions<RouteHeadDoc> { IsUpsert = true, ReturnDocument = ReturnDocument.After }, ct);
-            }
-            catch (MongoException e) when (Db.IsDuplicateKey(e))
-            {
-                var existing = await db.RouteHeads.Find(h => h.Id == route).FirstOrDefaultAsync(ct);
-                if (existing is { Committed: true }) return (0, "epoch-closed");
-                if (existing is { Plain: true } && kind == "commit") return (0, "bad-request");
-                // Two first posts raced to create the head: the loser simply tries again.
-                if (attempt >= 2) return (0, "bad-request");
-            }
-        }
-
-        var message = new MessageDoc { Route = route, Seq = head.Seq, Kind = kind, Body = body, CreatedAt = now };
-        await db.Messages.InsertOneAsync(message, cancellationToken: ct);
+            await db.RouteHeads.UpdateOneAsync(tx, h => h.Id == route, update, new UpdateOptions { IsUpsert = true }, c);
+            await db.Messages.InsertOneAsync(tx, message, cancellationToken: c);
+            return true;
+        }, CancellationToken.None);
         hub.Deliver(message);
         push.Wake(route);
         return (message.Seq, null);
     }
 
-    public Task<List<MessageDoc>> ReadAsync(byte[] route, long after, int limit, CancellationToken ct) =>
-        db.Messages.Find(m => m.Route == route && m.Seq > after).SortBy(m => m.Seq).Limit(limit).ToListAsync(ct);
+    /// <summary>Messages after <paramref name="after"/>, at most <paramref name="limit"/> and at most
+    /// <see cref="MaxPageBytes"/> of bodies (but always at least one).</summary>
+    public async Task<List<MessageDoc>> ReadAsync(byte[] route, long after, int limit, CancellationToken ct)
+    {
+        var page = new List<MessageDoc>();
+        long bytes = 0;
+        using var cursor = await db.Messages.Find(m => m.Route == route && m.Seq > after, new FindOptions { BatchSize = 64 })
+            .SortBy(m => m.Seq).Limit(limit).ToCursorAsync(ct);
+        while (await cursor.MoveNextAsync(ct))
+        {
+            foreach (var m in cursor.Current)
+            {
+                if (page.Count > 0 && bytes + m.Body.Length > MaxPageBytes) return page;
+                bytes += m.Body.Length;
+                page.Add(m);
+            }
+        }
+        return page;
+    }
 }

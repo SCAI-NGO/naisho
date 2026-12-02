@@ -25,13 +25,15 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
         var user = await UserAsync();
         using var client = api.Client(user.Session);
         var route = TestApi.Random(32);
+        var seqs = new List<long>();
         for (var i = 1; i <= 5; i++)
         {
             var posted = await TestApi.Json(await PostAsync(client, route, "app", [(byte)i]));
-            Assert.Equal(i, (long)posted["s"]!);
+            seqs.Add((long)posted["s"]!);
         }
-        var after2 = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(route)}?after=2"))).AsArray();
-        Assert.Equal([3L, 4L, 5L], after2.Select(m => (long)m!["s"]!).ToArray());
+        Assert.Equal(Enumerable.Range(0, 5).Select(i => seqs[0] + i), seqs);
+        var after2 = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(route)}?after={seqs[1]}"))).AsArray();
+        Assert.Equal(seqs[2..], after2.Select(m => (long)m!["s"]!).ToArray());
         Assert.Equal(TestApi.B64([3]), (string)after2[0]!["b"]!);
         Assert.Equal("app", (string)after2[0]!["k"]!);
         Assert.True((long)after2[0]!["at"]! > 0);
@@ -70,15 +72,60 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
         Assert.All(results.Where(s => s != HttpStatusCode.OK), s => Assert.Equal(HttpStatusCode.Conflict, s));
     }
 
+    /// <summary>Audit M2: welcome and signal are a namespace of their own. Someone who knows a group route cannot
+    /// freeze it with a signal, and nobody can close an inbox with a commit.</summary>
     [Fact]
-    public async Task Welcome_and_signal_routes_take_no_commit()
+    public async Task Welcome_and_signal_neither_block_a_commit_nor_are_closed_by_one()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var group = TestApi.Random(32);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, group, "app", [1])).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, group, "signal", [2])).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, group, "commit", [3])).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await PostAsync(client, group, "app", [4])).StatusCode);
+
+        var inbox = TestApi.Random(32);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, inbox, "welcome", [1])).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, inbox, "commit", [2])).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, inbox, "welcome", [3])).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, inbox, "signal", [4])).StatusCode);
+        var stored = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(inbox)}"))).AsArray();
+        Assert.Equal(["welcome", "commit", "welcome", "signal"], stored.Select(m => (string)m!["k"]!).ToArray());
+    }
+
+    /// <summary>Audit L4: a head removed by its TTL comes back with numbers above every earlier one, so a client's
+    /// cursor never skips a new message.</summary>
+    [Fact]
+    public async Task A_head_that_expired_never_reuses_sequence_numbers()
     {
         var user = await UserAsync();
         using var client = api.Client(user.Session);
         var route = TestApi.Random(32);
-        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "welcome", [1])).StatusCode);
-        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync(client, route, "commit", [2])).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "welcome", [3])).StatusCode);
+        var first = (long)(await TestApi.Json(await PostAsync(client, route, "app", [1])))["s"]!;
+        Assert.True(first > 1_000_000_000_000_000L);
+        await factory.Db.RouteHeads.DeleteOneAsync(h => h.Id == route);
+        await Task.Delay(5);
+        var second = (long)(await TestApi.Json(await PostAsync(client, route, "app", [2])))["s"]!;
+        Assert.True(second > first);
+        var after = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(route)}?after={first}"))).AsArray();
+        Assert.Single(after);
+    }
+
+    /// <summary>Audit M5: one page of a route carries at most 8 MiB of bodies, and never none.</summary>
+    [Fact]
+    public async Task A_page_is_bounded_by_bytes()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        var body = TestApi.Random(256 * 1024);
+        for (var i = 0; i < 40; i++) Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "app", body)).StatusCode);
+        var page = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(route)}"))).AsArray();
+        Assert.Equal(32, page.Count);
+        var last = (long)page[^1]!["s"]!;
+        var rest = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(route)}?after={last}"))).AsArray();
+        Assert.Equal(8, rest.Count);
     }
 
     [Fact]
@@ -151,38 +198,38 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
         var user = await UserAsync();
         using var client = api.Client(user.Session);
         var route = TestApi.Random(32);
-        await PostAsync(client, route, "app", [1]);
+        var s1 = (long)(await TestApi.Json(await PostAsync(client, route, "app", [1])))["s"]!;
         await PostAsync(client, route, "app", [2]);
 
         await using var a = await WsClient.AuthenticatedAsync(factory, user.Session);
         await using var b = await WsClient.AuthenticatedAsync(factory, user.Session);
         await a.SubscribeAsync(route, after: 0);
-        await b.SubscribeAsync(route, after: 1);
-        Assert.Equal(1L, (await a.ReceiveAsync())["s"]);
-        Assert.Equal(2L, (await a.ReceiveAsync())["s"]);
-        Assert.Equal(2L, (await b.ReceiveAsync())["s"]);
+        await b.SubscribeAsync(route, after: s1);
+        Assert.Equal(s1, (await a.ReceiveAsync())["s"]);
+        Assert.Equal(s1 + 1, (await a.ReceiveAsync())["s"]);
+        Assert.Equal(s1 + 1, (await b.ReceiveAsync())["s"]);
 
         // Live: published over the socket by a, received by both; a gets its ack.
         await a.PublishAsync(7, route, "app", [3, 3, 3]);
         var gotA = new List<Dictionary<string, object?>> { await a.ReceiveAsync(), await a.ReceiveAsync() };
         var ack = gotA.Single(f => (string)f["t"]! == "ack");
         Assert.Equal(7L, ack["id"]);
-        Assert.Equal(3L, ack["s"]);
+        Assert.Equal(s1 + 2, ack["s"]);
         var msgA = gotA.Single(f => (string)f["t"]! == "msg");
         var msgB = await b.ReceiveAsync();
         foreach (var m in new[] { msgA, msgB })
         {
             Assert.Equal("msg", m["t"]);
             Assert.Equal(route, (byte[])m["r"]!);
-            Assert.Equal(3L, m["s"]);
+            Assert.Equal(s1 + 2, m["s"]);
             Assert.Equal("app", m["k"]);
             Assert.Equal(new byte[] { 3, 3, 3 }, (byte[])m["b"]!);
         }
 
         // An HTTP post reaches the sockets as well.
         await PostAsync(client, route, "commit", [4]);
-        Assert.Equal(4L, (await a.ReceiveAsync())["s"]);
-        Assert.Equal(4L, (await b.ReceiveAsync())["s"]);
+        Assert.Equal(s1 + 3, (await a.ReceiveAsync())["s"]);
+        Assert.Equal(s1 + 3, (await b.ReceiveAsync())["s"]);
         // After the commit the socket answers epoch-closed.
         await b.PublishAsync(8, route, "app", [5]);
         var nack = await b.ReceiveAsync();
@@ -209,7 +256,7 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
         Assert.All(await Task.WhenAll(posts), s => Assert.Equal(HttpStatusCode.OK, s));
         var seqs = new List<long>();
         for (var i = 0; i < count; i++) seqs.Add((long)(await socket.ReceiveAsync())["s"]!);
-        Assert.Equal(Enumerable.Range(1, count).Select(i => (long)i), seqs);
+        Assert.Equal(Enumerable.Range(0, count).Select(i => seqs[0] + i), seqs);
     }
 
     [Fact]

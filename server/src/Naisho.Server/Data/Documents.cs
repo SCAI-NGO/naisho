@@ -77,14 +77,15 @@ public sealed class LoginDoc
     public DateTime ExpiresAt { get; set; }
 }
 
+[BsonIgnoreExtraElements]
 public sealed class RouteHeadDoc
 {
     [BsonId] public byte[] Id { get; set; } = [];
+    /// <summary>The last sequence number; a new head starts at Unix milliseconds × 1000 (audit L4).</summary>
     public long Seq { get; set; }
-    /// <summary>The route took its one commit (spec §5): no further app message or commit.</summary>
+    /// <summary>The route took its one commit (spec §5): no further app message or commit. Welcome and signal are
+    /// not affected (audit M2).</summary>
     public bool Committed { get; set; }
-    /// <summary>The route carried a welcome or a signal: it takes no commit.</summary>
-    public bool Plain { get; set; }
     public DateTime UpdatedAt { get; set; }
 }
 

@@ -38,8 +38,8 @@ something open, and the places where it deviates. Each wants either a line in th
   unauthenticated sockets per address, 512 in all; 4 sockets per session, 16 per account; an 8 MiB outgoing byte
   budget per socket; 30 s per frame send; WebSocket keep-alive timeout 60 s. Kestrel: 8192 connections, 4096
   upgraded.
-- **Kinds per route.** `app` and `commit` follow the one-commit rule. A route that carried a `welcome` or `signal`
-  takes no `commit` (→ `bad-request`); `welcome`/`signal` are accepted on any route, also after a commit.
+- **Kinds per route.** `app` and `commit` follow the one-commit rule; `welcome`/`signal` are accepted on any route,
+  also after a commit, and never block a commit (spec §5, audit M2).
 - **`GET /api/v1/instance`** → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`.
 - **`GET /api/v1/account`** → `{ usageBytes, quotaBytes }` exactly as specified (no `isAdmin`: the login answer has it).
 - **Blobs.** `chunkSize` 1 KiB–1 MiB; every chunk but the last is exactly `chunkSize` bytes, the last exactly the
