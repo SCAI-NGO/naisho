@@ -94,15 +94,15 @@ export function Chat() {
           write here could be read by them.
         </div>
       )}
-        <div className="flex-1 overflow-y-auto px-3 py-4">
-          {messages?.length === 0 && <EmptyState title="Nothing here yet">Messages disappear after the instance’s retention period.</EmptyState>}
-          <ol className="flex flex-col gap-2.5">
-            {messages?.map((m) => (
-              <MessageBubble key={m.id} message={m} senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null} />
-            ))}
-          </ol>
-          <div ref={bottom} />
-        </div>
+      <div className="flex-1 overflow-y-auto px-3 py-4">
+        {messages?.length === 0 && <EmptyState title="Nothing here yet">Messages disappear after the instance’s retention period.</EmptyState>}
+        <ol className="flex flex-col gap-2.5">
+          {messages?.map((m) => (
+            <MessageBubble key={m.id} message={m} senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null} />
+          ))}
+        </ol>
+        <div ref={bottom} />
+      </div>
       {chat && <Composer chat={chat} onError={(t) => toast(t, 'alert')} />}
       {adding && chat && contacts && (
         <AddMember
