@@ -249,6 +249,26 @@ describe('groups and chats', () => {
     expect(await screen.findByText('now')).toBeInTheDocument();
   });
 
+  it('never sends an unlabelled image as a document, with its metadata', async () => {
+    const { container } = await readyAs('mara', '/chat/chat-ines');
+    await screen.findByText('See you at the usual place.');
+    const jpeg = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 0, 16, ...Array(40).fill(0)])], 'upload', { type: 'application/octet-stream' });
+    const input = container.ownerDocument.querySelector('input[type=file]:not([accept])') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [jpeg] } });
+    // jsdom cannot decode images, so the re-encode fails and the original must not go out either.
+    expect(await screen.findByText(/This image could not be prepared, so it was not sent/)).toBeInTheDocument();
+    expect(screen.queryByText('Send this file?')).toBeNull();
+  });
+
+  it('warns that documents are sent with their metadata, location data included', async () => {
+    const { container } = await readyAs('mara', '/chat/chat-ines');
+    await screen.findByText('See you at the usual place.');
+    const input = container.ownerDocument.querySelector('input[type=file]:not([accept])') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File(['%PDF-1.7 hello'], 'minutes.pdf', { type: 'application/pdf' })] } });
+    expect(await screen.findByText('Send this file?')).toBeInTheDocument();
+    expect(screen.getByText(/location data/)).toBeInTheDocument();
+  });
+
   it('disables sending in a group where someone untrusted was added', async () => {
     await readyAs('mara', '/chat/chat-allotment');
     expect(await screen.findByRole('alert')).toHaveTextContent('Someone you have not trusted was added to this group.');

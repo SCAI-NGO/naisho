@@ -293,14 +293,21 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
       prepared = await prepareImage(file);
     } catch {
       // Never fall back to sending the original: it may carry location data.
-      return onError('This image could not be prepared, so it was not sent.');
+      return onError('This image could not be prepared, so it was not sent. The original may carry location data.');
     }
     await upload(prepared.image, imageName(file.name), prepared.thumbnail);
   };
 
-  const picked = (file: File | undefined) => {
+  const picked = async (file: File | undefined) => {
     if (!file) return;
-    if (isImageFile(file)) void sendImage(file);
+    // Anything that looks like an image by type, name or content is re-encoded or refused, never sent as is.
+    let image = true;
+    try {
+      image = await isImageFile(file);
+    } catch {
+      // Unreadable: treat it as an image, which then fails to decode and is not sent.
+    }
+    if (image) void sendImage(file);
     else setPendingDoc(file);
   };
 
@@ -336,8 +343,8 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
         />
         <IconButton label="Send" onClick={send} disabled={disabled || sending || !text.trim() || bytes > MAX_TEXT_BYTES} primary d="M4 12l16-8-6 16-2.5-6.5z" />
       </div>
-      <input ref={fileInput} type="file" className="hidden" onChange={(e) => (picked(e.target.files?.[0]), (e.target.value = ''))} />
-      <input ref={cameraInput} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => (picked(e.target.files?.[0]), (e.target.value = ''))} />
+      <input ref={fileInput} type="file" className="hidden" onChange={(e) => (void picked(e.target.files?.[0]), (e.target.value = ''))} />
+      <input ref={cameraInput} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => (void picked(e.target.files?.[0]), (e.target.value = ''))} />
       {pendingDoc && (
         <ConfirmDialog
           title="Send this file?"

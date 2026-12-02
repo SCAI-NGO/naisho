@@ -134,10 +134,27 @@ describe('image pipeline', () => {
     await expect(prepareImage(new Blob(['x'], { type: 'image/jpeg' }), broken)).rejects.toThrow();
   });
 
-  it('recognises images and renames them to .jpg', () => {
-    expect(isImageFile(new File([''], 'a.png', { type: 'image/png' }))).toBe(true);
-    expect(isImageFile(new File([''], 'a.svg', { type: 'image/svg+xml' }))).toBe(false);
-    expect(isImageFile(new File([''], 'a.pdf', { type: 'application/pdf' }))).toBe(false);
+  it('recognises images by type, name and content, and renames them to .jpg', async () => {
+    expect(await isImageFile(new File([''], 'a.png', { type: 'image/png' }))).toBe(true);
+    expect(await isImageFile(new File([''], 'a.svg', { type: 'image/svg+xml' }))).toBe(true);
+    expect(await isImageFile(new File([''], 'x', { type: 'image/x-adobe-dng' }))).toBe(true);
+    expect(await isImageFile(new File([''], 'IMG_1.HEIC'))).toBe(true);
+    expect(await isImageFile(new File(['%PDF-1.7'], 'a.pdf', { type: 'application/pdf' }))).toBe(false);
+    expect(await isImageFile(new File(['hello'], 'notes.txt', { type: 'text/plain' }))).toBe(false);
+    // Unlabelled or mislabelled images, recognised by their first bytes (audit finding 3).
+    const unlabelled = (bytes: number[]) => isImageFile(new File([new Uint8Array(bytes)], 'upload', { type: 'application/octet-stream' }));
+    const pad = (b: number[]) => [...b, ...new Array(24).fill(0)];
+    expect(await unlabelled(Array.from(jpegWithGps()))).toBe(true);
+    expect(await unlabelled(pad([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+    expect(await unlabelled(pad(ascii('GIF89a')))).toBe(true);
+    expect(await unlabelled(pad([...ascii('RIFF'), 0, 0, 0, 0, ...ascii('WEBP')]))).toBe(true);
+    expect(await unlabelled(pad(ascii('BM')))).toBe(true);
+    expect(await unlabelled(pad([0x49, 0x49, 0x2a, 0x00]))).toBe(true); // TIFF / DNG
+    expect(await unlabelled(pad([0x4d, 0x4d, 0x00, 0x2a]))).toBe(true);
+    for (const brand of ['heic', 'mif1', 'avif'])
+      expect(await unlabelled(pad([0, 0, 0, 0x18, ...ascii('ftyp'), ...ascii(brand)]))).toBe(true);
+    expect(await unlabelled(pad([0, 0, 0, 0x18, ...ascii('ftyp'), ...ascii('isom')]))).toBe(false); // MP4 video
+    expect(await unlabelled(pad(ascii('PK')))).toBe(false);
     expect(imageName('IMG_2041.HEIC')).toBe('IMG_2041.jpg');
     expect(imageName('.hidden')).toBe('image.jpg');
   });
