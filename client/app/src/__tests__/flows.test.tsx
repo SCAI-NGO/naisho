@@ -201,6 +201,7 @@ describe('Jericho setup', () => {
     expect(destroy).toBeDisabled();
     type(/To confirm, type “destroy my account now”/, 'destroy my account now');
     fireEvent.click(destroy);
+    type('Your password', 'correct horse battery');
     click('Destroy it');
     expect(await screen.findByRole('button', { name: 'Join with an invite code' })).toBeInTheDocument();
     expect(await remembered()).toBeNull();
@@ -213,14 +214,15 @@ describe('Jericho failure paths', () => {
     let calls = 0;
     await readyAs('mara', '/settings/jericho', (n) => {
       const real = n.destroyAccount.bind(n);
-      n.destroyAccount = async () => {
+      n.destroyAccount = async (password) => {
         if (++calls < 3) throw new Error('wipe failed');
-        return real();
+        return real(password);
       };
     });
     const destroy = await screen.findByRole('button', { name: 'Destroy my account' });
     type(/To confirm, type “destroy my account now”/, 'destroy my account now');
     fireEvent.click(destroy);
+    type('Your password', 'correct horse battery');
     click('Destroy it');
     expect(await screen.findByRole('button', { name: 'Join with an invite code' }, { timeout: 4000 })).toBeInTheDocument();
     expect(calls).toBe(3);
@@ -237,6 +239,7 @@ describe('Jericho failure paths', () => {
     const destroy = await screen.findByRole('button', { name: 'Destroy my account' });
     type(/To confirm, type “destroy my account now”/, 'destroy my account now');
     fireEvent.click(destroy);
+    type('Your password', 'correct horse battery');
     click('Destroy it');
     expect(await screen.findByText(/could not be destroyed completely/, undefined, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Join with an invite code' })).toBeNull();

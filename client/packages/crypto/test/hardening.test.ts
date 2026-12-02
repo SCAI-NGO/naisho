@@ -274,7 +274,11 @@ describe('M2: device link codes cannot be ground', () => {
     const wrong = String((Number(shownA.confirmationCode) + 1) % 1_000_000).padStart(6, '0');
     await expect(offer.approve('pw-alice', wrong)).rejects.toThrow('link-code-mismatch');
     expect([...server.devices.values()].filter((d) => d.pending)).toHaveLength(1);
-    join.cancel();
+    // A typo in the code or the password leaves the offer usable: the right code and password still link.
+    await expect(offer.approve('not-the-password', shownA.confirmationCode)).rejects.toThrow('wrong-password');
+    const [, session] = await Promise.all([offer.approve('pw-alice', shownA.confirmationCode), join.complete()]);
+    expect((await a.n.devices()).map((d) => d.deviceId)).toContain(session.deviceId);
+    expect([...server.devices.values()].filter((d) => d.pending)).toHaveLength(0);
   });
 
   it('refuses a reveal that does not match the commitment (a man in the middle who knows the link secret)', async () => {

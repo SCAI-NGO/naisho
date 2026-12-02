@@ -6,7 +6,8 @@ import type { DeviceInfo, DeviceLinkOffer } from '@naisho/crypto/facade';
 import { useApp, useNaisho, useSession } from '../core/app';
 import { useLive } from '../core/useLive';
 import { CodeShare } from '../components/Codes';
-import { ConfirmDialog } from '../components/Dialog';
+import { PasswordDialog } from '../components/Dialog';
+import { errorCode, WRONG_PASSWORD } from '../core/errors';
 import { Button, ErrorLine, Field, formatBytes, Section, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
 import { MIN_PASSWORD } from './Onboarding';
@@ -109,21 +110,25 @@ function Devices() {
       </Link>
       <p className="mt-2 text-xs leading-relaxed text-bone-faint">If you lose your only device, the account is lost with it. A second device keeps it alive.</p>
       {removing && (
-        <ConfirmDialog
+        <PasswordDialog
           title="Remove this device?"
           confirmLabel="Remove"
           tone="danger"
+          failure="The device was not removed completely. Try again."
           onCancel={() => setRemoving(null)}
-          onConfirm={async () => {
-            await naisho.removeDevice(removing.deviceId);
+          onSubmit={async (password) => {
+            try {
+              await naisho.removeDevice(removing.deviceId, password);
+            } finally {
+              reload();
+            }
             setRemoving(null);
-            reload();
           }}
         >
           <p className="text-bone-dim">
             <span className="font-mono text-bone">{removing.deviceId.slice(0, 12)}</span> loses access at once. What is stored on it stays encrypted and can no longer be opened.
           </p>
-        </ConfirmDialog>
+        </PasswordDialog>
       )}
     </Section>
   );
@@ -133,7 +138,9 @@ export function LinkDevice() {
   const naisho = useNaisho();
   const offer = useRef<DeviceLinkOffer | null>(null);
   const [stage, setStage] = useState<'show' | 'compare' | 'transfer' | 'done' | 'failed'>('show');
-  const [confirmation, setConfirmation] = useState('');
+  const [typed, setTyped] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
   const [attempt, setAttempt] = useState(0);
 
@@ -141,23 +148,36 @@ export function LinkDevice() {
     const o = naisho.startDeviceLink();
     offer.current = o;
     setStage('show');
+    setTyped('');
+    setPassword('');
+    setError(null);
+    // The number is not shown here: the user types the one the new device shows (a tap on "matches" could approve a
+    // device that is not theirs).
     o.waitForDevice().then(
-      ({ confirmationCode }) => {
-        setConfirmation(confirmationCode);
-        setStage('compare');
-      },
+      () => setStage('compare'),
       () => setStage((s) => (s === 'show' ? 'failed' : s)),
     );
     return () => o.cancel();
   }, [naisho, attempt]);
 
-  const approve = async () => {
+  const digits = typed.replace(/\D/g, '');
+  const approve = async (e: FormEvent) => {
+    e.preventDefault();
+    if (digits.length !== 6 || !password) return;
     setStage('transfer');
+    setProgress(0);
+    setError(null);
     try {
-      await offer.current!.approve(setProgress);
+      await offer.current!.approve(password, digits, setProgress);
       setStage('done');
-    } catch {
-      setStage('failed');
+    } catch (err) {
+      const code = errorCode(err);
+      if (code === 'wiped') return;
+      setPassword('');
+      if (code === 'wrong-password' || code === 'link-code-mismatch') {
+        setError(code === 'wrong-password' ? WRONG_PASSWORD : 'That number is not the one on the new device. Check it and type it again.');
+        setStage('compare');
+      } else setStage('failed');
     }
   };
 
@@ -172,18 +192,28 @@ export function LinkDevice() {
           </Section>
         )}
         {stage === 'compare' && (
-          <Section title="Compare">
-            <p className="text-[0.95rem] leading-relaxed text-bone-dim">Does the new device show exactly this number?</p>
-            <p data-testid="link-confirmation" className="my-6 text-center font-mono text-4xl tracking-[0.3em] text-bone">
-              {confirmation}
-            </p>
-            <div className="flex flex-col gap-3">
-              <Button onClick={approve}>It matches — link it</Button>
-              <Button variant="ghost" onClick={() => setAttempt((a) => a + 1)}>
-                It differs — cancel
+          <Section title="Confirm">
+            <form className="flex flex-col gap-4" onSubmit={approve}>
+              <p className="text-[0.95rem] leading-relaxed text-bone-dim">The new device now shows a six-digit number. Type it here, with your password.</p>
+              <Field
+                label="Number on the new device"
+                inputMode="numeric"
+                maxLength={7}
+                value={typed}
+                onChange={(e) => setTyped(e.target.value)}
+              />
+              <Field label="Your password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+              {error && <ErrorLine>{error}</ErrorLine>}
+              <Button type="submit" disabled={digits.length !== 6 || !password}>
+                Link it
               </Button>
-            </div>
-            <p className="mt-3 text-xs leading-relaxed text-bone-faint">Linking copies your keys, contacts and recent messages to the new device.</p>
+              <Button variant="ghost" onClick={() => setAttempt((a) => a + 1)}>
+                Cancel
+              </Button>
+              <p className="text-xs leading-relaxed text-bone-faint">
+                Linking copies your keys, contacts and recent messages to the new device. If the number never fits, cancel: the device asking may not be yours.
+              </p>
+            </form>
           </Section>
         )}
         {stage === 'transfer' && (
@@ -218,7 +248,7 @@ function ChangePassword() {
   const [old, setOld] = useState('');
   const [next, setNext] = useState('');
   const [repeat, setRepeat] = useState('');
-  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'error'>('idle');
+  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'error' | 'wrong'>('idle');
   if (!open)
     return (
       <Button variant="ghost" onClick={() => setOpen(true)}>
@@ -236,8 +266,8 @@ function ChangePassword() {
       setOld('');
       setNext('');
       setRepeat('');
-    } catch {
-      setState('error');
+    } catch (err) {
+      setState(errorCode(err) === 'wrong-password' ? 'wrong' : 'error');
     }
   };
   return (
@@ -245,6 +275,7 @@ function ChangePassword() {
       <Field label="Current password" type="password" value={old} onChange={(e) => setOld(e.target.value)} />
       <Field label="New password" type="password" value={next} onChange={(e) => setNext(e.target.value)} hint={`At least ${MIN_PASSWORD} characters.`} />
       <Field label="Repeat new password" type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+      {state === 'wrong' && <ErrorLine>{WRONG_PASSWORD}</ErrorLine>}
       {state === 'error' && <ErrorLine>The password was not changed. Check the current password.</ErrorLine>}
       {state === 'done' && <p className="text-sm text-verdigris-bright">Password changed on all your devices.</p>}
       <div className="flex gap-3">

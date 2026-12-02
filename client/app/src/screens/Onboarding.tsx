@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useApp } from '../core/app';
+import { errorCode } from '../core/errors';
 import { instanceFromInvite } from '../core/naisho';
 import { CodeInput } from '../components/Codes';
 import { Mark, Sinew } from '../components/Ornaments';
@@ -90,9 +91,13 @@ function CreateAccount({ invite, onBack }: { invite: string; onBack: () => void 
     setError(null);
     try {
       await register(invite, loginName.trim(), password, displayName.trim());
-    } catch {
+    } catch (err) {
       setBusy(false);
-      setError('That did not work. The code may have expired or been used already, or the login name is taken.');
+      if (errorCode(err) === 'login-name-taken') {
+        // The invite is not used up by this: choose another name and register again.
+        setLoginName('');
+        setError('That login name is taken. Choose another.');
+      } else setError('That did not work. The code may have expired or been used already.');
     }
   };
 

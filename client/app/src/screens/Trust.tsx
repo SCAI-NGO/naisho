@@ -6,11 +6,12 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import type { Contact, TrustExchange } from '@naisho/crypto/facade';
 import { useNaisho } from '../core/app';
+import { errorCode } from '../core/errors';
 import { cleanName } from '../core/text';
 import { CodeInput, CodeShare, SafetyCode } from '../components/Codes';
 import { Button, ErrorLine, Field, Section, Spinner, TopBar } from '../components/ui';
 
-type Stage = { kind: 'loading' } | { kind: 'exchange' } | { kind: 'compare'; safetyCode: string } | { kind: 'waiting' } | { kind: 'done'; contact: Contact } | { kind: 'failed' };
+type Stage = { kind: 'loading' } | { kind: 'exchange' } | { kind: 'compare'; safetyCode: string } | { kind: 'waiting' } | { kind: 'done'; contact: Contact } | { kind: 'failed'; mismatch?: boolean };
 
 export function Trust() {
   const naisho = useNaisho();
@@ -60,8 +61,8 @@ export function Trust() {
     try {
       const contact = await exchange.current!.confirm(name.trim() || undefined);
       setStage({ kind: 'done', contact });
-    } catch {
-      setStage({ kind: 'failed' });
+    } catch (e) {
+      setStage({ kind: 'failed', mismatch: errorCode(e) === 'trust-mismatch' });
     }
   };
 
@@ -114,7 +115,7 @@ export function Trust() {
         )}
         {stage.kind === 'failed' && (
           <Section title="Not finished">
-            <ErrorLine>The exchange did not complete. Nothing was saved. Start again together.</ErrorLine>
+            <ErrorLine>{stage.mismatch ? 'The codes don’t match. Start again, in person.' : 'The exchange did not complete. Nothing was saved. Start again together.'}</ErrorLine>
             <Button className="mt-4" onClick={restart}>
               Start again
             </Button>

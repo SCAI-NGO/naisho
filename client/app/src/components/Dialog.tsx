@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Button } from './ui';
+import { errorCode, WRONG_PASSWORD } from '../core/errors';
+import { Button, ErrorLine, Field } from './ui';
 
 export function Dialog({ title, children, onClose, tone = 'normal' }: { title: string; children: ReactNode; onClose: () => void; tone?: 'normal' | 'danger' }) {
   const id = useId();
@@ -65,6 +66,69 @@ export function ConfirmDialog({
           {confirmLabel}
         </Button>
       </div>
+    </Dialog>
+  );
+}
+
+/**
+ * Asks for the current password before a sensitive step (the core re-authenticates with it, spec §4.5). A wrong
+ * password gets one calm, generic line; the dialog stays open for another try. After the duress password the core
+ * wipes the device and the app shows the first run, so nothing is said here.
+ */
+export function PasswordDialog({
+  title,
+  children,
+  confirmLabel,
+  onSubmit,
+  onCancel,
+  failure = 'That did not work. Try again.',
+  tone = 'normal',
+}: {
+  title: string;
+  children?: ReactNode;
+  confirmLabel: string;
+  onSubmit: (password: string) => Promise<void>;
+  onCancel: () => void;
+  failure?: string;
+  tone?: 'normal' | 'danger';
+}) {
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => () => void (alive.current = false), []);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!password || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onSubmit(password);
+    } catch (err) {
+      if (!alive.current || errorCode(err) === 'wiped') return;
+      setPassword('');
+      setError(errorCode(err) === 'wrong-password' ? WRONG_PASSWORD : failure);
+    } finally {
+      if (alive.current) setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog title={title} onClose={busy ? () => undefined : onCancel} tone={tone}>
+      <form className="flex flex-col gap-4" onSubmit={submit}>
+        {children}
+        <Field label="Your password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        {error && <ErrorLine>{error}</ErrorLine>}
+        <div className="flex justify-end gap-3">
+          <Button variant="ghost" onClick={onCancel} disabled={busy}>
+            Cancel
+          </Button>
+          <Button type="submit" variant={tone === 'danger' ? 'danger' : 'primary'} disabled={!password || busy}>
+            {busy ? 'Please wait' : confirmLabel}
+          </Button>
+        </div>
+      </form>
     </Dialog>
   );
 }

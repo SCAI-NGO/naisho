@@ -1485,7 +1485,7 @@ class NaishoClient implements Naisho {
     }
   }
 
-  private acceptContactListFor(c: Ctx, ct: ContactRec, raw: Bytes): void {
+  private acceptContactListFor(_c: Ctx, ct: ContactRec, raw: Bytes): void {
     const l = openDeviceList(raw, ct.identityKey);
     const cur = ct.deviceList ? cachedList(ct.deviceList, ct.identityKey) : null;
     if (l && (!cur || l.version > cur.version)) ct.deviceList = raw.slice();
@@ -2055,10 +2055,12 @@ class NaishoClient implements Naisho {
         const k = await started;
         const ch = channel!;
         const dev = device!;
+        // The password first: nothing leaves this device for the new one without it. A mistyped password (or code,
+        // above) leaves the offer as it is, so the user can try again without starting over.
+        let reauth = await self.reauth(password);
+        wipe(reauth.exportKey);
+        if (cancelled) fail('cancelled');
         try {
-          // The password first: nothing leaves this device for the new one without it.
-          let reauth = await self.reauth(password);
-          wipe(reauth.exportKey);
           const listed = (await self.api.devices()).find((d) => d.deviceId === dev.pendingDeviceId);
           if (!listed || !listed.pending || !listed.devicePublicKey || !equal(listed.devicePublicKey, dev.devicePublicKey)) fail('link-device-mismatch');
 

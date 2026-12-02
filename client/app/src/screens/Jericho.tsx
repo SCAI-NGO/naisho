@@ -6,7 +6,8 @@
 import { useState, type FormEvent } from 'react';
 import { useApp, useNaisho } from '../core/app';
 import { useLive } from '../core/useLive';
-import { ConfirmDialog } from '../components/Dialog';
+import { PasswordDialog } from '../components/Dialog';
+import { errorCode } from '../core/errors';
 import { Button, ErrorLine, Field, Section, Spinner, TopBar } from '../components/ui';
 
 export const JERICHO_PHRASE = 'destroy everything';
@@ -49,26 +50,30 @@ export function Jericho() {
   const { data: has, reload } = useLive((n) => n.hasDuressPassword(), []);
   const [replacing, setReplacing] = useState(false);
   const [removing, setRemoving] = useState(false);
-  const [destroying, setDestroying] = useState(false);
   const [destroyFailed, setDestroyFailed] = useState(false);
 
-  if (destroying) return <Spinner />;
-
-  // The device is shown as fresh only once the wipe really happened; a failed attempt is retried, then reported.
-  const destroy = async () => {
-    setDestroying(true);
+  // The device is shown as fresh only once the wipe really happened; a failed attempt is retried, then reported. A
+  // wrong password is not retried: the dialog says so and stays open. Resolves false when it finally failed.
+  const destroy = async (password: string): Promise<boolean> => {
     setDestroyFailed(false);
     for (let attempt = 0; attempt < DESTROY_ATTEMPTS; attempt++) {
       try {
-        await naisho.destroyAccount();
+        await naisho.destroyAccount(password);
         becomeFresh();
-        return;
-      } catch {
+        return true;
+      } catch (e) {
+        const code = errorCode(e);
+        if (code === 'wrong-password') throw e;
+        if (code === 'wiped') {
+          // The Jericho password itself: the core already destroyed everything.
+          becomeFresh();
+          return true;
+        }
         await new Promise((r) => setTimeout(r, RETRY_PAUSE_MS));
       }
     }
-    setDestroying(false);
     setDestroyFailed(true);
+    return false;
   };
 
   return (
@@ -112,18 +117,19 @@ export function Jericho() {
         <DestroyNow onDestroy={destroy} failed={destroyFailed} />
       </div>
       {removing && (
-        <ConfirmDialog
+        <PasswordDialog
           title="Remove the Jericho password?"
           confirmLabel="Remove"
+          failure="It was not removed. Try again."
           onCancel={() => setRemoving(false)}
-          onConfirm={async () => {
-            await naisho.removeDuressPassword();
+          onSubmit={async (password) => {
+            await naisho.removeDuressPassword(password);
             setRemoving(false);
             reload();
           }}
         >
-          <p className="text-bone-dim">Entering it at login will then simply fail, like any wrong password.</p>
-        </ConfirmDialog>
+          <p className="text-bone-dim">Entering it at login will then simply fail, like any wrong password. Confirm with your real password.</p>
+        </PasswordDialog>
       )}
     </>
   );
@@ -174,7 +180,7 @@ function SetJericho({ onDone }: { onDone: () => void }) {
   );
 }
 
-function DestroyNow({ onDestroy, failed }: { onDestroy: () => void; failed: boolean }) {
+function DestroyNow({ onDestroy, failed }: { onDestroy: (password: string) => Promise<boolean>; failed: boolean }) {
   const [phrase, setPhrase] = useState('');
   const [asking, setAsking] = useState(false);
   return (
@@ -193,9 +199,17 @@ function DestroyNow({ onDestroy, failed }: { onDestroy: () => void; failed: bool
         Destroy my account
       </Button>
       {asking && (
-        <ConfirmDialog title="Destroy your account?" confirmLabel="Destroy it" tone="danger" onCancel={() => setAsking(false)} onConfirm={onDestroy}>
+        <PasswordDialog
+          title="Destroy your account?"
+          confirmLabel="Destroy it"
+          tone="danger"
+          onCancel={() => setAsking(false)}
+          onSubmit={async (password) => {
+            if (!(await onDestroy(password))) setAsking(false);
+          }}
+        >
           <p className="text-bone">This is the last step. It cannot be undone.</p>
-        </ConfirmDialog>
+        </PasswordDialog>
       )}
     </Section>
   );

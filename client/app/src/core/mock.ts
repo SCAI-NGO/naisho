@@ -5,7 +5,8 @@
 //   login name "newdevice"            → link-required
 //   login name "member"               → a normal, non-admin account
 //   password "jericho" (or the duress password set in settings) → fresh (everything is forgotten)
-//   password "wrong"                  → failure
+//   password "wrong"                  → failure (wrong-password where the current password is asked again)
+//   login name "taken" at registration → login-name-taken
 // Any invite or link code with the right prefix is accepted.
 
 import type {
@@ -25,6 +26,7 @@ import type {
   Session,
   TrustExchange,
 } from '@naisho/crypto/facade';
+import { codedError } from './errors';
 
 export interface MockOptions {
   delayMs?: number;
@@ -157,6 +159,15 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
   const remember = (loginName: string) =>
     options.secureStore.set('login', new TextEncoder().encode(JSON.stringify({ instanceUrl: options.instanceUrl, loginName })));
 
+  const checkPassword = async (password: string) => {
+    await wait(null);
+    if (s.duress !== null && password === s.duress) {
+      await wipe();
+      emit({ type: 'wiped' });
+      throw codedError('wiped');
+    }
+    if (password === 'wrong' || !password) throw codedError('wrong-password');
+  };
   const requireSession = () => {
     if (!s.session) throw new Error('not logged in');
     return s.session;
@@ -207,6 +218,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     async register(inviteCode, loginName, password, displayName) {
       await wait(null);
       if (!/^naisho-invite:/i.test(inviteCode.trim())) throw new Error('invalid invite');
+      if (loginName.toLowerCase() === 'taken') throw codedError('login-name-taken');
       s.displayName = displayName;
       s.password = password;
       s.contacts = [];
@@ -246,14 +258,18 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
 
     startDeviceLink(): DeviceLinkOffer {
       let cancelled = false;
+      let shown = '';
       return {
         code: { text: randomCode('naisho-link:'), expiresAt: Date.now() + 10 * 60_000 },
         async waitForDevice() {
           await wait(null, delayMs * 6);
           if (cancelled) throw new Error('cancelled');
-          return { confirmationCode: digits(6) };
+          shown = digits(6);
+          return { confirmationCode: shown };
         },
-        async approve(onProgress) {
+        async approve(password, confirmationCode, onProgress) {
+          if (!shown || confirmationCode.replace(/\s/g, '') !== shown) throw codedError('link-code-mismatch');
+          await checkPassword(password);
           await progress(onProgress);
           s.devices.push({ deviceId: 'd-' + digits(6), createdAt: Date.now(), current: false, pending: false });
         },
@@ -399,25 +415,29 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     },
 
     devices: async () => s.devices.map((d) => ({ ...d })),
-    async removeDevice(deviceId) {
-      await wait(null);
+    async removeDevice(deviceId, password) {
+      await checkPassword(password);
       s.devices = s.devices.filter((d) => d.deviceId !== deviceId);
     },
     async changePassword(oldPassword, newPassword) {
       await wait(null, delayMs * 2);
-      if (oldPassword === 'wrong' || newPassword.length < 8) throw new Error('password change failed');
+      if (oldPassword === 'wrong') throw codedError('wrong-password');
+      if (newPassword.length < 8) throw new Error('password change failed');
       s.password = newPassword;
     },
     hasDuressPassword: async () => s.duress !== null,
     async setDuressPassword(currentPassword, duressPassword) {
       await wait(null, delayMs * 2);
-      if (currentPassword === 'wrong' || duressPassword === currentPassword) throw new Error('rejected');
+      if (currentPassword === 'wrong') throw codedError('wrong-password');
+      if (duressPassword === currentPassword) throw new Error('rejected');
       s.duress = duressPassword;
     },
-    async removeDuressPassword() {
+    async removeDuressPassword(password) {
+      await checkPassword(password);
       s.duress = null;
     },
-    async destroyAccount() {
+    async destroyAccount(password) {
+      await checkPassword(password);
       await wait(null, delayMs * 2);
       await wipe();
     },
