@@ -77,6 +77,9 @@ Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 - **What Jericho cannot erase.** After Jericho the app looks freshly installed, but Android still remembers that Naisho is installed, whether it was granted the camera and microphone permissions, and the app's storage size in the system settings. Flash storage may keep deleted blocks until they are overwritten.
 - **Push wake-ups** work in the PWA (Web Push: Android browsers, desktop browsers, and iOS 16.4+ once Naisho is on the home screen). The Android app's UnifiedPush integration follows; until then it fetches messages when opened.
 - **The PWA is only as trustworthy as the origin that serves it** (see [The PWA](#the-pwa)), and its secret store is weaker than the Android Keystore.
+- **The official PWA origin is shared, for now.** `https://scai-ngo.github.io` serves every GitHub Pages site of the organisation, and a browser shares storage, service workers and windows across one origin. A page published from any other repository there could use the PWA's stored keys or script an open Naisho window. The PWA moves to an origin of its own before it is announced; until then, prefer the Android app or a self-hosted PWA on a host name of its own.
+- **An invitation with trust carries the inviter's trust code.** Besides the one-time secret, it holds the admin's identity key and the key that opens the admin's KeyPackage pool, which stay valid after the invitation is used. Someone who reads it and is a member of the instance could use up those KeyPackages or learn the admin's device ids. Hand such invitations over in person, or delete the message that carried them.
+- **Disappearing messages follow the later of two clocks.** A device measures the timer by its own clock, moved forward to the server's when that is ahead, so a phone whose clock was set back still deletes them once it is unlocked (which needs the server).
 
 ## Self-hosting
 
