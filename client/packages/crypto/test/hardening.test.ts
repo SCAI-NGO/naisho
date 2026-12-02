@@ -365,8 +365,11 @@ describe('M4: votes stay between voter and proposer', () => {
     await a.n.addToGroup(chatId, ids.d); // carol does not trust dave
     await until(() => a.events.find((e) => e.type === 'group-add-result' && e.contactId === ids.d), 'vote result');
     expect(a.events.find((e) => e.type === 'group-add-result' && e.contactId === ids.d)).toMatchObject({ ok: false });
-    const votes = seenByBob.filter((p) => p?.type === 'add-vote');
-    expect(votes.length).toBeGreaterThan(0); // carol's vote went through the group…
+    // carol's vote went through the group (bob may decrypt it after alice has the result)…
+    const votes = await until(() => {
+      const v = seenByBob.filter((p) => p?.type === 'add-vote');
+      return v.length > 0 ? v : undefined;
+    }, 'bob sees a sealed vote');
     for (const v of votes) expect(v).not.toHaveProperty('trust'); // …but bob cannot read it
   });
 
