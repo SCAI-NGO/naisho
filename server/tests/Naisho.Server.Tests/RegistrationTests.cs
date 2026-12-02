@@ -14,8 +14,7 @@ public sealed class RegistrationTests(NaishoFactory factory) : IClassFixture<Nai
     private async Task<HttpResponseMessage> StartAsync(string code, string loginName)
     {
         using var client = api.Client();
-        var (_, request) = OpaqueClient.RegistrationStart("pw");
-        return await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code, loginName, registrationRequest = request }));
+        return await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code, loginName, registrationRequests = TestApi.RegistrationRequests("pw").Requests }));
     }
 
     [Fact]
@@ -31,8 +30,7 @@ public sealed class RegistrationTests(NaishoFactory factory) : IClassFixture<Nai
         Assert.True(admin.IsAdmin);
         Assert.False(fresh.Get<SetupToken>().IsActive);
         using var client = api.Client();
-        var (_, request) = OpaqueClient.RegistrationStart("pw");
-        var again = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = setup, loginName = "someone-else", registrationRequest = request }));
+        var again = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = setup, loginName = "someone-else", registrationRequests = TestApi.RegistrationRequests("pw").Requests }));
         Assert.Equal(HttpStatusCode.Forbidden, again.StatusCode);
         // A new start makes no new token once an admin exists.
         await fresh.Get<SetupToken>().InitialiseAsync(TestContext.Current.CancellationToken);
@@ -74,14 +72,14 @@ public sealed class RegistrationTests(NaishoFactory factory) : IClassFixture<Nai
         using var client = api.Client();
         async Task<HttpResponseMessage> Attempt(string name)
         {
-            var (state, request) = OpaqueClient.RegistrationStart("pw");
-            var start = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = invite, loginName = name, registrationRequest = request }));
+            var requests = TestApi.RegistrationRequests("pw");
+            var start = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = invite, loginName = name, registrationRequests = requests.Requests }));
             var started = await TestApi.Json(start);
-            var (record, _) = OpaqueClient.RegistrationFinish(state, "pw", (string)started["registrationResponse"]!);
+            var records = TestApi.RegistrationRecords(requests, started["registrationResponses"]!);
             return await client.PostAsync("/api/v1/register/finish", TestApi.Body(new
             {
                 registrationId = (string)started["registrationId"]!,
-                registrationRecord = record,
+                registrationRecords = records,
                 devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()),
                 wrappedMk = TestApi.B64(TestApi.Random(112)),
             }));
@@ -112,8 +110,21 @@ public sealed class RegistrationTests(NaishoFactory factory) : IClassFixture<Nai
         var admin = await api.RegisterAdminAsync();
         var name = "Taken-" + Guid.NewGuid().ToString("N")[..8];
         await api.RegisterAsync(await api.InviteAsync(admin), name);
-        var response = await StartAsync(await api.InviteAsync(admin), name.ToUpperInvariant());
-        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var invite = await api.InviteAsync(admin);
+        // Audit L1: the start does not say whether a name is taken; the finish refuses it and the invite stays usable.
+        using var client = api.Client();
+        var requests = TestApi.RegistrationRequests("pw");
+        var start = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = invite, loginName = name.ToUpperInvariant(), registrationRequests = requests.Requests }));
+        Assert.Equal(HttpStatusCode.OK, start.StatusCode);
+        var started = await TestApi.Json(start);
+        var finish = await client.PostAsync("/api/v1/register/finish", TestApi.Body(new
+        {
+            registrationId = (string)started["registrationId"]!, registrationRecords = TestApi.RegistrationRecords(requests, started["registrationResponses"]!),
+            devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(112)),
+        }));
+        Assert.Equal(HttpStatusCode.Conflict, finish.StatusCode);
+        Assert.Equal("login-name-taken", (string)(await TestApi.Json(finish))["error"]!);
+        await api.RegisterAsync(invite);
     }
 
     [Fact]
@@ -149,19 +160,19 @@ public sealed class RegistrationTests(NaishoFactory factory) : IClassFixture<Nai
         var admin = await api.RegisterAdminAsync();
         var invite = await api.InviteAsync(admin);
         using var client = api.Client();
-        var (state, request) = OpaqueClient.RegistrationStart("pw");
-        var start = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = invite, loginName = "malformed", registrationRequest = request }));
+        var requests = TestApi.RegistrationRequests("pw");
+        var start = await client.PostAsync("/api/v1/register/start", TestApi.Body(new { code = invite, loginName = "malformed", registrationRequests = requests.Requests }));
         var started = await TestApi.Json(start);
-        var (record, _) = OpaqueClient.RegistrationFinish(state, "pw", (string)started["registrationResponse"]!);
+        var record = TestApi.RegistrationRecords(requests, started["registrationResponses"]!);
         var id = (string)started["registrationId"]!;
         // A public key that is not a point, a broken record, a wrap that is too short: all 400, nothing consumed.
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/v1/register/finish", TestApi.Body(new
-        { registrationId = id, registrationRecord = record, devicePublicKey = TestApi.B64(new byte[32]), wrappedMk = TestApi.B64(TestApi.Random(112)) }))).StatusCode);
+        { registrationId = id, registrationRecords = record, devicePublicKey = TestApi.B64(new byte[32]), wrappedMk = TestApi.B64(TestApi.Random(112)) }))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/v1/register/finish", TestApi.Body(new
-        { registrationId = id, registrationRecord = "AAAA", devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(112)) }))).StatusCode);
+        { registrationId = id, registrationRecords = new[] { "AAAA", record[1] }, devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(112)) }))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/v1/register/finish", TestApi.Body(new
-        { registrationId = id, registrationRecord = record, devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(8)) }))).StatusCode);
+        { registrationId = id, registrationRecords = record, devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(8)) }))).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/api/v1/register/finish", TestApi.Body(new
-        { registrationId = id, registrationRecord = record, devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(112)) }))).StatusCode);
+        { registrationId = id, registrationRecords = record, devicePublicKey = TestApi.PublicKey(TestApi.NewDeviceKey()), wrappedMk = TestApi.B64(TestApi.Random(112)) }))).StatusCode);
     }
 }

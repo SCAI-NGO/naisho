@@ -18,6 +18,12 @@ public sealed class NaishoOptions
 
     public CorsOptions Cors { get; set; } = new();
 
+    public RealtimeOptions Realtime { get; set; } = new();
+
+    public LimitsOptions Limits { get; set; } = new();
+
+    public KeysOptions Keys { get; set; } = new();
+
     public string EffectivePublicUrl => string.IsNullOrWhiteSpace(PublicUrl) ? "http://localhost:8080" : PublicUrl.TrimEnd('/');
 }
 
@@ -51,11 +57,33 @@ public sealed class MongoOptions
     }
 }
 
+/// <summary>The key-encryption key of the server's secrets (audit M8); see <see cref="Auth.Kek"/>.</summary>
+public sealed class KeysOptions
+{
+    /// <summary>The KEK itself, base64 of 32 bytes. Prefer <see cref="KekFile"/>: environment variables leak.</summary>
+    public string? Kek { get; set; }
+
+    /// <summary>A file holding the KEK in base64 (a Docker secret).</summary>
+    public string? KekFile { get; set; }
+}
+
 public sealed class ProxyOptions
 {
     /// <summary>Behind a reverse proxy that is the only way in: rate limits use the last <c>X-Forwarded-For</c>
     /// entry. Otherwise a client could pick the address its attempts count against.</summary>
     public bool Trusted { get; set; }
+}
+
+public sealed class RealtimeOptions
+{
+    /// <summary>How often an open WebSocket re-checks (and slides) its session; it closes when the session is gone.</summary>
+    public int SessionCheckSeconds { get; set; } = 60;
+}
+
+public sealed class LimitsOptions
+{
+    /// <summary>Message bytes one account may post per UTC day, over all its sessions (audit M5). Counted in memory.</summary>
+    public long MessageBytesPerDay { get; set; } = 512L << 20;
 }
 
 public sealed class CorsOptions

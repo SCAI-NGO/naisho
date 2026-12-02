@@ -46,7 +46,77 @@ public sealed class RateLimiter(TimeProvider time)
         {
             if (now - Volatile.Read(ref w.Start) > 3_600_000) windows.TryRemove(id, out _);
         }
-        if (windows.Count > MaxEntries) windows.Clear();
+        // Still full (a flood of fresh keys): the oldest windows go, never all of them (audit L2: clearing everything
+        // handed every limited client a fresh allowance).
+        if (windows.Count > MaxEntries)
+        {
+            foreach (var id in windows.OrderBy(e => Volatile.Read(ref e.Value.Start)).Take(windows.Count - MaxEntries * 9 / 10).Select(e => e.Key).ToList())
+                windows.TryRemove(id, out _);
+        }
+    }
+
+    /// <summary>The number of windows held (tests).</summary>
+    internal int Count => windows.Count;
+}
+
+/// <summary>Login attempts per login name (spec §4.2, audit L2): the first <see cref="FreeAttempts"/> within an hour
+/// are free, then each further one must wait twice as long as the last, up to <see cref="MaxDelay"/>. A successful
+/// login resets it. Unlike a fixed window, an attacker cannot lock the owner out for long: the wait never exceeds a
+/// minute. Keys are HMACs of the login name hash; memory only.</summary>
+public sealed class LoginBackoff(TimeProvider time)
+{
+    public const int FreeAttempts = 10;
+    public static readonly TimeSpan MaxDelay = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan Forget = TimeSpan.FromHours(1);
+    private const int MaxEntries = 100_000;
+
+    private sealed class Entry
+    {
+        public int Attempts;
+        public DateTimeOffset Last;
+        public DateTimeOffset NotBefore;
+    }
+
+    private readonly ConcurrentDictionary<string, Entry> entries = new();
+    private readonly byte[] key = Hashing.Random(32);
+
+    private string Id(byte[] loginHash) => Convert.ToHexString(Hashing.Hmac(key, "login-backoff", loginHash).AsSpan(0, 16));
+
+    /// <summary>Counts an attempt; false when it comes before the name's wait is over.</summary>
+    public bool Allow(byte[] loginHash)
+    {
+        var now = time.GetUtcNow();
+        if (entries.Count > MaxEntries) Prune(now);
+        var e = entries.GetOrAdd(Id(loginHash), _ => new Entry());
+        lock (e)
+        {
+            if (now - e.Last > Forget) e.Attempts = 0;
+            if (now < e.NotBefore) return false;
+            e.Attempts++;
+            e.Last = now;
+            if (e.Attempts >= FreeAttempts)
+            {
+                var exponent = Math.Min(e.Attempts - FreeAttempts, 16);
+                var delay = TimeSpan.FromSeconds(Math.Min(1L << exponent, (long)MaxDelay.TotalSeconds));
+                e.NotBefore = now + delay;
+            }
+            return true;
+        }
+    }
+
+    public void Reset(byte[] loginHash) => entries.TryRemove(Id(loginHash), out _);
+
+    private void Prune(DateTimeOffset now)
+    {
+        foreach (var (id, e) in entries)
+        {
+            if (now - e.Last > Forget) entries.TryRemove(id, out _);
+        }
+        if (entries.Count > MaxEntries)
+        {
+            foreach (var id in entries.OrderBy(e => e.Value.Last).Take(entries.Count - MaxEntries * 9 / 10).Select(e => e.Key).ToList())
+                entries.TryRemove(id, out _);
+        }
     }
 }
 

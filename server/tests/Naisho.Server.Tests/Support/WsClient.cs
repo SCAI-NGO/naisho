@@ -14,10 +14,14 @@ public sealed class WsClient : IAsyncDisposable
 
     public WebSocket Socket => socket;
 
-    public static async Task<WsClient> ConnectAsync(NaishoFactory factory, string? origin = null)
+    public static async Task<WsClient> ConnectAsync(NaishoFactory factory, string? origin = null, string? clientAddress = null)
     {
         var client = factory.Server.CreateWebSocketClient();
-        if (origin is not null) client.ConfigureRequest = r => r.Headers.Origin = origin;
+        client.ConfigureRequest = r =>
+        {
+            if (origin is not null) r.Headers.Origin = origin;
+            if (clientAddress is not null) r.Headers[TestAddressFilter.Header] = clientAddress;
+        };
         var socket = await client.ConnectAsync(new Uri(factory.Server.BaseAddress, "/api/v1/ws"), CancellationToken.None);
         return new WsClient(socket);
     }
@@ -26,11 +30,14 @@ public sealed class WsClient : IAsyncDisposable
     public static async Task<WsClient> AuthenticatedAsync(NaishoFactory factory, string session)
     {
         var ws = await ConnectAsync(factory);
-        await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(2); w.Write("t"); w.Write("auth"); w.Write("session"); w.Write(session); });
+        await ws.AuthenticateAsync(session);
         var ok = await ws.ReceiveAsync();
         Assert.Equal("ok", ok["t"]);
         return ws;
     }
+
+    public Task AuthenticateAsync(string session) =>
+        SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(2); w.Write("t"); w.Write("auth"); w.Write("session"); w.Write(session); });
 
     public delegate void Writer(ref MessagePackWriter w);
 

@@ -26,7 +26,7 @@ Calls made by Claude without Chris (marked so they can be checked):
 
 - **C1 — Lost only device = lost account.** Reinstalling the app on the only device cannot restore the account (decision 8 makes the password alone insufficient). The admin can invite the person again. Documented in README. Everything expires after 30 days anyway, so a lost account costs little. Recommended: link a second device.
 - **C2 — Login name.** OPAQUE needs a handle to find the record. Users pick a private *login name* that is never shown to anyone; the server stores only `SHA-256("naisho/v1/login" ‖ instanceSalt ‖ lowercase(loginName))`. Display names are separate and end-to-end encrypted. The README says to pick a login name that does not identify you.
-- **C3 — Two OPAQUE slots in every login.** Each login runs two OPAQUE logins in parallel (slot 0 = real, slot 1 = duress). The server answers both, with opaque-ke's dummy record where a slot (or the whole account) does not exist, so nobody can tell whether a duress password exists. The client can finish at most one slot.
+- **C3 — Two OPAQUE slots in every login.** Each login runs two OPAQUE logins in parallel (slot 0 = real, slot 1 = duress). The server answers both, with opaque-ke's dummy record only for an unknown login name. Every account holds **two real records from its registration on**: slot 1 is registered with a random password the client discards, and a duress password replaces it (audit H2: a missing slot-1 record in the keys database would show who has no duress password). The client can finish at most one slot.
 - **C4 — Per-device MK wraps with a device secret.** The server stores, per device, `Outer(exportKey, Inner(deviceSecret, MK))`. A compelled server handing out wraps gives nothing to someone who only has the password; a wiped device plus a pre-event DB snapshot gives nothing either.
 - **C5 — Routing capabilities.** Mailboxes ("routes") are 32-byte random or derived identifiers; knowing a route id is the capability to read and post. MLS group routes rotate every epoch (derived from the MLS exporter). The database holds no account-to-route mapping. Every realtime connection is authenticated by a session (membership), so the server *process* could correlate session and routes in RAM; it does not store or log it. Unlinkable access tokens (RFC 9474 blind signatures) are the roadmap item that turns this "won't" into "can't".
 - **C6 — UnifiedPush.** The server side (endpoint registration, payload-free wake) ships in v1. The Android client side needs a native plugin; v1 reconnects on foreground and the plugin follows (tracked in README roadmap).
@@ -94,9 +94,9 @@ Cipher suite: identical to `@serenity-kit/opaque` 1.x default (Ristretto255 OPRF
 
 ### 4.1 Registration (invite or setup token)
 
-1. `POST /api/v1/register/start` `{ code, loginName, registrationRequest }` — `code` is an invite code or the setup token. Validates the code (not consumed yet), checks the login name is free, creates a pending registration (10 min TTL) with a fresh `accountId`. → `{ registrationId, accountId, registrationResponse }`.
-2. Client: `finishRegistration` → `registrationRecord`, `exportKey`. Generates MK, deviceSecret, device auth key, identity key, SSK; computes the MK wrap.
-3. `POST /api/v1/register/finish` `{ registrationId, registrationRecord, devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), device, session. → `{ accountId, deviceId, session, isAdmin }`.
+1. `POST /api/v1/register/start` `{ code, loginName, registrationRequests: [slot0, slot1] }` — `code` is an invite code or the setup token. Slot 0 is the password, slot 1 a random password the client discards (C3). Validates the code (not consumed yet), creates a pending registration (10 min TTL) with a fresh `accountId`. → `{ registrationId, accountId, registrationResponses: [r0, r1] }`.
+2. Client: `finishRegistration` on both → `registrationRecords`, and slot 0's `exportKey`. Generates MK, deviceSecret, device auth key, identity key, SSK; computes the MK wrap.
+3. `POST /api/v1/register/finish` `{ registrationId, registrationRecords: [rec0, rec1], devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), both OPAQUE records, device, session. → `{ accountId, deviceId, session, isAdmin }`. A login name that is taken is refused only here, `409 login-name-taken` (the code is not consumed; the client starts again with another name). Audit L1: `register/start` does not tell, so a code is not a cheap probe for which names exist.
 
 Login names are normalised to Unicode NFC and lower-cased (invariant culture) before hashing; 1–64 characters, no control characters, not trimmed by the server.
 
@@ -104,26 +104,37 @@ Login names are normalised to Unicode NFC and lower-cased (invariant culture) be
 
 1. `POST /api/v1/login/start` `{ loginName, startLoginRequests: [slot0, slot1] }` → `{ loginId, loginResponses: [r0, r1] }`. Missing slot or unknown login name → dummy record (opaque-ke `None`), indistinguishable. Unknown login names use a stable fake identifier `HMAC(serverKey, loginNameHash)`.
 2. Client tries `finishLogin` on both responses; at most one succeeds.
-3. `POST /api/v1/login/finish` `{ loginId, slot, finishLoginRequest, deviceId?, deviceSignature?, devicePublicKey? }`
+3. `POST /api/v1/login/finish` `{ loginId, slot, finishLoginRequest, deviceId?, deviceSignature?, devicePublicKey?, reauth?, pad? }`. `pad` (a string of ≤ 1024 characters) is ignored: the client fills it so that a slot-0 and a slot-1 finish have the same size on the wire. Every `200` answer below carries a trailing `pad` string that brings the JSON to exactly 2048 bytes (audit L6: a duress answer must not stand out by its length; 2048 leaves room for the largest MK wrap).
    - slot 0, `deviceId` active and `deviceSignature` = Ed25519(device auth key, UTF-8(`"naisho/v1/login"`) ‖ the 16 raw bytes of `loginId`) valid → `{ session, accountId, deviceId, wrappedMk, isAdmin }` (full scope). A `deviceId` naming an active device with a missing or wrong signature is a generic `401`, never a silent downgrade to a pending device.
    - slot 0, device unknown/absent → `{ session, accountId, pendingDeviceId }` with scope `pending-device` (device linking only, §7). The body must carry `devicePublicKey` (else `400 device-public-key-required`); the server creates a *pending* device. The client always sends `devicePublicKey` in slot 0 (the server uses it only for this case).
    - slot 1 → **Jericho** (§8). → `{ jericho: true }`.
    - wrong/failed → `401` (generic).
    - Each `loginId` takes one finish attempt and lives 2 minutes.
-4. Login attempts are rate-limited per login name hash and per IP (in memory, short TTL; IPs are never stored).
+4. Login attempts are rate-limited per IP (in memory, short TTL; IPs are never stored) and slowed per login name
+   hash: after 10 attempts in an hour each further one must wait twice as long as the last, up to a minute, and a
+   correct password resets the count (audit L2: a fixed window let anyone who knows a login name lock its owner out).
 
 ### 4.3 Sessions
 
-Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `deviceId`, scope, `expiresAt` (12 h, sliding on use; `pending-device` sessions 1 h, sliding). `Authorization: Bearer …`. The WebSocket passes it as the first frame (never in the URL). `POST /api/v1/logout` deletes it.
+Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `deviceId`, scope, `expiresAt` (12 h, sliding on use; `pending-device` sessions 1 h, sliding but never past a hard end 1 h after issue). Every use also checks that the session's device still exists (active for a full session, pending for a pending one): a device removed by its TTL, a password change, the pending limit or `DELETE /devices` takes its sessions with it (audit M3). `Authorization: Bearer …`. The WebSocket passes it as the first frame (never in the URL). `POST /api/v1/logout` deletes it.
 
 ### 4.4 Password and duress password
 
-- `POST /api/v1/account/opaque/start` `{ slot, registrationRequest }` → `{ registrationResponse }` (full session).
-- `POST /api/v1/account/opaque/finish` `{ slot, registrationRecord, rewraps?: [{ deviceId, wrappedMk }] }`. Slot 0 requires `rewraps` for every active device. Slot 1 creates/replaces the duress record.
+- `POST /api/v1/account/opaque/start` `{ slot, registrationRequest }` → `{ registrationResponse }` (full session and a re-authentication token, §4.5, checked).
+- `POST /api/v1/account/opaque/finish` `{ slot, registrationRecord, rewraps?: [{ deviceId, wrappedMk }] }` (re-authentication token, consumed). Slot 0 requires `rewraps` for every active device, and ends every other session of the account (their sockets close: they signed in with the old password). Slot 1 replaces the slot-1 record.
 - `GET /api/v1/account/wraps` → `[{ deviceId, wrappedMk }]` (full session; for the rewrap).
-- `DELETE /api/v1/account/opaque/1` removes the duress password.
+- There is no endpoint that deletes a record: "remove the duress password" re-registers slot 1 with a random password the client discards. Records go only with Jericho or the admin's account removal (C3, audit H2).
 - The client refuses a duress password equal to the real one (it checks by running a login against slot 0 with the candidate before registering slot 1).
 - Whether a duress password is set is not asked of the server (no endpoint): the flag lives in the account state and is synced to the account's devices over the self group.
+
+### 4.5 Re-authentication (audit M1)
+
+A full session alone (a stolen token, an unlocked phone) must not be enough to change the password, set or remove a duress password, run Jericho or manage devices. Those need the password, a moment ago:
+
+1. `POST /api/v1/login/start` as in §4.2, then `POST /api/v1/login/finish` with `Authorization: Bearer <full session>` and `reauth: true` in the body. The session must be full and belong to the login's account, else `401`.
+   - slot 0 → `{ reauthToken, pad }`: 32 random bytes, base64url; single use, 5 minutes, bound to the calling session; held in the server's memory only.
+   - slot 1 → Jericho, exactly as a duress login (`{ jericho: true, pad }`).
+2. The token travels in the header `X-Naisho-Reauth`. Required on `POST /account/opaque/start` (checked, not consumed), `POST /account/opaque/finish` (consumed), `POST /account/jericho`, `DELETE /devices/{id}` and `POST /devices/{id}/approve` (checked). Missing, expired, used or another session's → `403 reauth-required`.
 
 ---
 
@@ -134,18 +145,24 @@ A **route** is a 32-byte identifier (base64url on the wire). Knowing it is the c
 | Route | Id |
 |---|---|
 | MLS group, epoch *n* | `MLS-Exporter("naisho/v1/route", groupId, 32)` of epoch *n* |
-| Device welcome inbox | random, published with the device's KeyPackages |
+| Device welcome inbox | random, sealed inside the device's pool entries (§6.1) |
 | Trust channel A↔B | `HKDF(trustSecret, "naisho/v1/trust-route")` |
 | Device link | `HKDF(linkSecret, "naisho/v1/link-route")` |
 | Account device signals | random, in account state (wipe signal to own devices) |
 
-Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`.
+Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`. The route's head and the message are written in one transaction that the client cannot interrupt.
 
-**One commit per route:** a route accepts at most one `commit`. After it, any further `app` or `commit` → error `epoch-closed`. Welcome and signal routes take no commits.
+**Sequence numbers** are large: a route's first message gets `UnixMillis × 1000 + 1`, later ones count up by one (audit L4: a head that expired with its messages and comes back must never reuse a number a client's cursor has passed). They stay below 2^53. Clients must not assume they start at 1 or are small; `after=0` still means "from the start".
+
+**One commit per route:** a route accepts at most one `commit`. After it, any further `app` or `commit` → error `epoch-closed`. `welcome` and `signal` are a namespace of their own on the same sequence: always accepted, also after a commit, and they never block one (audit M2: otherwise anyone who knows a group route could freeze it with one signal, and anyone who learnt an inbox route could close it with a commit). Clients ignore `welcome`/`signal` on group routes and `app`/`commit` on inbox, link, trust and signal routes.
+
+**Junk commits.** Only members know a group's route, so only a member can post a commit that the others cannot apply (a garbage or malicious commit) and so stall the group at that epoch; it is a member's denial of service, as disruptive as leaving and no more. Recovery is the clients': a member whose current route holds a commit it cannot apply marks the group stalled; the member with the smallest identity key creates a new MLS group with the remaining trusted members (Welcomes to their devices, §6.2, unanimity not needed for existing members) and the stalled group is archived locally. The server does not judge commits.
 
 ### 5.1 WebSocket `/api/v1/ws`
 
-Binary frames, MessagePack maps with string keys. Route ids (`r`, `routes[].r`, `unsub` entries), SSK wrap ids (`wraps`, `w`) and bodies (`b`) are MessagePack **binary** (ids exactly 32 bytes); `after`, `s` and `at` (Unix milliseconds) are integers. A `pub`'s `id` is an integer or a string of ≤ 64 bytes, echoed unchanged in `ack`/`nack`. A malformed frame gets `{ t: "nack", e: "bad-request" }`. First client frame `{ t: "auth", session }` within 10 s; the server closes the socket on anything else, on text frames and on frames over 256 KiB + 4 KiB. At most 1000 entries per `sub`/`unsub`/`watch` frame, 5000 routes and 5000 watched wraps per socket. A socket closes when its session ends.
+Binary frames, MessagePack maps with string keys. Route ids (`r`, `routes[].r`, `unsub` entries), SSK wrap ids (`wraps`, `w`) and bodies (`b`) are MessagePack **binary** (ids exactly 32 bytes); `after`, `s` and `at` (Unix milliseconds) are integers. A `pub`'s `id` is an integer or a string of ≤ 64 bytes, echoed unchanged in `ack`/`nack`. A malformed frame gets `{ t: "nack", e: "bad-request" }`. First client frame `{ t: "auth", session }` within 10 s; the server closes the socket on anything else, on text frames and on frames over 256 KiB + 4 KiB. At most 1000 entries per `sub`/`unsub`/`watch` frame, 5000 routes and 5000 watched wraps per socket. A `pending-device` session may not `watch` (`nack forbidden`).
+
+Resource limits (audit H4, H5, M4): the first frame may be at most 256 bytes; at most 8 sockets per client address and 512 in all may wait for their `auth` frame (more → HTTP `429` before the upgrade); at most 4 sockets per session and 16 per account (more are closed with a policy violation right after `auth`). Each socket has an outgoing budget of 8 MiB (queued frames and live messages waiting behind a backlog); a client that lets it fill, or does not take a frame within 30 s, or stops answering WebSocket pings for 60 s, is disconnected and resumes with `sub` and its last `after`. The server re-checks the session every 60 s (and on logout, device removal, a new password, account disable or Jericho at once): a socket closes when its session or its device is gone.
 
 Client → server:
 
@@ -167,19 +184,21 @@ Server → client:
 | `{ t: "revoked", w }` | SSK wrap `w` was deleted |
 | `{ t: "pong" }` | |
 
-HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
+HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
 
 A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way.
 
 ### 5.1.1 Errors and identifiers
 
-Every 4xx answer is `{ "error": "<code>" }` and names nothing (codes: `bad-request`, `unauthorised`, `forbidden`, `not-found`, `rate-limited`, `too-large`, `invalid-code`, `invalid-login-name`, `login-name-taken`, `instance-full`, `registration-expired`, `rewraps-required`, `device-public-key-required`, `epoch-closed`, `no-wrap`, `too-many-devices`, `unknown-device`, `pool-full`, `quota`, `chunk-length`, `incomplete`, `complete`, `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`). Binary values are base64url without padding and must be canonical. Sizes: `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId` 16 bytes; routes, pool ids, SSK wrap ids, blob ids 32 bytes; MK wraps 48–1024 bytes; SSK wraps ≤ 256 bytes; KeyPackages ≤ 8 KiB, ≤ 50 per upload.
+Every 4xx answer is `{ "error": "<code>" }` and names nothing (codes: `bad-request`, `unauthorised`, `forbidden`, `not-found`, `rate-limited`, `too-large`, `invalid-code`, `invalid-login-name`, `login-name-taken`, `instance-full`, `registration-expired`, `rewraps-required`, `device-public-key-required`, `epoch-closed`, `no-wrap`, `too-many-devices`, `unknown-device`, `pool-full`, `quota`, `chunk-length`, `incomplete`, `complete`, `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`, `reauth-required`). Binary values are base64url without padding and must be canonical. Sizes: `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId` 16 bytes; routes, pool ids, SSK wrap ids, blob ids 32 bytes; MK wraps 48–1024 bytes; SSK wraps ≤ 256 bytes; pool entries ≤ 16 KiB, ≤ 100 per upload and ≤ 100 stored per device.
 
 The WebSocket must stay able to carry a second, high-frequency binary stream type later (voice, brief §15): frame type `t` is the extension point.
 
 ### 5.2 Push (C6)
 
-`PUT /api/v1/devices/self/push` `{ endpoint, routes: [r] }` registers a UnifiedPush endpoint (https only) and the routes to wake for (TTL = message retention). On a new message on such a route the server POSTs an empty body to the endpoint (at most once per minute per device). `DELETE` removes it.
+`PUT /api/v1/devices/self/push` `{ endpoint, routes: [r] }` registers a UnifiedPush endpoint (https on port 443 only, `400 invalid-endpoint` otherwise) and the routes to wake for (TTL = message retention). On a new message on such a route the server POSTs an empty body to the endpoint (at most once per minute per device). `DELETE` removes it.
+
+Registrations are held **in the server's memory only**, never in a database (audit H3: a stored registration links a device, and so an account, to its routes, which C5 rules out; a route tag under a key from the keys database only moved the link next door). A server restart forgets them: the client registers again after every (re)connect and whenever its route list changes. Device removal and Jericho drop them at once.
 
 ---
 
@@ -194,9 +213,9 @@ The WebSocket must stay able to carry a second, high-frequency binary stream typ
 
 Each account has a random 32-byte `poolId` (in account state, shared with contacts in the trust exchange).
 
-- `PUT /api/v1/pools/{poolId}` (full session) claims the pool for the account (first writer wins; owner stored for Jericho).
-- `POST /api/v1/pools/{poolId}/keypackages` `{ deviceId, welcomeRoute, keyPackages: [b64] }` (owner). The last one is a last-resort package that is never consumed.
-- `POST /api/v1/pools/{poolId}/claim` (any full session) → `[{ deviceId, welcomeRoute, keyPackage }]`, one per active device of the pool's account.
+- `PUT /api/v1/pools/{poolId}` (full session) claims the pool for the account (first writer wins; owner stored for Jericho). An account owns **one** pool: claiming its own again is fine, a second id → `409 pool-full`, another account's → `403`.
+- `POST /api/v1/pools/{poolId}/keypackages` `{ deviceId, entries: [b64], lastResort: b64 }` (owner; `deviceId` an active device of the account). Entries are **opaque ciphertext** to the server (≤ 16 KiB each, 0–100 per upload, ≤ 100 stored per device, else `409 pool-full`): the client seals the KeyPackage together with the device's welcome route so that only holders of the pool id (the account's contacts) can open them; the sealing is the crypto core's (client/packages/crypto). `lastResort` replaces the device's previous last-resort entry and is never consumed. Audit M7: in plaintext, the KeyPackages (credential, keys) and welcome routes linked the pool, and so the account, to its devices for anyone with the database.
+- `POST /api/v1/pools/{poolId}/claim` (any full session) → `[{ deviceId, entry }]`, one per active device of the pool's account (the oldest entry, else the last-resort one).
 
 ### 6.2 1:1 chats
 
@@ -230,22 +249,23 @@ A `pending-device` session may use routes (HTTP and WebSocket: the link channel)
 3. Both derive `linkRoute` and `linkKey = HKDF(linkSecret, "naisho/v1/link-key")`. B posts `hello { pendingDeviceId, devicePublicKey, ephX25519 }` encrypted under linkKey; A answers with its ephemeral key; both derive `channelKey = HKDF(linkSecret ‖ X25519(ephA, ephB), "naisho/v1/link-channel")`. Both show a 6-digit confirmation code derived from the transcript; the user confirms on A.
 4. A verifies `pendingDeviceId`/`devicePublicKey` against `GET /api/v1/devices` → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]` (own account, pending devices included), then sends over the channel: MK, account state, and local history (≤ retention), chunked (≤ 128 KiB per part).
 5. B computes its MK wrap and calls `PUT /api/v1/devices/self/wrap` `{ wrappedMk }` (pending scope).
-6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve`; the server activates the device and upgrades B's session to full scope.
+6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve` (with a re-authentication token, §4.5); the server activates the device and upgrades B's session to full scope.
 7. B uploads KeyPackages; A adds B to the self group and to every group of the account.
 
-`DELETE /api/v1/devices/{deviceId}` (full session) removes a device: wrap, sessions, push registration. Own devices then remove its leaves from all groups.
+`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, push registration. Own devices then remove its leaves from all groups.
 
 ---
 
 ## 8. Jericho (brief §6.3)
 
-Triggered by a slot-1 login (or "Destroy my account now" in settings, `POST /api/v1/account/jericho`).
+Triggered by a slot-1 login, also during a re-authentication (or "Destroy my account now" in settings, `POST /api/v1/account/jericho` with a re-authentication token, §4.5).
 
-Server, in one transaction where MongoDB allows, then best effort:
+Server, in two steps that the client cannot interrupt (audit H1: the request's cancellation never reaches them):
 
-1. Delete the account's OPAQUE records (both slots), all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), its KeyPackage pools, its blobs (files and index) and quota, sessions, push registrations, devices, invites it created, and the account record. Nothing remains that names the account.
-2. Messages already in routes stay until their TTL (they are unreadable ciphertext, and routes are not linked to the account).
-3. Response `{ jericho: true }`. The client wipes: local DB, deviceSecret, device auth key, every cache; then shows the first-run screen.
+1. **Durable first step**, one small transaction: write a tombstone (`wipes`, the account id), delete both OPAQUE records, all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), sessions, open logins and the account record; close its sockets and drop its push registrations. Once this is written the account can never be opened again. The response goes out now.
+2. **Background second step**: its KeyPackage pools, its blobs (files and index) and quota, devices, invites it created, registrations; then the tombstone. It retries; a tombstone left by a crash is finished at the next start and every ten minutes. Afterwards nothing remains that names the account.
+3. Messages already in routes stay until their TTL (they are unreadable ciphertext, and routes are not linked to the account).
+4. Response `{ jericho: true, pad }` (§4.2). The client wipes: local DB, deviceSecret, device auth key, every cache; then shows the first-run screen.
 
 The account's other devices learn it at their next login attempt (generic failure → local data stays encrypted under an MK whose wraps no longer exist). Only "Destroy my account now" (a full session) posts a wipe signal on the account signal route first, which online own devices act on. A duress login does not: it has no session to post with, and an extra request would make it look different from a normal login.
 
@@ -282,7 +302,9 @@ Delivery state: *sent* = server ack; *delivered* = first `delivered` from anothe
 
 ### 10.2 Quota
 
-Byte-based per uploader account, charged with the padded size at `POST /blobs`. Admin sets default per-user quota, instance cap, max file size. `GET /api/v1/account` returns `{ usageBytes, quotaBytes }`.
+Byte-based per uploader account, charged with the padded size at `POST /blobs`, but at least 64 KiB per blob; an account holds at most 10 000 blobs at a time (`403 quota`). Admin sets default per-user quota, instance cap, max file size. `GET /api/v1/account` returns `{ usageBytes, quotaBytes }`.
+
+**Message volume** (audit M5): an account may post at most `Naisho__Limits__MessageBytesPerDay` bytes of message bodies per UTC day over all its sessions (default 512 MiB; counted in memory) on top of 600 posts per minute per session; beyond it, `429 rate-limited` (`nack rate-limited` on the socket).
 
 ---
 
@@ -322,7 +344,8 @@ First start with no admin: the server generates a setup token and prints it to t
 ## 14. Server details
 
 - ASP.NET Core minimal API, .NET 10, Kestrel behind Traefik/Caddy. JSON bodies with base64url for binary; strict size limits per endpoint; unknown fields rejected.
-- MongoDB: database `naisho` (accounts, devices, sessions, invites, registrations, logins, routes, pools, blobs, settings, push) and `naisho-keys` (opaque records, OPAQUE server setup, device wraps, SSK wraps). Backups exclude `naisho-keys` (docs/self-hosting.md).
+- MongoDB deployment (audit M6, L7): a single-node replica set with the oplog at its minimum (990 MB), so deleted records leave the oplog sooner; deleted documents' space in the data files is not scrubbed, which is why the server's disk must be encrypted (docs/self-hosting.md). With a password, the server signs in as `naisho` with `readWrite` and `dbAdmin` on its two databases only (`dbAdmin` for TTL changes by `collMod`); a separate `root` user serves the health check alone. Images are pinned by digest.
+- MongoDB: database `naisho` (accounts, devices, sessions, invites, registrations, logins, routes, pools, blobs, settings, wipes, counters; push registrations are in memory only) and `naisho-keys` (opaque records, OPAQUE server setup, device wraps, SSK wraps). Backups exclude `naisho-keys` (docs/self-hosting.md). The server's own secrets there (OPAQUE server setup, login-name salt, HMAC key) are stored sealed with AES-256-GCM under a key-encryption key that is not in the database (audit M8): `Naisho__Keys__KekFile` (a Docker secret, preferred) or `Naisho__Keys__Kek` (base64, 32 bytes), else `{DataPath}/kek`, made on first start with mode 0600. A copy of `naisho-keys` alone then cannot compute login-name hashes or run OPAQUE as the server; a wrong KEK stops the start. Secrets stored in the clear by an older version are sealed at the next start.
 - Blob files on disk under `/data/blobs/{aa}/{blobId}`.
 - No request logging, no IP logging; ASP.NET logging at Warning, never logs bodies, routes or ids. Rate limits in memory.
 - Security headers on every response; CORS allows only the app's origins (`capacitor://localhost`, `https://localhost`, `http://localhost` for the Android WebView; more through `Naisho__Cors__Origins__0…`, e.g. a dev server). The WebSocket refuses other browser origins too.

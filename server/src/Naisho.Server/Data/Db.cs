@@ -30,8 +30,9 @@ public sealed class Db
         Pools = Main.GetCollection<PoolDoc>("pools");
         KeyPackages = Main.GetCollection<KeyPackageDoc>("keyPackages");
         Blobs = Main.GetCollection<BlobDoc>("blobs");
-        Push = Main.GetCollection<PushDoc>("push");
         Settings = Main.GetCollection<SettingsDoc>("settings");
+        Wipes = Main.GetCollection<WipeDoc>("wipes");
+        Counters = Main.GetCollection<CounterDoc>("counters");
         ServerKeys = Keys.GetCollection<ServerKeysDoc>("server");
         OpaqueRecords = Keys.GetCollection<OpaqueRecordDoc>("opaqueRecords");
         Wraps = Keys.GetCollection<WrapDoc>("wraps");
@@ -53,8 +54,14 @@ public sealed class Db
     public IMongoCollection<PoolDoc> Pools { get; }
     public IMongoCollection<KeyPackageDoc> KeyPackages { get; }
     public IMongoCollection<BlobDoc> Blobs { get; }
-    public IMongoCollection<PushDoc> Push { get; }
     public IMongoCollection<SettingsDoc> Settings { get; }
+    public IMongoCollection<WipeDoc> Wipes { get; }
+    public IMongoCollection<CounterDoc> Counters { get; }
+
+    /// <summary>Bumps counter <paramref name="id"/> inside <paramref name="tx"/>: two transactions that both do this
+    /// conflict, and the driver retries the loser, which then sees the winner's writes.</summary>
+    public Task BumpAsync(IClientSessionHandle tx, string id, CancellationToken ct) =>
+        Counters.UpdateOneAsync(tx, c => c.Id == id, Builders<CounterDoc>.Update.Inc(c => c.N, 1), new UpdateOptions { IsUpsert = true }, ct);
     public IMongoCollection<ServerKeysDoc> ServerKeys { get; }
     public IMongoCollection<OpaqueRecordDoc> OpaqueRecords { get; }
     public IMongoCollection<WrapDoc> Wraps { get; }
@@ -77,33 +84,54 @@ public sealed class Db
         await Logins.Indexes.CreateManyAsync([Asc<LoginDoc>("accountId"), Ttl<LoginDoc>("expiresAt")], ct);
         await Messages.Indexes.CreateOneAsync(new CreateIndexModel<MessageDoc>(
             Builders<MessageDoc>.IndexKeys.Ascending(m => m.Route).Ascending(m => m.Seq), new CreateIndexOptions { Unique = true }), cancellationToken: ct);
-        await Pools.Indexes.CreateManyAsync([Asc<PoolDoc>("owner")], ct);
+        await EnsureUniqueAsync(Pools, "owner", ct);
         await KeyPackages.Indexes.CreateManyAsync([
             new CreateIndexModel<KeyPackageDoc>(Builders<KeyPackageDoc>.IndexKeys
                 .Ascending(k => k.PoolId).Ascending(k => k.DeviceId).Ascending(k => k.LastResort).Ascending(k => k.CreatedAt)),
             Asc<KeyPackageDoc>("deviceId"),
         ], ct);
         await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner")], ct);
-        await Push.Indexes.CreateManyAsync([Asc<PushDoc>("accountId"), Asc<PushDoc>("routeTags"), Ttl<PushDoc>("expiresAt")], ct);
+        // Push registrations were once stored here; they live in memory only now (audit H3).
+        await Main.DropCollectionAsync("push", ct);
         await OpaqueRecords.Indexes.CreateManyAsync([Asc<OpaqueRecordDoc>("accountId")], ct);
         await Wraps.Indexes.CreateManyAsync([Asc<WrapDoc>("accountId"), Ttl<WrapDoc>("pendingExpiresAt")], ct);
         await SskWraps.Indexes.CreateManyAsync([Asc<SskWrapDoc>("owner")], ct);
     }
 
-    /// <summary>The server's secrets, created once: the first writer wins, so concurrent starts agree.</summary>
-    public async Task<ServerKeysDoc> LoadOrCreateServerKeysAsync(CancellationToken ct)
+    /// <summary>A unique ascending index on <paramref name="field"/>; an older non-unique one of the same name is
+    /// replaced.</summary>
+    private static async Task EnsureUniqueAsync<T>(IMongoCollection<T> collection, string field, CancellationToken ct)
+    {
+        var model = new CreateIndexModel<T>(Builders<T>.IndexKeys.Ascending(field), new CreateIndexOptions { Unique = true });
+        try { await collection.Indexes.CreateOneAsync(model, cancellationToken: ct); }
+        catch (MongoCommandException e) when (e.Code is 85 or 86)
+        {
+            await collection.Indexes.DropOneAsync(field + "_1", ct);
+            await collection.Indexes.CreateOneAsync(model, cancellationToken: ct);
+        }
+    }
+
+    /// <summary>The server's secrets, created once: the first writer wins, so concurrent starts agree. They are stored
+    /// sealed with the KEK (audit M8); secrets stored in the clear by an older version are sealed on the way.</summary>
+    public async Task<ServerKeysDoc> LoadOrCreateServerKeysAsync(byte[] kek, CancellationToken ct)
     {
         var existing = await ServerKeys.Find(k => k.Id == ServerKeysDoc.ServerId).FirstOrDefaultAsync(ct);
-        if (existing is not null) return existing;
+        if (existing is { Sealed: { Length: > 0 } stored }) return Auth.Kek.Open(kek, stored);
+        if (existing is not null)
+        {
+            var sealedDoc = new ServerKeysDoc { Sealed = Auth.Kek.Seal(kek, existing) };
+            await ServerKeys.ReplaceOneAsync(k => k.Id == ServerKeysDoc.ServerId && k.Sealed == null, sealedDoc, cancellationToken: ct);
+            return await LoadOrCreateServerKeysAsync(kek, ct);
+        }
         var keys = new ServerKeysDoc
         {
             OpaqueSetup = Crypto.Opaque.CreateSetup(),
             LoginSalt = Hashing.Random(32),
             HmacKey = Hashing.Random(32),
         };
-        try { await ServerKeys.InsertOneAsync(keys, cancellationToken: ct); }
+        try { await ServerKeys.InsertOneAsync(new ServerKeysDoc { Sealed = Auth.Kek.Seal(kek, keys) }, cancellationToken: ct); }
         catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey) { }
-        return await ServerKeys.Find(k => k.Id == ServerKeysDoc.ServerId).FirstAsync(ct);
+        return await LoadOrCreateServerKeysAsync(kek, ct);
     }
 
     /// <summary>Runs <paramref name="work"/> in a transaction across both databases (one replica set).</summary>

@@ -36,8 +36,8 @@ public sealed class JerichoTests
         Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsync($"/api/v1/pools/{TestApi.B64(poolId)}/keypackages", TestApi.Body(new
         {
             deviceId = victim.DeviceId,
-            welcomeRoute = TestApi.B64(TestApi.Random(32)),
-            keyPackages = new[] { TestApi.B64(TestApi.Random(300)), TestApi.B64(TestApi.Random(300)) },
+            entries = new[] { TestApi.B64(TestApi.Random(300)) },
+            lastResort = TestApi.B64(TestApi.Random(300)),
         }))).StatusCode);
 
         var wrapId = TestApi.Random(32);
@@ -67,6 +67,7 @@ public sealed class JerichoTests
 
     private static async Task AssertNothingNamesAsync(NaishoFactory factory, IEnumerable<byte[]> ids)
     {
+        await factory.Get<Accounts.AccountWiper>().DrainAsync();
         var found = new List<string>();
         foreach (var (db, name) in await factory.Db.AllCollectionsAsync(CancellationToken.None))
         {
@@ -98,7 +99,7 @@ public sealed class JerichoTests
         var (response, slot) = await api.LoginAsync(victim.LoginName, "the duress words");
         Assert.Equal(1, slot);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("{\"jericho\":true}", await response.Content.ReadAsStringAsync());
+        Assert.True((bool)(await TestApi.Json(response))["jericho"]!);
 
         await AssertNothingNamesAsync(factory, ids);
         Assert.False(File.Exists(blobPath));
@@ -123,12 +124,72 @@ public sealed class JerichoTests
         await factory.InitializeAsync();
         var api = new TestApi(factory);
         var (victim, _, ids, _, blobPath) = await SeedAsync(factory);
-        using var client = api.Client(victim.Session);
+        using var client = await api.ReauthClientAsync(victim);
         var response = await client.PostAsync("/api/v1/account/jericho", null);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         await AssertNothingNamesAsync(factory, ids);
         Assert.False(File.Exists(blobPath));
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/v1/account")).StatusCode);
+    }
+
+    /// <summary>Audit H1: a duress client that hangs up while its login finish is being processed must not leave
+    /// the account half wiped (login state consumed, records still there).</summary>
+    [Fact]
+    public async Task A_duress_login_cancelled_halfway_still_wipes()
+    {
+        await using var factory = new NaishoFactory();
+        await factory.InitializeAsync();
+        var api = new TestApi(factory);
+        var (_, user) = await api.AdminAndUserAsync();
+        Assert.Equal(HttpStatusCode.NoContent, (await api.SetPasswordAsync(user, 1, "duress words here")).StatusCode);
+        var id = Server.B64.Exact(user.AccountId, 16)!;
+        var wiped = false;
+        for (var step = 0; step < 400 && !wiped; step++)
+        {
+            var started = await api.LoginStartAsync(user.LoginName, "duress words here");
+            var done = OpaqueClient.LoginFinish(started.States[1], "duress words here", started.Responses[1])!;
+            using var client = api.Client();
+            using var cts = new CancellationTokenSource();
+            var task = client.PostAsync("/api/v1/login/finish",
+                TestApi.Body(new { loginId = started.LoginId, slot = 1, finishLoginRequest = done.Value.Finish }), cts.Token);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.Elapsed.TotalMilliseconds < step * 0.25) { }
+            cts.Cancel();
+            try { await task; }
+            catch (OperationCanceledException) { }
+            await Task.Delay(200);
+            await factory.Get<Accounts.AccountWiper>().DrainAsync();
+            var loginGone = !await factory.Db.Logins.Find(l => l.Id == Server.B64.Exact(started.LoginId, 16)!).AnyAsync();
+            var exists = await factory.Db.Accounts.Find(a => a.Id == id).AnyAsync();
+            var records = await factory.Db.OpaqueRecords.CountDocumentsAsync(r => r.AccountId == id);
+            // Either the request never got to the login state, or the account is gone with its records.
+            Assert.False(loginGone && (exists || records > 0), $"half-wiped after {step * 0.25} ms");
+            wiped = !exists;
+        }
+        Assert.True(wiped);
+        Assert.Equal(0, await factory.Db.Wipes.CountDocumentsAsync(FilterDefinition<Data.WipeDoc>.Empty));
+    }
+
+    /// <summary>Audit H1: a wipe whose second step did not run (a crash) is finished from its tombstone.</summary>
+    [Fact]
+    public async Task A_wipe_left_halfway_is_finished_from_its_tombstone()
+    {
+        await using var factory = new NaishoFactory();
+        await factory.InitializeAsync();
+        var api = new TestApi(factory);
+        var (victim, _, ids, _, blobPath) = await SeedAsync(factory);
+        var accountId = Server.B64.Exact(victim.AccountId, 16)!;
+        // What the first step leaves when the process dies right after it.
+        await factory.Db.Wipes.InsertOneAsync(new Data.WipeDoc { Id = accountId, CreatedAt = DateTime.UtcNow });
+        await factory.Db.Accounts.DeleteOneAsync(a => a.Id == accountId);
+        await factory.Db.OpaqueRecords.DeleteManyAsync(r => r.AccountId == accountId);
+        await factory.Db.Wraps.DeleteManyAsync(w => w.AccountId == accountId);
+        await factory.Db.SskWraps.DeleteManyAsync(w => w.Owner == accountId);
+        await factory.Db.Sessions.DeleteManyAsync(s => s.AccountId == accountId);
+        await factory.Get<Accounts.AccountWiper>().ResumeAsync(CancellationToken.None);
+        await AssertNothingNamesAsync(factory, ids);
+        Assert.False(File.Exists(blobPath));
+        Assert.Equal(0, await factory.Db.Wipes.CountDocumentsAsync(FilterDefinition<Data.WipeDoc>.Empty));
     }
 
     [Fact]

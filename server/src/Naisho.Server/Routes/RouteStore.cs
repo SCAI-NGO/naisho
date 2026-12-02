@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Options;
 using MongoDB.Driver;
 using Naisho.Server.Data;
 using Naisho.Server.Push;
@@ -8,12 +10,21 @@ namespace Naisho.Server.Routes;
 
 /// <summary>Mailboxes (spec §5): a route id is the capability to read and post. The database links no route to an
 /// account.</summary>
-public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider time)
+public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider time, IOptions<NaishoOptions> options)
 {
+    // Message bytes per account and UTC day (audit M5), in memory only: (day number, bytes).
+    private readonly ConcurrentDictionary<string, (long Day, long Bytes)> posted = new();
     public static readonly string[] Kinds = ["app", "commit", "welcome", "signal"];
     public const int MaxBacklogPage = 500;
+    /// <summary>The bodies one page of <see cref="ReadAsync"/> carries at most (audit M5); a page holds at least one
+    /// message, so every message can be read.</summary>
+    public const long MaxPageBytes = 8L << 20;
 
     public static bool IsKind(string? kind) => kind is not null && Kinds.Contains(kind);
+
+    /// <summary>The one-commit rule applies to these kinds only (spec §5): welcome and signal are a namespace of
+    /// their own on the same route, never closed by a commit and never blocking one (audit M2).</summary>
+    public static bool IsGroupKind(string kind) => kind is "app" or "commit";
 
     // Publishing to one route is serialised (one server process per instance): a sequence number is allocated
     // before its message is stored, so without this a later message could be stored and delivered before an
@@ -21,12 +32,14 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
     // route so the memory stays fixed and nothing here names a route.
     private readonly SemaphoreSlim[] stripes = [.. Enumerable.Range(0, 256).Select(_ => new SemaphoreSlim(1, 1))];
 
-    /// <summary>Stores a message and hands it to subscribers and push. Returns its sequence number, or an error code
-    /// (<c>epoch-closed</c>, <c>bad-request</c>, <c>too-large</c>).</summary>
-    public async Task<(long Seq, string? Error)> PublishAsync(byte[] route, string kind, byte[] body, CancellationToken ct)
+    /// <summary>Stores a message posted by <paramref name="accountId"/> and hands it to subscribers and push. Returns
+    /// its sequence number, or an error code (<c>epoch-closed</c>, <c>bad-request</c>, <c>too-large</c>,
+    /// <c>rate-limited</c>).</summary>
+    public async Task<(long Seq, string? Error)> PublishAsync(byte[] accountId, byte[] route, string kind, byte[] body, CancellationToken ct)
     {
         if (route.Length != Frames.RouteLength || !IsKind(kind) || body.Length == 0) return (0, "bad-request");
         if (body.Length > Frames.MaxBody) return (0, "too-large");
+        if (!Charge(accountId, body.Length)) return (0, "rate-limited");
 
         var stripe = stripes[(route[0] | route[1] << 8) % stripes.Length];
         await stripe.WaitAsync(ct);
@@ -34,52 +47,78 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
         finally { stripe.Release(); }
     }
 
+    /// <summary>Counts <paramref name="bytes"/> against the account's daily allowance; false when it is spent.</summary>
+    private bool Charge(byte[] accountId, long bytes)
+    {
+        var day = time.GetUtcNow().ToUnixTimeSeconds() / 86_400;
+        var limit = options.Value.Limits.MessageBytesPerDay;
+        var allowed = true;
+        posted.AddOrUpdate(Convert.ToHexString(accountId), _ => (day, bytes <= limit ? bytes : 0), (_, old) =>
+        {
+            var used = old.Day == day ? old.Bytes : 0;
+            allowed = used + bytes <= limit;
+            return (day, allowed ? used + bytes : used);
+        });
+        if (bytes > limit) return false;
+        // Accounts that posted nothing today are dropped now and then; the map stays the size of the active ones.
+        if (posted.Count > 10_000)
+        {
+            foreach (var (key, value) in posted)
+            {
+                if (value.Day != day) posted.TryRemove(key, out _);
+            }
+        }
+        return allowed;
+    }
+
+    /// <summary>The first sequence number of a new head: time-based (Unix milliseconds × 1000), so a head that expired
+    /// and comes back never reuses a number a client's cursor has already passed (audit L4). Stays below 2^53 (a
+    /// JavaScript number) for the next two centuries.</summary>
+    public long FirstSeq() => time.GetUtcNow().ToUnixTimeMilliseconds() * 1000;
+
     private async Task<(long Seq, string? Error)> PublishLockedAsync(byte[] route, string kind, byte[] body, CancellationToken ct)
     {
+        // Under the route's lock: nothing else changes this head meanwhile.
+        var head = await db.RouteHeads.Find(h => h.Id == route).FirstOrDefaultAsync(ct);
+        var group = IsGroupKind(kind);
+        if (group && head is { Committed: true }) return (0, "epoch-closed");
+
         var now = time.GetUtcNow().UtcDateTime;
-        // The head allocates sequence numbers and enforces one commit per route: the filter matches only a route that
-        // can take this kind; when it cannot, the upsert collides with the existing head (duplicate key) instead.
-        var filter = Builders<RouteHeadDoc>.Filter.Eq(h => h.Id, route);
-        var update = Builders<RouteHeadDoc>.Update.Inc(h => h.Seq, 1).Set(h => h.UpdatedAt, now);
-        switch (kind)
-        {
-            case "app":
-                filter &= Builders<RouteHeadDoc>.Filter.Ne(h => h.Committed, true);
-                break;
-            case "commit":
-                filter &= Builders<RouteHeadDoc>.Filter.Ne(h => h.Committed, true) & Builders<RouteHeadDoc>.Filter.Ne(h => h.Plain, true);
-                update = update.Set(h => h.Committed, true);
-                break;
-            default:
-                update = update.Set(h => h.Plain, true);
-                break;
-        }
+        var seq = Math.Max(head?.Seq ?? 0, head is null ? FirstSeq() : 0) + 1;
+        var message = new MessageDoc { Route = route, Seq = seq, Kind = kind, Body = body, CreatedAt = now };
+        var update = Builders<RouteHeadDoc>.Update.Set(h => h.Seq, seq).Set(h => h.UpdatedAt, now);
+        if (kind == "commit") update = update.Set(h => h.Committed, true);
 
-        RouteHeadDoc? head = null;
-        for (var attempt = 0; head is null; attempt++)
+        // The head and the message together or not at all, and not stopped halfway by a client that hangs up: a head
+        // marked committed without its commit would close the route for good (audit M2).
+        await db.InTransactionAsync(async (tx, c) =>
         {
-            try
-            {
-                head = await db.RouteHeads.FindOneAndUpdateAsync(filter, update,
-                    new FindOneAndUpdateOptions<RouteHeadDoc> { IsUpsert = true, ReturnDocument = ReturnDocument.After }, ct);
-            }
-            catch (MongoException e) when (Db.IsDuplicateKey(e))
-            {
-                var existing = await db.RouteHeads.Find(h => h.Id == route).FirstOrDefaultAsync(ct);
-                if (existing is { Committed: true }) return (0, "epoch-closed");
-                if (existing is { Plain: true } && kind == "commit") return (0, "bad-request");
-                // Two first posts raced to create the head: the loser simply tries again.
-                if (attempt >= 2) return (0, "bad-request");
-            }
-        }
-
-        var message = new MessageDoc { Route = route, Seq = head.Seq, Kind = kind, Body = body, CreatedAt = now };
-        await db.Messages.InsertOneAsync(message, cancellationToken: ct);
+            await db.RouteHeads.UpdateOneAsync(tx, h => h.Id == route, update, new UpdateOptions { IsUpsert = true }, c);
+            await db.Messages.InsertOneAsync(tx, message, cancellationToken: c);
+            return true;
+        }, CancellationToken.None);
         hub.Deliver(message);
         push.Wake(route);
         return (message.Seq, null);
     }
 
-    public Task<List<MessageDoc>> ReadAsync(byte[] route, long after, int limit, CancellationToken ct) =>
-        db.Messages.Find(m => m.Route == route && m.Seq > after).SortBy(m => m.Seq).Limit(limit).ToListAsync(ct);
+    /// <summary>Messages after <paramref name="after"/>, at most <paramref name="limit"/> and at most
+    /// <see cref="MaxPageBytes"/> of bodies (but always at least one).</summary>
+    public async Task<List<MessageDoc>> ReadAsync(byte[] route, long after, int limit, CancellationToken ct)
+    {
+        var page = new List<MessageDoc>();
+        long bytes = 0;
+        using var cursor = await db.Messages.Find(m => m.Route == route && m.Seq > after, new FindOptions { BatchSize = 64 })
+            .SortBy(m => m.Seq).Limit(limit).ToCursorAsync(ct);
+        while (await cursor.MoveNextAsync(ct))
+        {
+            foreach (var m in cursor.Current)
+            {
+                if (page.Count > 0 && bytes + m.Body.Length > MaxPageBytes) return page;
+                bytes += m.Body.Length;
+                page.Add(m);
+            }
+        }
+        return page;
+    }
 }

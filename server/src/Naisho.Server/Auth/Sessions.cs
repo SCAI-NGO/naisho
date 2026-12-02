@@ -23,6 +23,8 @@ public sealed class Sessions(Db db, TimeProvider time)
             Scope = scope,
             ExpiresAt = time.GetUtcNow().UtcDateTime + (scope == Scopes.Full ? Lifetime : PendingLifetime),
         };
+        // A pending device lives an hour at most (spec §7), and so does its session, however busy (audit M3).
+        if (scope == Scopes.PendingDevice) doc.HardExpiresAt = doc.ExpiresAt;
         if (tx is null) await db.Sessions.InsertOneAsync(doc, cancellationToken: ct);
         else await db.Sessions.InsertOneAsync(tx, doc, cancellationToken: ct);
         return B64.Encode(token);
@@ -32,28 +34,36 @@ public sealed class Sessions(Db db, TimeProvider time)
     public async Task<SessionDoc?> ValidateAsync(string? token, CancellationToken ct)
     {
         if (B64.Exact(token, 32) is not { } raw) return null;
-        var hash = Hashing.Sha256(raw);
-        var now = time.GetUtcNow().UtcDateTime;
-        var session = await db.Sessions.Find(s => s.Id == hash && s.ExpiresAt > now).FirstOrDefaultAsync(ct);
-        if (session is null) return null;
-        var lifetime = session.Scope == Scopes.Full ? Lifetime : PendingLifetime;
-        if (session.ExpiresAt - now < lifetime - SlideAfter)
-        {
-            session.ExpiresAt = now + lifetime;
-            await db.Sessions.UpdateOneAsync(s => s.Id == hash, Builders<SessionDoc>.Update.Set(s => s.ExpiresAt, session.ExpiresAt), cancellationToken: ct);
-        }
-        return session;
+        return await CheckAsync(Hashing.Sha256(raw), ct);
     }
 
-    /// <summary>Slides a session found by its hash (a WebSocket's); false when it is gone or expired.</summary>
-    public async Task<bool> TouchAsync(byte[] hash, CancellationToken ct)
+    /// <summary>Re-checks and slides a session found by its hash (a WebSocket's); false when it is gone.</summary>
+    public async Task<bool> TouchAsync(byte[] hash, CancellationToken ct) => await CheckAsync(hash, ct) is not null;
+
+    /// <summary>A live session whose device still exists in the state its scope needs (audit M3: a pending device
+    /// removed by its TTL, a password change or the pending limit takes its sessions with it, whatever their own
+    /// expiry says). Slides the expiry, never past a pending session's hard end.</summary>
+    private async Task<SessionDoc?> CheckAsync(byte[] hash, CancellationToken ct)
     {
         var now = time.GetUtcNow().UtcDateTime;
         var session = await db.Sessions.Find(s => s.Id == hash && s.ExpiresAt > now).FirstOrDefaultAsync(ct);
-        if (session is null) return false;
-        var lifetime = session.Scope == Scopes.Full ? Lifetime : PendingLifetime;
-        await db.Sessions.UpdateOneAsync(s => s.Id == hash, Builders<SessionDoc>.Update.Set(s => s.ExpiresAt, now + lifetime), cancellationToken: ct);
-        return true;
+        if (session is null) return null;
+        if (session.HardExpiresAt is { } hard && hard <= now) return null;
+        var active = session.Scope == Scopes.Full;
+        if (!await db.Devices.Find(d => d.Id == session.DeviceId && d.AccountId == session.AccountId && d.Active == active).AnyAsync(ct))
+        {
+            await db.Sessions.DeleteOneAsync(s => s.Id == hash, ct);
+            return null;
+        }
+        var lifetime = active ? Lifetime : PendingLifetime;
+        if (session.ExpiresAt - now < lifetime - SlideAfter)
+        {
+            var slid = now + lifetime;
+            if (session.HardExpiresAt is { } end && end < slid) slid = end;
+            session.ExpiresAt = slid;
+            await db.Sessions.UpdateOneAsync(s => s.Id == hash, Builders<SessionDoc>.Update.Set(s => s.ExpiresAt, slid), cancellationToken: ct);
+        }
+        return session;
     }
 
     public static string? BearerToken(HttpContext context)
@@ -116,6 +126,13 @@ public static class Caller
         if (!allowed)
         {
             await Err.Forbidden().ExecuteAsync(http);
+            return;
+        }
+        // Password, duress password, Jericho and the device list also need the password, a moment ago (audit M1).
+        if (http.GetEndpoint()?.Metadata.GetMetadata<ReauthRequirement>() is { } reauth
+            && !services.GetRequiredService<ReauthTokens>().Check(http, session.Id, reauth.Consume))
+        {
+            await Err.Forbidden("reauth-required").ExecuteAsync(http);
             return;
         }
         http.Items[Key] = session;

@@ -10,13 +10,15 @@ using Naisho.Server.Realtime;
 
 namespace Naisho.Server.Api;
 
-public sealed record RegisterStartRequest(string? Code, string? LoginName, string? RegistrationRequest);
-public sealed record RegisterStartResponse(string RegistrationId, string AccountId, string RegistrationResponse);
-public sealed record RegisterFinishRequest(string? RegistrationId, string? RegistrationRecord, string? DevicePublicKey, string? WrappedMk);
+public sealed record RegisterStartRequest(string? Code, string? LoginName, string[]? RegistrationRequests);
+public sealed record RegisterStartResponse(string RegistrationId, string AccountId, string[] RegistrationResponses);
+public sealed record RegisterFinishRequest(string? RegistrationId, string[]? RegistrationRecords, string? DevicePublicKey, string? WrappedMk);
 public sealed record RegisterFinishResponse(string AccountId, string DeviceId, string Session, bool IsAdmin);
 public sealed record LoginStartRequest(string? LoginName, string[]? StartLoginRequests);
 public sealed record LoginStartResponse(string LoginId, string[] LoginResponses);
-public sealed record LoginFinishRequest(string? LoginId, int? Slot, string? FinishLoginRequest, string? DeviceId, string? DeviceSignature, string? DevicePublicKey);
+public sealed record LoginFinishRequest(string? LoginId, int? Slot, string? FinishLoginRequest, string? DeviceId, string? DeviceSignature, string? DevicePublicKey,
+    bool? Reauth, string? Pad);
+public sealed record ReauthResponse(string ReauthToken);
 public sealed record LoginFullResponse(string Session, string AccountId, string DeviceId, string WrappedMk, bool IsAdmin);
 public sealed record LoginPendingResponse(string Session, string AccountId, string PendingDeviceId);
 public sealed record JerichoResponse(bool Jericho);
@@ -28,6 +30,7 @@ public static class AuthEndpoints
     public const int MinWrap = 48;
     public const int MaxWrap = 1024;
     public const int MaxPendingDevices = 5;
+    public const int MaxPad = 1024;
     public static readonly TimeSpan RegistrationLifetime = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan LoginLifetime = TimeSpan.FromMinutes(2);
     public static readonly TimeSpan PendingDeviceLifetime = TimeSpan.FromHours(1);
@@ -52,7 +55,9 @@ public static class AuthEndpoints
         if (!AddressAllowed(http, "register", 10, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (B64.Exact(body.Code, 32) is not { } code) return Err.Forbidden("invalid-code");
         if (secrets.LoginHash(body.LoginName) is not { } loginHash) return Err.Bad("invalid-login-name");
-        if (B64.OpaqueMessage(body.RegistrationRequest) is not { } request) return Err.Bad();
+        // Both slots, always: slot 1 with a random password the client discards unless the user sets a duress
+        // password, so the keys database holds two records for every account (spec §4.1, §4.4).
+        if (body.RegistrationRequests is not { Length: 2 } requests || requests.Any(r => B64.OpaqueMessage(r) is null)) return Err.Bad();
 
         var now = time.GetUtcNow().UtcDateTime;
         var secretHash = Hashing.Sha256(code);
@@ -61,11 +66,16 @@ public static class AuthEndpoints
         if (invite is null && !isSetup) return Err.Forbidden("invalid-code");
         if (await db.Accounts.CountDocumentsAsync(FilterDefinition<AccountDoc>.Empty, cancellationToken: ct) >= settings.Current.MaxAccounts)
             return Err.Forbidden("instance-full");
-        if (await db.Accounts.Find(a => a.LoginHash == loginHash).AnyAsync(ct)) return Err.Conflict("login-name-taken");
+        // Whether the name is taken is not said here (audit L1: a cheap existence probe for anyone with a code); the
+        // unique index answers in register/finish, after a full OPAQUE registration.
 
         var accountId = Hashing.Random(IdLength);
-        var response = Opaque.RegistrationResponse(secrets.Keys.OpaqueSetup, B64.Encode(accountId), request);
-        if (response is null) return Err.Bad();
+        var responses = new string[2];
+        for (var slot = 0; slot < 2; slot++)
+        {
+            if (Opaque.RegistrationResponse(secrets.Keys.OpaqueSetup, B64.Encode(accountId), requests[slot]) is not { } response) return Err.Bad();
+            responses[slot] = response;
+        }
         var registration = new RegistrationDoc
         {
             Id = Hashing.Random(IdLength),
@@ -76,7 +86,7 @@ public static class AuthEndpoints
             ExpiresAt = now + RegistrationLifetime,
         };
         await db.Registrations.InsertOneAsync(registration, cancellationToken: ct);
-        return Results.Ok(new RegisterStartResponse(B64.Encode(registration.Id), B64.Encode(accountId), response));
+        return Results.Ok(new RegisterStartResponse(B64.Encode(registration.Id), B64.Encode(accountId), responses));
     }
 
     private static async Task<IResult> RegisterFinish(RegisterFinishRequest body, HttpContext http, Db db, Sessions sessions,
@@ -84,7 +94,8 @@ public static class AuthEndpoints
     {
         if (!AddressAllowed(http, "register", 10, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (B64.Exact(body.RegistrationId, IdLength) is not { } registrationId) return Err.Bad();
-        if (B64.OpaqueMessage(body.RegistrationRecord) is not { } record || !Opaque.RecordIsValid(record)) return Err.Bad();
+        if (body.RegistrationRecords is not { Length: 2 } records || records.Any(r => B64.OpaqueMessage(r) is null || !Opaque.RecordIsValid(r!)))
+            return Err.Bad();
         if (B64.Exact(body.DevicePublicKey, Ed25519.PublicKeyLength) is not { } devicePublicKey || !Ed25519.IsValidPublicKey(devicePublicKey)) return Err.Bad();
         if (B64.Decode(body.WrappedMk, MinWrap, MaxWrap) is not { } wrappedMk) return Err.Bad();
 
@@ -99,6 +110,8 @@ public static class AuthEndpoints
             var deviceId = Hashing.Random(IdLength);
             var token = await db.InTransactionAsync(async (tx, c) =>
             {
+                // Serialises registrations, so the account count below holds when the insert happens (audit L3).
+                await db.BumpAsync(tx, "accounts", c);
                 if (registration.Setup)
                 {
                     if (await db.Accounts.Find(tx, a => a.IsAdmin).AnyAsync(c)) throw new Refused(403, "invalid-code");
@@ -122,7 +135,8 @@ public static class AuthEndpoints
                     }, cancellationToken: c);
                 }
                 catch (MongoException e) when (Db.IsDuplicateKey(e)) { throw new Refused(409, "login-name-taken"); }
-                await db.OpaqueRecords.InsertOneAsync(tx, Records.Doc(registration.AccountId, 0, record), cancellationToken: c);
+                await db.OpaqueRecords.InsertManyAsync(tx,
+                    [Records.Doc(registration.AccountId, 0, records[0]), Records.Doc(registration.AccountId, 1, records[1])], cancellationToken: c);
                 await db.Devices.InsertOneAsync(tx, new DeviceDoc
                 {
                     Id = deviceId, AccountId = registration.AccountId, PublicKey = devicePublicKey, Active = true, CreatedAt = now,
@@ -141,12 +155,12 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> LoginStart(LoginStartRequest body, HttpContext http, Db db, ServerSecrets secrets,
-        RateLimiter limiter, TimeProvider time, CancellationToken ct)
+        LoginBackoff backoff, TimeProvider time, CancellationToken ct)
     {
         if (!AddressAllowed(http, "login", 30, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (secrets.LoginHash(body.LoginName) is not { } loginHash) return Err.Bad("invalid-login-name");
         if (body.StartLoginRequests is not { Length: 2 } requests || requests.Any(r => B64.OpaqueMessage(r) is null)) return Err.Bad();
-        if (!limiter.Allow("login-name", loginHash, 10, TimeSpan.FromMinutes(5))) return Err.RateLimited();
+        if (!backoff.Allow(loginHash)) return Err.RateLimited();
 
         // The same work for every name: one account lookup, one record lookup (under a fake identifier when the
         // name is unknown, which finds nothing), two OPAQUE starts (spec §4.2).
@@ -174,10 +188,15 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> LoginFinish(LoginFinishRequest body, HttpContext http, Db db, Sessions sessions,
-        AccountWiper wiper, TimeProvider time, CancellationToken ct)
+        AccountWiper wiper, ReauthTokens reauthTokens, Hub hub, LoginBackoff backoff, TimeProvider time)
     {
+        // Not the request's token: once the login state is consumed, a client that hangs up must not be able to stop
+        // what follows halfway, least of all a Jericho (audit H1).
+        var ct = CancellationToken.None;
         if (!AddressAllowed(http, "login", 30, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (B64.Exact(body.LoginId, IdLength) is not { } loginId) return Err.Bad();
+        // Ignored filler, so that both slots' finishes can be sent at one size (audit L6).
+        if (body.Pad is { Length: > MaxPad }) return Err.Bad();
         if (body.Slot is not (0 or 1) || B64.OpaqueMessage(body.FinishLoginRequest) is not { } finish) return Err.Bad();
         byte[]? deviceId = null, signature = null, devicePublicKey = null;
         if (body.DeviceId is not null && (deviceId = B64.Exact(body.DeviceId, IdLength)) is null) return Err.Bad();
@@ -197,10 +216,21 @@ public static class AuthEndpoints
 
         if (body.Slot == 1)
         {
-            await wiper.WipeAsync(accountId, ct);
-            return Results.Ok(new JerichoResponse(true));
+            // Also during a re-authentication: the duress password always means Jericho.
+            await wiper.WipeAsync(accountId);
+            return Padded.Ok(new JerichoResponse(true));
         }
         if (account.Disabled) return Err.Unauthorised();
+        // The password was right: the name's attempts start over (audit L2).
+        backoff.Reset(account.LoginHash);
+
+        if (body.Reauth == true)
+        {
+            // A re-authentication (spec §4.5): the caller's own full session, and the password of its account.
+            var current = await sessions.ValidateAsync(Sessions.BearerToken(http), ct);
+            if (current is not { Scope: Scopes.Full } || !current.AccountId.AsSpan().SequenceEqual(accountId)) return Err.Unauthorised();
+            return Padded.Ok(new ReauthResponse(reauthTokens.Issue(current.Id)));
+        }
 
         var device = deviceId is null ? null
             : await db.Devices.Find(d => d.Id == deviceId && d.AccountId == accountId && d.Active).FirstOrDefaultAsync(ct);
@@ -211,20 +241,23 @@ public static class AuthEndpoints
             var wrap = await db.Wraps.Find(w => w.Id == device.Id && w.AccountId == accountId).FirstOrDefaultAsync(ct);
             if (wrap is null) return Err.Unauthorised();
             var token = await sessions.IssueAsync(accountId, device.Id, Scopes.Full, ct);
-            return Results.Ok(new LoginFullResponse(token, B64.Encode(accountId), B64.Encode(device.Id), B64.Encode(wrap.WrappedMk), account.IsAdmin));
+            return Padded.Ok(new LoginFullResponse(token, B64.Encode(accountId), B64.Encode(device.Id), B64.Encode(wrap.WrappedMk), account.IsAdmin));
         }
 
         // A device this account does not know (yet): it may only be linked by an existing device (spec §7).
         if (devicePublicKey is null) return Err.Bad("device-public-key-required");
         var pendingId = Hashing.Random(IdLength);
+        var evicted = new List<byte[]>();
         await db.InTransactionAsync(async (tx, c) =>
         {
+            evicted.Clear();
             var pending = await db.Devices.Find(tx, d => d.AccountId == accountId && !d.Active).SortByDescending(d => d.CreatedAt).ToListAsync(c);
             foreach (var old in pending.Skip(MaxPendingDevices - 1))
             {
                 await db.Devices.DeleteOneAsync(tx, d => d.Id == old.Id, cancellationToken: c);
                 await db.Wraps.DeleteOneAsync(tx, w => w.Id == old.Id, cancellationToken: c);
                 await db.Sessions.DeleteManyAsync(tx, s => s.DeviceId == old.Id, cancellationToken: c);
+                evicted.Add(old.Id);
             }
             await db.Devices.InsertOneAsync(tx, new DeviceDoc
             {
@@ -233,8 +266,9 @@ public static class AuthEndpoints
             }, cancellationToken: c);
             return true;
         }, ct);
+        foreach (var id in evicted) hub.CloseDevice(id);
         var pendingToken = await sessions.IssueAsync(accountId, pendingId, Scopes.PendingDevice, ct);
-        return Results.Ok(new LoginPendingResponse(pendingToken, B64.Encode(accountId), B64.Encode(pendingId)));
+        return Padded.Ok(new LoginPendingResponse(pendingToken, B64.Encode(accountId), B64.Encode(pendingId)));
     }
 
     private static async Task<IResult> Logout(HttpContext http, Db db, Hub hub, CancellationToken ct)

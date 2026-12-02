@@ -56,22 +56,36 @@ public sealed class TestApi(NaishoFactory factory)
 
     public string SetupCode() => factory.Get<SetupToken>().Issue();
 
+    /// <summary>The two registration requests of spec §4.1: slot 0 with <paramref name="password"/>, slot 1 with a
+    /// random password (as the app does when no duress password is set).</summary>
+    public static (byte[][] States, string[] Requests, string[] Passwords) RegistrationRequests(string password)
+    {
+        var duress = B64(Random(24));
+        var s0 = OpaqueClient.RegistrationStart(password);
+        var s1 = OpaqueClient.RegistrationStart(duress);
+        return ([s0.State, s1.State], [s0.Request, s1.Request], [password, duress]);
+    }
+
+    /// <summary>Finishes both slots of <see cref="RegistrationRequests"/> against the server's responses.</summary>
+    public static string[] RegistrationRecords((byte[][] States, string[] Requests, string[] Passwords) started, JsonNode responses) =>
+        [.. Enumerable.Range(0, 2).Select(i => OpaqueClient.RegistrationFinish(started.States[i], started.Passwords[i], (string)responses[i]!).Record)];
+
     /// <summary>Registers an account with <paramref name="code"/> (an invite secret or the setup token).</summary>
     public async Task<TestAccount> RegisterAsync(string code, string? loginName = null, string password = "correct horse battery")
     {
         loginName ??= "user-" + Guid.NewGuid().ToString("N")[..10];
         using var client = Client();
-        var (state, request) = OpaqueClient.RegistrationStart(password);
-        var start = await client.PostAsync("/api/v1/register/start", Body(new { code, loginName, registrationRequest = request }));
+        var requests = RegistrationRequests(password);
+        var start = await client.PostAsync("/api/v1/register/start", Body(new { code, loginName, registrationRequests = requests.Requests }));
         Assert.Equal(HttpStatusCode.OK, start.StatusCode);
         var started = await Json(start);
-        var (record, _) = OpaqueClient.RegistrationFinish(state, password, (string)started["registrationResponse"]!);
+        var records = RegistrationRecords(requests, started["registrationResponses"]!);
         var key = NewDeviceKey();
         var wrappedMk = Random(112);
         var finish = await client.PostAsync("/api/v1/register/finish", Body(new
         {
             registrationId = (string)started["registrationId"]!,
-            registrationRecord = record,
+            registrationRecords = records,
             devicePublicKey = PublicKey(key),
             wrappedMk = B64(wrappedMk),
         }));
@@ -171,10 +185,46 @@ public sealed class TestApi(NaishoFactory factory)
         return (response, slot);
     }
 
+    /// <summary>A re-authentication (spec §4.5): a login with the account's password from its own full session.</summary>
+    public async Task<HttpResponseMessage> ReauthLoginAsync(string session, string loginName, string password)
+    {
+        var started = await LoginStartAsync(loginName, password);
+        Assert.Equal(HttpStatusCode.OK, started.Raw.StatusCode);
+        var slot = 0;
+        string finish = B64(Random(64));
+        for (var s = 0; s < 2; s++)
+        {
+            if (OpaqueClient.LoginFinish(started.States[s], password, started.Responses[s]) is { } done)
+            {
+                slot = s;
+                finish = done.Finish;
+                break;
+            }
+        }
+        using var client = Client(session);
+        return await client.PostAsync("/api/v1/login/finish", Body(new { loginId = started.LoginId, slot, finishLoginRequest = finish, reauth = true }));
+    }
+
+    /// <summary>A fresh re-authentication token of <paramref name="account"/>'s session.</summary>
+    public async Task<string> ReauthAsync(TestAccount account)
+    {
+        var response = await ReauthLoginAsync(account.Session, account.LoginName, account.Password);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return (string)(await Json(response))["reauthToken"]!;
+    }
+
+    /// <summary>A client with <paramref name="account"/>'s session and a fresh re-authentication token.</summary>
+    public async Task<HttpClient> ReauthClientAsync(TestAccount account)
+    {
+        var client = Client(account.Session);
+        client.DefaultRequestHeaders.Add("X-Naisho-Reauth", await ReauthAsync(account));
+        return client;
+    }
+
     /// <summary>Sets a password for <paramref name="slot"/> through the logged-in account (slot 1 = duress).</summary>
     public async Task<HttpResponseMessage> SetPasswordAsync(TestAccount account, int slot, string password, object? rewraps = null)
     {
-        using var client = Client(account.Session);
+        using var client = await ReauthClientAsync(account);
         var (state, request) = OpaqueClient.RegistrationStart(password);
         var start = await client.PostAsync("/api/v1/account/opaque/start", Body(new { slot, registrationRequest = request }));
         Assert.Equal(HttpStatusCode.OK, start.StatusCode);

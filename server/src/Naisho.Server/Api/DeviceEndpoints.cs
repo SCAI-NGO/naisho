@@ -21,8 +21,8 @@ public static class DeviceEndpoints
     {
         var full = api.MapGroup("/devices").RequireSession(Access.Full);
         full.MapGet("", List);
-        full.MapPost("/{deviceId}/approve", Approve);
-        full.MapDelete("/{deviceId}", Delete);
+        full.MapPost("/{deviceId}/approve", Approve).RequireReauth();
+        full.MapDelete("/{deviceId}", Delete).RequireReauth();
         full.MapPut("/self/push", PutPush).WithBodyLimit(MaxPushRoutes * 48 + 4096);
         full.MapDelete("/self/push", DeletePush);
         api.MapGroup("/devices").RequireSession(Access.Pending).MapPut("/self/wrap", PutWrap).WithSmallBody();
@@ -59,6 +59,8 @@ public static class DeviceEndpoints
             {
                 var device = await db.Devices.Find(tx, d => d.Id == id && d.AccountId == accountId && !d.Active).FirstOrDefaultAsync(c);
                 if (device is null) throw new Refused(404, "not-found");
+                // Serialises approvals of one account, so the count below holds when the update happens (audit L3).
+                await db.Accounts.UpdateOneAsync(tx, a => a.Id == accountId, Builders<AccountDoc>.Update.Inc(a => a.Rev, 1), cancellationToken: c);
                 if (!await db.Wraps.Find(tx, w => w.Id == id && w.AccountId == accountId).AnyAsync(c)) throw new Refused(409, "no-wrap");
                 if (await db.Devices.CountDocumentsAsync(tx, d => d.AccountId == accountId && d.Active, cancellationToken: c) >= AccountEndpoints.MaxDevices)
                     throw new Refused(403, "too-many-devices");
@@ -66,7 +68,7 @@ public static class DeviceEndpoints
                     Builders<DeviceDoc>.Update.Set(d => d.Active, true).Unset(d => d.PendingExpiresAt), cancellationToken: c);
                 await db.Wraps.UpdateOneAsync(tx, w => w.Id == id, Builders<WrapDoc>.Update.Unset(w => w.PendingExpiresAt), cancellationToken: c);
                 await db.Sessions.UpdateManyAsync(tx, s => s.DeviceId == id && s.AccountId == accountId && s.Scope == Scopes.PendingDevice,
-                    Builders<SessionDoc>.Update.Set(s => s.Scope, Scopes.Full).Set(s => s.ExpiresAt, now + Sessions.Lifetime), cancellationToken: c);
+                    Builders<SessionDoc>.Update.Set(s => s.Scope, Scopes.Full).Set(s => s.ExpiresAt, now + Sessions.Lifetime).Unset(s => s.HardExpiresAt), cancellationToken: c);
                 return true;
             }, ct);
         }
@@ -75,7 +77,7 @@ public static class DeviceEndpoints
     }
 
     /// <summary>Removes a device: its wrap, sessions, push registration and KeyPackages (spec §7).</summary>
-    private static async Task<IResult> Delete(string deviceId, HttpContext http, Db db, Hub hub, CancellationToken ct)
+    private static async Task<IResult> Delete(string deviceId, HttpContext http, Db db, Hub hub, PushService push, CancellationToken ct)
     {
         if (B64.Exact(deviceId, AuthEndpoints.IdLength) is not { } id) return Err.NotFound();
         var accountId = http.Session().AccountId;
@@ -85,43 +87,34 @@ public static class DeviceEndpoints
             if (deleted.DeletedCount == 0) return false;
             await db.Wraps.DeleteOneAsync(tx, w => w.Id == id, cancellationToken: c);
             await db.Sessions.DeleteManyAsync(tx, s => s.DeviceId == id, cancellationToken: c);
-            await db.Push.DeleteOneAsync(tx, p => p.Id == id, cancellationToken: c);
             await db.KeyPackages.DeleteManyAsync(tx, k => k.DeviceId == id, cancellationToken: c);
             return true;
         }, ct);
         if (!found) return Err.NotFound();
+        push.Remove(id);
         hub.CloseDevice(id);
         return Results.NoContent();
     }
 
-    private static async Task<IResult> PutPush(PushRequest body, HttpContext http, Db db, ServerSecrets secrets, InstanceSettings settings,
-        TimeProvider time, CancellationToken ct)
+    /// <summary>Registers the device's UnifiedPush endpoint and routes, in memory only (audit H3).</summary>
+    private static IResult PutPush(PushRequest body, HttpContext http, PushService push, InstanceSettings settings)
     {
-        if (PushService.ValidEndpoint(body.Endpoint) is null) return Err.Bad("invalid-endpoint");
+        if (PushService.ValidEndpoint(body.Endpoint) is not { } endpoint) return Err.Bad("invalid-endpoint");
         if (body.Routes is not { } routes || routes.Length > MaxPushRoutes) return Err.Bad();
-        var tags = new List<byte[]>(routes.Length);
+        var parsed = new List<byte[]>(routes.Length);
         foreach (var r in routes)
         {
             if (B64.Exact(r, Realtime.Frames.RouteLength) is not { } route) return Err.Bad();
-            tags.Add(secrets.RouteTag(route));
+            parsed.Add(route);
         }
         var session = http.Session();
-        var doc = new PushDoc
-        {
-            Id = session.DeviceId,
-            AccountId = session.AccountId,
-            Endpoint = body.Endpoint!,
-            RouteTags = tags,
-            ExpiresAt = time.GetUtcNow().UtcDateTime + TimeSpan.FromDays(settings.Current.MessageRetentionDays),
-        };
-        await db.Push.ReplaceOneAsync(p => p.Id == session.DeviceId, doc, new ReplaceOptions { IsUpsert = true }, ct);
+        push.Register(session.AccountId, session.DeviceId, endpoint, parsed, TimeSpan.FromDays(settings.Current.MessageRetentionDays));
         return Results.NoContent();
     }
 
-    private static async Task<IResult> DeletePush(HttpContext http, Db db, CancellationToken ct)
+    private static IResult DeletePush(HttpContext http, PushService push)
     {
-        var deviceId = http.Session().DeviceId;
-        await db.Push.DeleteOneAsync(p => p.Id == deviceId, ct);
+        push.Remove(http.Session().DeviceId);
         return Results.NoContent();
     }
 }

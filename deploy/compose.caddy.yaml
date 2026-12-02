@@ -10,8 +10,14 @@
 
 services:
   caddy:
-    image: ${NAISHO_CADDY_IMAGE:-caddy:2}
+    # Pinned by digest (audit L7); update deliberately:
+    #   docker pull caddy:2 && docker image inspect --format '{{index .RepoDigests 0}}' caddy:2
+    image: ${NAISHO_CADDY_IMAGE:-caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b}
     restart: unless-stopped
+    mem_limit: ${NAISHO_CADDY_MEM_LIMIT:-256m}
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "80:80"
       - "443:443"
@@ -46,8 +52,9 @@ configs:
       {
         admin off
       }
+      # No `encode`: compressing what carries secrets next to what an attacker can choose leaks through the
+      # length (audit L7, as BREACH); the bodies are ciphertext anyway, which does not compress.
       {$$NAISHO_HOST} {
-        encode zstd gzip
         reverse_proxy naisho:8080
       }
 

@@ -17,6 +17,16 @@ public sealed class AccountDoc
     public bool Disabled { get; set; }
     /// <summary>Null: the instance default.</summary>
     public long? QuotaBytes { get; set; }
+    /// <summary>Bumped inside transactions that count something of the account first (its active devices), so two
+    /// of them conflict instead of both passing the count (audit L3).</summary>
+    public long Rev { get; set; }
+}
+
+/// <summary>A document that transactions bump to serialise a count-then-insert (audit L3), e.g. <c>accounts</c>.</summary>
+public sealed class CounterDoc
+{
+    [BsonId] public string Id { get; set; } = "";
+    public long N { get; set; }
 }
 
 public sealed class DeviceDoc
@@ -45,6 +55,8 @@ public sealed class SessionDoc
     public byte[] DeviceId { get; set; } = [];
     public string Scope { get; set; } = Scopes.Full;
     public DateTime ExpiresAt { get; set; }
+    /// <summary>A pending-device session's end, which sliding never passes.</summary>
+    [BsonIgnoreIfNull] public DateTime? HardExpiresAt { get; set; }
 }
 
 public sealed class InviteDoc
@@ -75,14 +87,15 @@ public sealed class LoginDoc
     public DateTime ExpiresAt { get; set; }
 }
 
+[BsonIgnoreExtraElements]
 public sealed class RouteHeadDoc
 {
     [BsonId] public byte[] Id { get; set; } = [];
+    /// <summary>The last sequence number; a new head starts at Unix milliseconds × 1000 (audit L4).</summary>
     public long Seq { get; set; }
-    /// <summary>The route took its one commit (spec §5): no further app message or commit.</summary>
+    /// <summary>The route took its one commit (spec §5): no further app message or commit. Welcome and signal are
+    /// not affected (audit M2).</summary>
     public bool Committed { get; set; }
-    /// <summary>The route carried a welcome or a signal: it takes no commit.</summary>
-    public bool Plain { get; set; }
     public DateTime UpdatedAt { get; set; }
 }
 
@@ -99,16 +112,20 @@ public sealed class MessageDoc
 public sealed class PoolDoc
 {
     [BsonId] public byte[] Id { get; set; } = [];
+    /// <summary>Unique: an account owns one pool.</summary>
     public byte[] Owner { get; set; } = [];
     public DateTime CreatedAt { get; set; }
+    /// <summary>Bumped by every upload, which serialises uploads to the pool.</summary>
+    public long Rev { get; set; }
 }
 
+/// <summary>A pool entry: opaque ciphertext sealed by the client (spec §6.1).</summary>
+[BsonIgnoreExtraElements]
 public sealed class KeyPackageDoc
 {
     [BsonId] public ObjectId Id { get; set; }
     public byte[] PoolId { get; set; } = [];
     public byte[] DeviceId { get; set; } = [];
-    public byte[] WelcomeRoute { get; set; } = [];
     public byte[] Data { get; set; } = [];
     public bool LastResort { get; set; }
     public DateTime CreatedAt { get; set; }
@@ -119,6 +136,8 @@ public sealed class BlobDoc
     [BsonId] public byte[] Id { get; set; } = [];
     public byte[] Owner { get; set; } = [];
     public long Size { get; set; }
+    /// <summary>What the quota counts: the size, but at least BlobStore.MinCharge.</summary>
+    public long Charged { get; set; }
     public int ChunkSize { get; set; }
     public int ChunkCount { get; set; }
     public List<int> Received { get; set; } = [];
@@ -126,15 +145,12 @@ public sealed class BlobDoc
     public DateTime CreatedAt { get; set; }
 }
 
-public sealed class PushDoc
+/// <summary>An account whose wipe has begun (its keys are gone) but whose remaining records are not yet deleted
+/// (Accounts/AccountWiper.cs). Deleted when the wipe is done.</summary>
+public sealed class WipeDoc
 {
-    /// <summary>The device.</summary>
     [BsonId] public byte[] Id { get; set; } = [];
-    public byte[] AccountId { get; set; } = [];
-    public string Endpoint { get; set; } = "";
-    /// <summary>HMAC(keys.hmacKey, route): the routes to wake for, unreadable without the keys database.</summary>
-    public List<byte[]> RouteTags { get; set; } = [];
-    public DateTime ExpiresAt { get; set; }
+    public DateTime CreatedAt { get; set; }
 }
 
 public sealed class SettingsDoc
@@ -161,8 +177,11 @@ public sealed class ServerKeysDoc
     public byte[] OpaqueSetup { get; set; } = [];
     /// <summary>The instance salt of login name hashes (spec §1 C2).</summary>
     public byte[] LoginSalt { get; set; } = [];
-    /// <summary>Keys the fake OPAQUE identifier of unknown login names and the push route tags.</summary>
+    /// <summary>Keys the fake OPAQUE identifier of unknown login names.</summary>
     public byte[] HmacKey { get; set; } = [];
+    /// <summary>The three secrets above, sealed with the KEK (audit M8); the stored document holds only this, and the
+    /// fields above stay empty there.</summary>
+    [BsonIgnoreIfNull] public byte[]? Sealed { get; set; }
 }
 
 public sealed class OpaqueRecordDoc

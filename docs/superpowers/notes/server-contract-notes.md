@@ -10,7 +10,7 @@ something open, and the places where it deviates. Each wants either a line in th
   `invalid-code`, `invalid-login-name`, `login-name-taken` (409), `instance-full`, `registration-expired` (410),
   `rewraps-required`, `device-public-key-required`, `epoch-closed` (409), `no-wrap` (409), `too-many-devices`,
   `unknown-device`, `pool-full` (409), `quota`, `chunk-length`, `incomplete` (409), `complete` (409),
-  `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`.
+  `invalid-endpoint`, `cannot-disable-self`, `cannot-delete-self`, `reauth-required` (403).
 - **Login signature.** `deviceSignature = Ed25519(deviceKey, UTF-8("naisho/v1/login") ‖ loginIdBytes)`, where
   `loginIdBytes` are the 16 raw bytes of `loginId` (not its base64url text).
 - **Login finish answers.** Known device: `{ session, accountId, deviceId, wrappedMk, isAdmin }`. New device:
@@ -20,8 +20,8 @@ something open, and the places where it deviates. Each wants either a line in th
 - **Login names** are normalised to Unicode NFC and lower-cased (invariant culture) before hashing; 1–64 characters,
   no control characters. The server does not trim.
 - **Ids and sizes.** `accountId`, `deviceId`, `loginId`, `registrationId`, `inviteId`: 16 bytes. Routes, pool ids,
-  SSK wrap ids, blob ids: 32 bytes. Wrapped MKs: 48–1024 bytes. SSK wraps: 1–256 bytes. KeyPackages: ≤ 8 KiB,
-  ≤ 50 per upload, ≤ 200 consumable per device and pool. All base64url without padding, canonical (one spelling
+  SSK wrap ids, blob ids: 32 bytes. Wrapped MKs: 48–1024 bytes. SSK wraps: 1–256 bytes. Pool entries: ≤ 16 KiB,
+  ≤ 100 per upload, ≤ 100 consumable per device and pool; one pool per account. All base64url without padding, canonical (one spelling
   per value).
 - **`GET /api/v1/devices`** → `[{ deviceId, publicKey, state: "active" | "pending", createdAt }]`, own account only.
 - **SSK wraps.** `PUT /api/v1/ssk/{wrapId}` body `{ wrap }`; `GET` answers `{ wrap }` (404 when absent).
@@ -31,12 +31,15 @@ something open, and the places where it deviates. Each wants either a line in th
   A `pub`'s `id` may be an integer or a string of ≤ 64 bytes and is echoed unchanged in `ack`/`nack`. A frame
   with an unknown key, a wrong type or a bad size gets `{ t: "nack", e: "bad-request" }` (with `id` when one was
   readable). `routes` in `sub` is an array of `{ r, after }`; in `unsub`, an array of `bin`. Text frames, frames
-  over 256 KiB + 4 KiB, or anything but `auth` as the first frame (within 10 s) close the socket. A `ping` also
-  keeps the session alive (checked and slid every 5 minutes); a socket closes when its session ends (logout,
-  device removal, disabled account, Jericho). At most 5000 subscribed routes and 5000 watched wraps per socket.
-  A client that does not read its frames (1024 queued) is disconnected.
-- **Kinds per route.** `app` and `commit` follow the one-commit rule. A route that carried a `welcome` or `signal`
-  takes no `commit` (→ `bad-request`); `welcome`/`signal` are accepted on any route, also after a commit.
+  over 256 KiB + 4 KiB, or anything but `auth` as the first frame (within 10 s) close the socket. An open socket
+  keeps its session alive (re-checked and slid every 60 s, `Naisho__Realtime__SessionCheckSeconds`); a socket
+  closes when its session or device ends (logout, device removal, disabled account, Jericho, a new password).
+  At most 5000 subscribed routes and 5000 watched wraps per socket. Limits of spec §5.1 (audit H4/H5): 8 waiting
+  unauthenticated sockets per address, 512 in all; 4 sockets per session, 16 per account; an 8 MiB outgoing byte
+  budget per socket; 30 s per frame send; WebSocket keep-alive timeout 60 s. Kestrel: 8192 connections, 4096
+  upgraded.
+- **Kinds per route.** `app` and `commit` follow the one-commit rule; `welcome`/`signal` are accepted on any route,
+  also after a commit, and never block a commit (spec §5, audit M2).
 - **`GET /api/v1/instance`** → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`.
 - **`GET /api/v1/account`** → `{ usageBytes, quotaBytes }` exactly as specified (no `isAdmin`: the login answer has it).
 - **Blobs.** `chunkSize` 1 KiB–1 MiB; every chunk but the last is exactly `chunkSize` bytes, the last exactly the
@@ -51,15 +54,18 @@ something open, and the places where it deviates. Each wants either a line in th
    change removes pending devices (their wrap would be under the old export key): they link again.
 2. **Pending scope** may use routes (HTTP and WebSocket: the link channel), `PUT /devices/self/wrap` and `logout`;
    nothing else (no blobs, no pools, no SSK).
-3. **Push registrations store route tags**, `HMAC(serverKey, route)`, not the routes: the `naisho` database alone
-   (the backed-up one) cannot link a device to its routes. The server process can, by design of push (spec §5.2
-   asks for the route list; C5 says the database holds no account-to-route mapping, so this is the closest fit).
+3. **Push registrations live in memory only** (audit H3; spec §5.2): no database holds them, so no dump links a
+   device to its routes. The server process can, by design of push. Clients register again after every connect.
+   Push endpoints must be absolute `https` on port 443 without credentials; connections go to public addresses
+   only, checked after DNS, and never to IPv4 hidden in IPv6 (IPv4-mapped or -compatible, NAT64, 6to4, Teredo).
    Push endpoints must be absolute `https` without credentials; connections go to public addresses only, checked
    after DNS (no SSRF into the server's network). Only one wake-up per device per minute, `TTL: 86400`, empty body.
 4. **Blob files** are named by the hex form of the blob id: `{DataPath}/blobs/{first two hex chars}/{hex id}`
    (base64url would put `-`/`_` and mixed case into file names).
-5. **Quota usage is the sum of the account's blob records**, not a counter, so a record removed by the retention
-   TTL frees its bytes at once. Reservations are serialised inside the process: one server process per instance.
+5. **Quota usage is the sum of the account's blob records** (over the owner index, bounded by 10 000 blobs per
+   account; each blob charged at least 64 KiB), not a counter, so a record removed by the retention TTL frees its
+   bytes at once. The instance-wide sum is taken at most once a minute, reservations added meanwhile. Reservations
+   are serialised inside the process: one server process per instance.
 6. **An account may hold at most 64 active devices** (approve refuses more).
 7. **The admin cannot disable or delete its own account** through the admin endpoints (it would lock the instance
    out); its own Jericho is still available.
@@ -70,12 +76,16 @@ something open, and the places where it deviates. Each wants either a line in th
     `naisho-invite:<publicUrl>#<secret>`; without `Naisho__PublicUrl` it names `http://localhost:8080` and prints
     a warning line.
 11. **"Data protection of the setup secret"** (plan Task 5) is read as: the OPAQUE server setup, the login-name salt
-    and the HMAC key live only in `naisho-keys`, which backups leave out. They are not additionally encrypted at
-    rest; that would need a key from outside the database (an env secret) and is a candidate for the audit.
+    and the HMAC key live only in `naisho-keys`, which backups leave out. Since audit M8 they are also sealed
+    (AES-256-GCM) under a key-encryption key from outside the database: `Naisho__Keys__KekFile`,
+    `Naisho__Keys__Kek`, or else `{DataPath}/kek` (0600, made on first start; the server warns at every start).
 12. **Rate limits** (memory only, keyed by HMAC of the address or login hash): register 10 per 5 min per address;
-    login 30 per 5 min per address and 10 per 5 min per login name; publish 600 per minute per session; KeyPackage
-    claims 30 per minute per session. IPv6 addresses count per /64. `X-Forwarded-For` (its last entry) only with
-    `Naisho__Proxy__Trusted=true`.
+    login 30 per 5 min per address; publish 600 per minute per session; KeyPackage claims 30 per minute per session.
+    IPv6 addresses count per /64. `X-Forwarded-For` (its last entry) only with `Naisho__Proxy__Trusted=true`.
+    Per login name (audit L2) a back-off instead of a window: 10 `login/start` per hour are free, then each further
+    one waits twice as long as the last (1 s, 2 s, 4 s … at most 60 s); a correct password starts it over. A guesser
+    cannot lock the owner out for more than a minute. When a full table must shed entries, the oldest go, never all
+    of them (clearing it handed every limited client a fresh allowance).
 13. **Logging floor.** The server drops every configured log filter rule and logs at Warning and above only, so
     `Logging__LogLevel__*` cannot lower it to where ASP.NET logs paths (which carry ids). Exceptions are logged by
     type only (a MongoDB duplicate-key message quotes the key).
