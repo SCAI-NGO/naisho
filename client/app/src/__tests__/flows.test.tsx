@@ -330,6 +330,8 @@ describe('groups and chats', () => {
   it('sends a message and shows its delivery state', async () => {
     await readyAs('mara', '/chat/chat-ines');
     await screen.findByText('See you at the usual place.');
+    expect(screen.getByLabelText('Message')).toHaveAttribute('autocomplete', 'off');
+    expect(screen.getByLabelText('Message')).toHaveAttribute('spellcheck', 'false');
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'On my way, **now**.' } });
     await act(async () => click('Send'));
     expect(await screen.findByText('now')).toBeInTheDocument();

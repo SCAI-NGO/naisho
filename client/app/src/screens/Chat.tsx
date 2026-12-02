@@ -8,7 +8,7 @@ import { useLive } from '../core/useLive';
 import { ConfirmDialog, Dialog } from '../components/Dialog';
 import { useToast } from '../components/Layout';
 import { EmptyState } from '../components/Ornaments';
-import { Button, formatBytes, formatTime, TopBar } from '../components/ui';
+import { Button, formatBytes, formatTime, PRIVATE_INPUT, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
 import { DOCUMENT_HINT, imageName, isImageFile, prepareImage } from '../media/image';
 import { openWithOs } from '../platform/native';
@@ -330,6 +330,7 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
           disabled={disabled}
           placeholder={disabled ? 'Sending is switched off' : 'Message'}
           onChange={(e) => setText(e.target.value)}
+          {...PRIVATE_INPUT}
           className="max-h-40 min-h-11 flex-1 resize-none rounded-md border border-sinew bg-oil-3 px-3 py-2.5 text-[0.95rem] text-bone placeholder:text-bone-faint focus:border-verdigris focus:outline-none"
           style={{ fieldSizing: 'content' } as React.CSSProperties}
         />

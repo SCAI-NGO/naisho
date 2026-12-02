@@ -24,6 +24,21 @@ export function Button({ variant = 'primary', className = '', ...rest }: ButtonH
   );
 }
 
+/**
+ * Every text field: no autofill, no autocorrect, no spell check, no learning keyboards, no password managers
+ * (data-lpignore and friends). What is typed in Naisho stays out of other apps' dictionaries and vaults.
+ */
+export const PRIVATE_INPUT = {
+  autoComplete: 'off',
+  autoCorrect: 'off',
+  autoCapitalize: 'off',
+  spellCheck: false,
+  'data-lpignore': 'true',
+  'data-1p-ignore': 'true',
+  'data-bwignore': 'true',
+  'data-form-type': 'other',
+} as const;
+
 export function Field({ label, hint, error, ...input }: InputHTMLAttributes<HTMLInputElement> & { label: string; hint?: ReactNode; error?: string | null }) {
   const id = useId();
   return (
@@ -36,6 +51,7 @@ export function Field({ label, hint, error, ...input }: InputHTMLAttributes<HTML
         className="min-h-11 rounded-md border border-sinew bg-oil-3 px-3 text-bone placeholder:text-bone-faint focus:border-verdigris focus:outline-none"
         aria-describedby={hint ? id + '-hint' : undefined}
         {...input}
+        {...PRIVATE_INPUT}
       />
       {hint && (
         <p id={id + '-hint'} className="text-xs leading-relaxed text-bone-faint">
@@ -57,10 +73,8 @@ export function TextArea({ label, ...rest }: React.TextareaHTMLAttributes<HTMLTe
       <textarea
         id={id}
         className="min-h-24 rounded-md border border-sinew bg-oil-3 p-3 font-mono text-sm text-bone placeholder:text-bone-faint focus:border-verdigris focus:outline-none"
-        spellCheck={false}
-        autoCapitalize="off"
-        autoCorrect="off"
         {...rest}
+        {...PRIVATE_INPUT}
       />
     </div>
   );

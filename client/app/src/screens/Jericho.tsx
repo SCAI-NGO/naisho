@@ -155,14 +155,11 @@ function SetJericho({ onDone }: { onDone: () => void }) {
   return (
     <Section title="Set the Jericho password" tone="danger">
       <form className="flex flex-col gap-4" onSubmit={submit}>
-        <Field label="Your current password" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
-        <Field label="Jericho password" type="password" autoComplete="off" value={jericho} onChange={(e) => setJericho(e.target.value)} hint="At least 8 characters." />
-        <Field label="Repeat Jericho password" type="password" autoComplete="off" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+        <Field label="Your current password" type="password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+        <Field label="Jericho password" type="password" value={jericho} onChange={(e) => setJericho(e.target.value)} hint="At least 8 characters." />
+        <Field label="Repeat Jericho password" type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
         <Field
           label={`To confirm, type “${JERICHO_PHRASE}”`}
-          autoComplete="off"
-          autoCapitalize="off"
-          spellCheck={false}
           value={phrase}
           onChange={(e) => setPhrase(e.target.value)}
           hint="Entering the Jericho password at login destroys your account and all its messages on every device and on the server. It cannot be undone."
@@ -183,7 +180,7 @@ function DestroyNow({ onDestroy, failed }: { onDestroy: () => void; failed: bool
   return (
     <Section title="Destroy my account now" tone="danger">
       <p className="mb-4 text-[0.95rem] leading-relaxed text-bone-dim">The same as entering the Jericho password: everything listed above happens now.</p>
-      <Field label={`To confirm, type “${DESTROY_PHRASE}”`} autoComplete="off" autoCapitalize="off" spellCheck={false} value={phrase} onChange={(e) => setPhrase(e.target.value)} />
+      <Field label={`To confirm, type “${DESTROY_PHRASE}”`} value={phrase} onChange={(e) => setPhrase(e.target.value)} />
       {failed && (
         <div className="mt-4">
           <ErrorLine>

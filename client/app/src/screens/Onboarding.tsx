@@ -102,15 +102,13 @@ function CreateAccount({ invite, onBack }: { invite: string; onBack: () => void 
       <form className="flex flex-col gap-4" onSubmit={submit}>
         <Field
           label="Login name"
-          autoComplete="username"
-          autoCapitalize="off"
           value={loginName}
           onChange={(e) => setLoginName(e.target.value)}
           hint="Private: never shown to anyone, not even your contacts. Pick one that does not identify you."
         />
-        <Field label="Password" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} hint="There is no recovery. If you forget it, the account is gone." />
-        <Field label="Repeat password" type="password" autoComplete="new-password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
-        <Field label="Display name" autoComplete="off" value={displayName} onChange={(e) => setDisplayName(e.target.value)} hint="What your trusted contacts see. It is encrypted; the server never sees it." />
+        <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} hint="There is no recovery. If you forget it, the account is gone." />
+        <Field label="Repeat password" type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+        <Field label="Display name" value={displayName} onChange={(e) => setDisplayName(e.target.value)} hint="What your trusted contacts see. It is encrypted; the server never sees it." />
         {problem && <ErrorLine>{problem}</ErrorLine>}
         {error && <ErrorLine>{error}</ErrorLine>}
         <Button type="submit" disabled={!ready}>
@@ -158,10 +156,10 @@ function PasswordLogin({ initialName, askInstance, onBack }: { initialName: stri
   return (
     <form className="flex flex-col gap-4" onSubmit={submit}>
       {askInstance && (
-        <Field label="Instance address" inputMode="url" autoCapitalize="off" placeholder="naisho.example.org" value={instance} onChange={(e) => setInstance(e.target.value)} />
+        <Field label="Instance address" inputMode="url" placeholder="naisho.example.org" value={instance} onChange={(e) => setInstance(e.target.value)} />
       )}
-      <Field label="Login name" autoComplete="username" autoCapitalize="off" value={loginName} onChange={(e) => setLoginName(e.target.value)} />
-      <Field label="Password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      <Field label="Login name" value={loginName} onChange={(e) => setLoginName(e.target.value)} />
+      <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
       {error && <ErrorLine>{error}</ErrorLine>}
       <Button type="submit" disabled={!ready}>
         Log in
