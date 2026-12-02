@@ -192,12 +192,29 @@ export class Api {
     return this.call<{ s: number }>('POST', `/api/v1/routes/${b64url(route)}`, { k, b: b64url(b) });
   }
 
-  putPush(endpoint: string, routes: Bytes[]) {
-    return this.call<void>('PUT', '/api/v1/devices/self/push', { endpoint, routes: routes.map(b64url) });
+  // Push with content-free wake tokens (additions spec A.4)
+
+  vapid() {
+    return this.call<{ publicKey: string }>('GET', '/api/v1/push/vapid');
   }
 
-  deletePush() {
-    return this.call<void>('DELETE', '/api/v1/devices/self/push');
+  /** Registers (or renews, replacing it whole) the push endpoint under this device's private push key. */
+  putPush(pushKey: Bytes, reg: { kind: string; endpoint: string; p256dh?: Bytes; auth?: Bytes }) {
+    return this.call<void>('PUT', `/api/v1/push/${b64url(pushKey)}`, {
+      kind: reg.kind,
+      endpoint: reg.endpoint,
+      p256dh: reg.p256dh && b64url(reg.p256dh),
+      auth: reg.auth && b64url(reg.auth),
+    });
+  }
+
+  deletePush(pushKey: Bytes) {
+    return this.call<void>('DELETE', `/api/v1/push/${b64url(pushKey)}`);
+  }
+
+  /** Wakes the devices behind these tokens; the server answers 204 whatever it does with them. */
+  wake(tokens: Bytes[]) {
+    return this.call<void>('POST', '/api/v1/push/wake', { tokens: tokens.map(b64url) });
   }
 
   // KeyPackage pools

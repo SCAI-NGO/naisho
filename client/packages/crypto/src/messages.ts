@@ -44,6 +44,7 @@ export type Body =
   | { type: 'profile'; displayName: string }
   | { type: 'device-list'; list: Bytes }
   | { type: 'ssk-rekey'; salt: Bytes }
+  | { type: 'wake'; token: Bytes } // the sender device's current wake token (additions spec A.4)
   | {
       type: 'self-sync';
       contact?: SyncedContact;
@@ -113,6 +114,8 @@ export function decodePayload(bytes: Bytes): Payload | null {
       return bin(p.list) && p.list.length <= 8192 ? (p as Payload) : null;
     case 'ssk-rekey':
       return bin(p.salt, 32) ? (p as Payload) : null;
+    case 'wake':
+      return bin(p.token, 32) ? (p as Payload) : null;
     case 'self-sync':
       return p as Payload; // only accepted from own devices; validated where used
     default:
