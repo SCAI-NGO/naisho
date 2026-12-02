@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package org.scaingo.naisho;
 
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PersistableBundle;
 import android.webkit.CookieManager;
 import android.webkit.WebStorage;
 import android.webkit.WebView;
@@ -16,6 +24,65 @@ import java.io.File;
 @CapacitorPlugin(name = "NaishoNative")
 public class NaishoNativePlugin extends Plugin {
 
+    /** A copied code is removed from the clipboard after this long. */
+    private static final long CLIPBOARD_TTL_MS = 60_000;
+    private static final String CLIP_LABEL = "Naisho code";
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable clearClip = this::clearOurClip;
+
+    /**
+     * Copies a code marked as sensitive (keyboards and clipboard previews do not show it, Android 13+; the extra is
+     * honoured by some older systems and keyboards too) and removes it again after a minute.
+     */
+    @PluginMethod
+    public void copySensitive(PluginCall call) {
+        String text = call.getString("text");
+        if (text == null) {
+            call.reject("no text");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            try {
+                ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+                ClipData clip = ClipData.newPlainText(CLIP_LABEL, text);
+                PersistableBundle extras = new PersistableBundle();
+                String key = Build.VERSION.SDK_INT >= 33 ? ClipDescription.EXTRA_IS_SENSITIVE : "android.content.extra.IS_SENSITIVE";
+                extras.putBoolean(key, true);
+                clip.getDescription().setExtras(extras);
+                clipboard.setPrimaryClip(clip);
+                handler.removeCallbacks(clearClip);
+                handler.postDelayed(clearClip, CLIPBOARD_TTL_MS);
+                call.resolve();
+            } catch (Exception e) {
+                call.reject("copy failed");
+            }
+        });
+    }
+
+    /**
+     * Removes our clip, but not something the user copied since, where the system lets us see the label. In the
+     * background (Android 10+) it does not, and the clipboard is cleared regardless: safer than leaving the code.
+     */
+    private void clearOurClip() {
+        try {
+            ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipDescription current = clipboard.getPrimaryClipDescription();
+            if (current != null && !CLIP_LABEL.contentEquals(String.valueOf(current.getLabel()))) return;
+            if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip();
+            else clipboard.setPrimaryClip(ClipData.newPlainText("", ""));
+        } catch (Exception ignored) {
+            // Best effort.
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        // Leaving the app for good: do not leave a code behind. (Not on pause: the code is copied to be pasted into
+        // another app.)
+        handler.removeCallbacks(clearClip);
+        clearOurClip();
+    }
+
     /**
      * After Jericho or a wipe: forget everything the WebView itself keeps (web storage, HTTP cache, cookies, the
      * network service's record of hosts it talked to and their HSTS state), so the device looks like a new install.
@@ -24,6 +91,8 @@ public class NaishoNativePlugin extends Plugin {
     public void wipeWebData(PluginCall call) {
         getActivity().runOnUiThread(() -> {
             try {
+                handler.removeCallbacks(clearClip);
+                clearOurClip();
                 WebStorage.getInstance().deleteAllData();
                 WebView webView = getBridge().getWebView();
                 webView.clearCache(true);

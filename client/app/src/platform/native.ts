@@ -10,6 +10,7 @@ export const isNative = (): boolean => Capacitor.isNativePlatform();
 /** Our own small native plugin (android/…/NaishoNativePlugin.java). */
 interface NaishoNativePlugin {
   wipeWebData(): Promise<void>;
+  copySensitive(options: { text: string }): Promise<void>;
 }
 const NaishoNative = registerPlugin<NaishoNativePlugin>('NaishoNative');
 
@@ -102,9 +103,31 @@ export function openExternal(url: string): void {
   }
 }
 
+/** A copied code is removed from the clipboard after this long. */
+export const CLIPBOARD_TTL_MS = 60_000;
+
+/**
+ * Copies a code. On Android it is marked sensitive (not shown in clipboard previews or keyboard suggestions) and
+ * removed after a minute by the native side. In the browser the clipboard is emptied after a minute if it still
+ * holds the code (best effort: reading it back may be refused). It is not cleared when the app goes to the
+ * background, because the code is copied precisely to be pasted into another app.
+ */
 export async function copyText(text: string): Promise<boolean> {
   try {
+    if (isNative()) {
+      await NaishoNative.copySensitive({ text });
+      return true;
+    }
     await navigator.clipboard.writeText(text);
+    setTimeout(() => {
+      void (async () => {
+        try {
+          if ((await navigator.clipboard.readText()) === text) await navigator.clipboard.writeText('');
+        } catch {
+          // Not allowed to read or write now: nothing more we can do.
+        }
+      })();
+    }, CLIPBOARD_TTL_MS);
     return true;
   } catch {
     return false;
