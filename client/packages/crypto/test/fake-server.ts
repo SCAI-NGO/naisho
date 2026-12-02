@@ -56,6 +56,9 @@ class HttpError extends Error {
   }
 }
 
+/** The id the server stores a push registration under: SHA-256(wakeToken) = SHA-256(SHA-256(pushKey)). */
+const wakeId = (pushKey: Uint8Array): string => b64url(na().crypto_hash_sha256(na().crypto_hash_sha256(pushKey)));
+
 const json = (status: number, body: unknown): Response =>
   new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -94,6 +97,11 @@ export class FakeServer {
   routePageMessages = 500;
   /** Every request body, for canary checks. */
   readonly log: string[] = [];
+  /** Push registrations by SHA-256(wakeToken) (base64url), every `wake` call's tokens, and every endpoint pushed. */
+  readonly pushRegistrations = new Map<string, { kind: string; endpoint: string; p256dh?: string; auth?: string }>();
+  readonly wakeCalls: string[][] = [];
+  readonly pushed: string[] = [];
+  readonly vapidPublicKey = concat(new Uint8Array([4]), randomBytes(64));
   private readonly opaqueSlotKey = randomBytes(32);
 
   constructor() {
@@ -179,7 +187,7 @@ export class FakeServer {
 
   private async handle(method: string, path: string, q: URLSearchParams, body: Json, raw: Uint8Array | undefined, token?: string, reauth?: string): Promise<unknown> {
     const p = path.split('/').filter(Boolean).slice(2); // drop api/v1
-    const route = `${method} /${p.map((x, i) => (i > 0 && x !== 'self' && /^(routes|pools|ssk|blobs|devices|invites|accounts|chunks)$/.test(p[i - 1]!) ? ':' : x)).join('/')}`;
+    const route = `${method} /${p.map((x, i) => (i > 0 && x !== 'self' && /^(routes|pools|ssk|blobs|devices|invites|accounts|chunks|push)$/.test(p[i - 1]!) ? ':' : x)).join('/')}`;
     const arg = (i: number) => decodeURIComponent(p[i]!);
     switch (route) {
       case 'GET /instance':
@@ -541,6 +549,39 @@ export class FakeServer {
           isAdmin: a.isAdmin,
           devices: [...this.devices.values()].filter((d) => d.accountId === a.accountId).length,
         }));
+      }
+
+      // Push (additions spec A.4): registrations by SHA-256(wakeToken), never by account or device.
+      case 'GET /push/:': {
+        if (arg(1) !== 'vapid') throw new HttpError(404, 'not-found');
+        return { publicKey: b64url(this.vapidPublicKey) };
+      }
+      case 'PUT /push/:': {
+        this.session(token);
+        const key = fromB64url(arg(1));
+        if (key.length !== 32 || !['webpush', 'unifiedpush'].includes(body.kind as string) || typeof body.endpoint !== 'string') throw new HttpError(400, 'bad-request');
+        for (const k of Object.keys(body)) if (!['kind', 'endpoint', 'p256dh', 'auth'].includes(k)) throw new HttpError(400, 'bad-request');
+        this.pushRegistrations.set(wakeId(key), { kind: body.kind as string, endpoint: body.endpoint, p256dh: body.p256dh as string | undefined, auth: body.auth as string | undefined });
+        return undefined;
+      }
+      case 'DELETE /push/:': {
+        this.session(token);
+        const key = fromB64url(arg(1));
+        if (key.length !== 32) throw new HttpError(400, 'bad-request');
+        this.pushRegistrations.delete(wakeId(key));
+        return undefined;
+      }
+      case 'POST /push/:': {
+        this.session(token);
+        if (arg(1) !== 'wake') throw new HttpError(404, 'not-found');
+        const tokens = body.tokens;
+        if (!Array.isArray(tokens) || tokens.length > 64 || tokens.some((t) => typeof t !== 'string' || fromB64url(t).length !== 32)) throw new HttpError(400, 'bad-request');
+        this.wakeCalls.push(tokens as string[]);
+        for (const t of tokens as string[]) {
+          const reg = this.pushRegistrations.get(b64url(na().crypto_hash_sha256(fromB64url(t))));
+          if (reg) this.pushed.push(reg.endpoint);
+        }
+        return undefined;
       }
 
       default:

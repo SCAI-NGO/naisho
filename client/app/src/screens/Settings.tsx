@@ -10,6 +10,7 @@ import { PasswordDialog } from '../components/Dialog';
 import { errorCode, WRONG_PASSWORD } from '../core/errors';
 import { Button, ErrorLine, Field, formatBytes, Section, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
+import { NotificationsSettings } from '../components/NotificationsSettings';
 import { MIN_PASSWORD } from './Onboarding';
 import pkg from '../../package.json';
 
@@ -31,11 +32,12 @@ export function Settings() {
             </Link>
             {!hardwareBackedStore && (
               <p className="text-xs leading-relaxed text-flesh">
-                This build keeps the device secret in browser storage, which is weaker than the Android Keystore. Use it for development only.
+                Here the device secret is sealed by the browser, not by hardware: a copy of this browser profile holds the key together with what it seals. The Android app keeps it in the Android Keystore.
               </p>
             )}
           </div>
         </Section>
+        <NotificationsSettings />
         <Storage />
         {session.isAdmin && (
           <Section title="Administration">

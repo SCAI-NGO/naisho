@@ -76,6 +76,14 @@ export interface DeviceInfo {
   pending: boolean;
 }
 
+/** A push subscription: Web Push (the PWA) or UnifiedPush (the Android app). */
+export interface PushSubscriptionInfo {
+  kind: 'webpush' | 'unifiedpush';
+  endpoint: string; // absolute https URL of the push service
+  p256dh?: Uint8Array; // Web Push: the subscription's P-256 key (65 bytes); kept by the server, never used
+  auth?: Uint8Array; // Web Push: the subscription's auth secret (16 bytes); kept by the server, never used
+}
+
 export interface UsageInfo {
   usageBytes: number;
   quotaBytes: number;
@@ -235,6 +243,17 @@ export interface Naisho {
   /** "Destroy my account now": the same as a duress login (spec §8). */
   destroyAccount(password: string): Promise<void>;
   usage(): Promise<UsageInfo>;
+
+  // Notifications (additions spec A.4): content-free wake tokens
+  /**
+   * Registers this device's push subscription with the instance under a device-private push key (renewed when it is
+   * the same subscription, rotated when it changed) and announces the derived wake token to this device's groups.
+   */
+  enableNotifications(subscription: PushSubscriptionInfo): Promise<void>;
+  /** Deletes the registration (best effort) and forgets the push key. */
+  disableNotifications(): Promise<void>;
+  /** The instance's VAPID public key (65 bytes, uncompressed P-256): the browser's `applicationServerKey`. */
+  vapidPublicKey(): Promise<Uint8Array>;
 
   // Admin (only for admins)
   admin: {

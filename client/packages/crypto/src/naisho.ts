@@ -26,6 +26,7 @@ import type {
   Naisho,
   NaishoEvent,
   NaishoOptions,
+  PushSubscriptionInfo,
   SecureStore,
   Session,
   TrustExchange,
@@ -47,6 +48,7 @@ import {
 import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
 import { opaqueLogin, opaqueReady, opaqueRegister } from './opaque.js';
 import { openPoolEntry, sealPoolEntry } from './pool.js';
+import { PUSH_SECURE_KEYS, PushWake, bounded, deviceKey, loadRegistration, parseRegistration } from './push.js';
 import { safetyCode } from './safety.js';
 import { na, randomBytes, ready, wipe } from './sodium.js';
 import { openStored, sealStored, sskWrapId, unwrapSsk, wrapSsk } from './ssk.js';
@@ -78,7 +80,7 @@ const PROPOSAL_TIMEOUT_MS = 2 * 60_000;
 const RESYNC_INTERVAL_MS = 10 * 60_000;
 const MAX_RETENTION_DAYS = 365;
 /** Everything this core keeps in the secure store (removed one by one if `clear` fails). */
-const SECURE_KEYS = ['device-secret', 'device-auth-sk', 'device-auth-pk', 'device-id', 'login'];
+const SECURE_KEYS = ['device-secret', 'device-auth-sk', 'device-auth-pk', 'device-id', 'login', ...PUSH_SECURE_KEYS];
 const TRANSPORT_CHUNK = 1 << 20;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
@@ -229,6 +231,7 @@ interface Ctx {
   expiring: Map<string, Expiring>; // message id -> when it goes
   blobTrash: string[]; // own blobs whose deletion has to be retried
   closed: boolean;
+  push: PushWake; // wake tokens (additions spec A.4)
 }
 
 interface PendingLink {
@@ -486,6 +489,11 @@ class NaishoClient implements Naisho {
       const entries = await Promise.all(kps.map((kp) => sealPoolEntry(poolId, poolSecret, deviceId, kp, route)));
       this.api.token = b64url(randomBytes(32));
       await this.api.uploadKeyPackages(poolId, deviceId, entries.slice(0, -1), entries[entries.length - 1]!).catch(() => undefined);
+      // With notifications on, a normal login renews the push registration: the same request, under a random key.
+      // (The real registration cannot be deleted without a session; the app unsubscribes the browser, so the push
+      // service soon answers 410 and the instance drops it.)
+      const push = await loadRegistration(this.secure);
+      if (push) await this.api.putPush(randomBytes(32), push.reg).catch(() => undefined);
     } finally {
       this.api.token = undefined;
       mls.free();
@@ -499,12 +507,15 @@ class NaishoClient implements Naisho {
     }
     const c = this.ctx;
     if (!c) return;
+    // A logged-out device is not woken: the registration goes (best effort) and the push key is forgotten.
+    await c.push.disable().catch(() => undefined);
     await this.api.logout().catch(() => undefined);
     this.closeCtx(c);
   }
 
   private closeCtx(c: Ctx): void {
     c.closed = true;
+    c.push?.stop();
     c.socket.close();
     for (const t of c.timers) clearInterval(t);
     clearTimeout(c.deliveredTimer);
@@ -604,9 +615,11 @@ class NaishoClient implements Naisho {
       expiring: new Map((await store.get<[string, Expiring][]>('expiring')) ?? []),
       blobTrash: (await store.get<string[]>('blob-trash')) ?? [],
       closed: false,
+      push: undefined as unknown as PushWake,
     };
     // A linked device brings the history: its disappearing messages keep their times.
     if (initial) for (const m of initial.history) if (typeof m.expiresAt === 'number') c.expiring.set(m.id, { chatId: m.chatId, at: m.expiresAt });
+    c.push = new PushWake(this.secure, this.api, this.pushHost(c), account.identity.pk, await store.get('wake'));
     this.ctx = c;
     this.pendingLink = undefined;
 
@@ -659,6 +672,33 @@ class NaishoClient implements Naisho {
     });
     c.timers.push(setInterval(() => void this.run(() => this.purge(c)).catch(() => undefined), 3_600_000));
     c.timers.push(setInterval(() => void this.run(() => this.purgeExpiredIn(c)).catch(() => undefined), EXPIRY_PURGE_MS));
+    // Push: renew the registration (or rotate it when it is a week old), then check the rotation hourly.
+    void c.push.start();
+    c.timers.push(setInterval(() => void c.push.tick(), 3_600_000));
+  }
+
+  /** The session's side of the wake tokens (push.ts). */
+  private pushHost(c: Ctx) {
+    return {
+      groups: () => [...c.groups.values()].filter((g) => g.kind !== 'self' && this.sendable(c, g)).map((g) => hex(g.groupId)),
+      announce: (gid: string, token: Bytes) =>
+        c.closed
+          ? Promise.resolve()
+          : this.run(async () => {
+              const g = c.groups.get(gid);
+              if (g && g.kind !== 'self' && this.sendable(c, g)) await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'wake', token });
+            }),
+      othersIn: (gid: string) => {
+        const g = c.groups.get(gid);
+        if (!g || c.closed) return [];
+        const out: string[] = [];
+        for (const m of c.mls.members(g.groupId) as MemberInfo[]) {
+          const cred = verifyCredential(m.credential, m.sigKey);
+          if (cred && !equal(cred.identityKey, c.account.identity.pk)) out.push(deviceKey(cred.identityKey, cred.deviceId));
+        }
+        return out;
+      },
+    };
   }
 
   private cursorOf(c: Ctx, r: string): number {
@@ -705,6 +745,7 @@ class NaishoClient implements Naisho {
       'invitee-trust': c.inviteeTrust,
       expiring: [...c.expiring.entries()],
       'blob-trash': c.blobTrash,
+      wake: c.push.entries(),
     });
   }
 
@@ -995,6 +1036,7 @@ class NaishoClient implements Naisho {
       if (out.welcome && welcomeRoutes.length) {
         const env = await this.welcomeEnvelope(c, g, out.welcome);
         for (const r of welcomeRoutes) await this.publish(c, r, 'welcome', env);
+        c.push.joined(hex(g.groupId)); // the new devices learn our wake token
       }
       await this.save(c);
       this.emit({ type: 'chats-changed' });
@@ -1136,6 +1178,7 @@ class NaishoClient implements Naisho {
       return;
     }
     this.advanceEpoch(c, g);
+    if (p.added.length) c.push.joined(hex(g.groupId));
     if (p.added.length || p.removed.length) this.emit({ type: 'chats-changed' });
   }
 
@@ -1255,6 +1298,10 @@ class NaishoClient implements Naisho {
         return;
       case 'device-list':
         if (!fromSelf) this.acceptContactList(c, payload.list);
+        return;
+      case 'wake':
+        // Kept only from another account's device on its signed list (spec §6.5); saved with the session state.
+        if (!fromSelf && g.kind !== 'self') c.push.received(sender, payload.token, this.deviceListOf(c, sender.identityKey));
         return;
       case 'ssk-rekey': {
         const ct = c.contacts.get(senderId);
@@ -1415,7 +1462,10 @@ class NaishoClient implements Naisho {
     }
     if (pending) g.awaitingTrust = true;
     c.groups.set(hex(gid), g);
-    if (!g.awaitingTrust && !g.compromised) this.watch(c, g.route, { type: 'group', gid: hex(gid) });
+    if (!g.awaitingTrust && !g.compromised) {
+      this.watch(c, g.route, { type: 'group', gid: hex(gid) });
+      c.push.joined(hex(gid));
+    }
     this.emit({ type: 'chats-changed' });
   }
 
@@ -1430,6 +1480,7 @@ class NaishoClient implements Naisho {
       } else if (!classes.includes('pending')) {
         g.awaitingTrust = false;
         this.watch(c, g.route, { type: 'group', gid: hex(g.groupId) });
+        c.push.joined(hex(g.groupId));
       }
     }
   }
@@ -2025,6 +2076,7 @@ class NaishoClient implements Naisho {
       try {
         await this.groupSend(c, g, payload, x);
         rec.state = 'sent';
+        c.push.sent(hex(g.groupId)); // acked: wake the other accounts' devices of this group
       } catch {
         rec.state = 'failed';
       }
@@ -2664,6 +2716,8 @@ class NaishoClient implements Naisho {
     const { token, exportKey } = await this.reauth(password);
     wipe(exportKey);
     await this.sendWipeSignal().catch(() => undefined);
+    // While the session still exists: the registration goes too (bounded, best effort).
+    await this.ctx?.push.disable(3_000).catch(() => undefined);
     await this.api.jericho(token).catch(() => undefined);
     await this.wipeLocal();
   }
@@ -2686,6 +2740,8 @@ class NaishoClient implements Naisho {
       return;
     }
     if (m.t !== 'wipe') return;
+    // Best effort and bounded: the account is being destroyed, the session may already be gone.
+    await bounded(c.push.disable(2_000), 3_000).catch(() => undefined);
     await this.wipeLocal();
     this.emit({ type: 'wiped' });
   }
@@ -2721,6 +2777,30 @@ class NaishoClient implements Naisho {
   async usage() {
     this.c;
     return this.api.account();
+  }
+
+  // ---- notifications (additions spec A.4) ----
+
+  async enableNotifications(subscription: PushSubscriptionInfo): Promise<void> {
+    const c = this.c;
+    const reg = parseRegistration(subscription) ?? fail('bad-subscription');
+    await c.push.enable(reg!);
+  }
+
+  async disableNotifications(): Promise<void> {
+    await this.c.push.disable();
+  }
+
+  async vapidPublicKey(): Promise<Uint8Array> {
+    const { publicKey } = await this.api.vapid();
+    let key: Bytes | undefined;
+    try {
+      key = fromB64url(publicKey);
+    } catch {
+      key = undefined;
+    }
+    if (!key || key.length !== 65 || key[0] !== 0x04) fail('bad-vapid-key');
+    return key!;
   }
 
   // ---- admin ----

@@ -5,8 +5,11 @@ import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, type Plugin } from 'vite';
+import { pwa, pwaBase } from './pwa/plugin';
+import pkg from './package.json' with { type: 'json' };
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
+const appVersion = pkg.version;
 
 // The crypto core is built in parallel. Until it exports `createNaisho` from src/index.ts, production builds
 // resolve `@naisho/crypto` to a stub that refuses to start; `src/core/naisho.ts` is the only importer.
@@ -47,8 +50,14 @@ const workerWithoutDom: Plugin = {
   },
 };
 
-export default defineConfig({
-  plugins: [react(), tailwindcss(), devWithoutCsp, cspLocalInstance],
+export default defineConfig(({ mode }) => ({
+  // `vite build --mode pwa` (pnpm build:pwa): the PWA, served from its own static origin under NAISHO_PWA_BASE.
+  ...(mode === 'pwa' ? { base: pwaBase(process.env.NAISHO_PWA_BASE) } : {}),
+  define: {
+    'import.meta.env.VITE_NAISHO_PWA': JSON.stringify(mode === 'pwa' ? '1' : ''),
+    'import.meta.env.VITE_NAISHO_VERSION': JSON.stringify(appVersion),
+  },
+  plugins: [react(), tailwindcss(), devWithoutCsp, cspLocalInstance, ...(mode === 'pwa' ? [pwa(appVersion)] : [])],
   resolve: {
     alias: [
       { find: /^@naisho\/crypto\/facade$/, replacement: here('../packages/crypto/src/facade.ts') },
@@ -56,6 +65,7 @@ export default defineConfig({
     ],
   },
   build: {
+    outDir: mode === 'pwa' ? 'dist-pwa' : 'dist',
     target: 'es2022',
     sourcemap: false,
     // Fonts must be files: the CSP's default-src 'self' does not allow data: fonts.
@@ -73,4 +83,4 @@ export default defineConfig({
     css: false,
     env: { VITE_NAISHO_MOCK: '1' },
   },
-});
+}));
