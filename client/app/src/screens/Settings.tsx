@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link } from 'react-router';
+import type { DeviceInfo, DeviceLinkOffer } from '@naisho/crypto/facade';
+import { useApp, useNaisho, useSession } from '../core/app';
+import { useLive } from '../core/useLive';
+import { CodeShare } from '../components/Codes';
+import { ConfirmDialog } from '../components/Dialog';
+import { Button, ErrorLine, Field, formatBytes, Section, TopBar } from '../components/ui';
+import { Markdown } from '../markdown/Markdown';
+import { MIN_PASSWORD } from './Onboarding';
+import pkg from '../../package.json';
+
+export function Settings() {
+  const session = useSession();
+  const { logout, hardwareBackedStore } = useApp();
+  return (
+    <>
+      <TopBar title="Settings" />
+      <div className="mx-auto flex max-w-xl flex-col gap-4 p-4">
+        <Profile />
+        <Devices />
+        <Section title="Security">
+          <div className="flex flex-col gap-3">
+            <ChangePassword />
+            <Link to="/settings/jericho" className="flex min-h-11 items-center justify-between rounded-md border border-signal/50 px-4 text-bone hover:border-signal">
+              <span>Jericho password and account destruction</span>
+              <span aria-hidden="true" className="text-signal">›</span>
+            </Link>
+            {!hardwareBackedStore && (
+              <p className="text-xs leading-relaxed text-flesh">
+                This build keeps the device secret in browser storage, which is weaker than the Android Keystore. Use it for development only.
+              </p>
+            )}
+          </div>
+        </Section>
+        <Storage />
+        {session.isAdmin && (
+          <Section title="Administration">
+            <Link to="/admin" className="flex min-h-11 items-center justify-between rounded-md border border-sinew px-4 text-bone hover:border-bone-dim">
+              <span>Invites, accounts and instance settings</span>
+              <span aria-hidden="true">›</span>
+            </Link>
+          </Section>
+        )}
+        <About />
+        <Button variant="ghost" onClick={() => void logout()}>
+          Log out
+        </Button>
+      </div>
+    </>
+  );
+}
+
+function Profile() {
+  const naisho = useNaisho();
+  const [name, setName] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    naisho.profile().then((p) => setName(p.displayName), () => setName(''));
+  }, [naisho]);
+  return (
+    <Section title="Profile">
+      <form
+        className="flex flex-col gap-3"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (!name?.trim()) return;
+          await naisho.setDisplayName(name.trim());
+          setSaved(true);
+        }}
+      >
+        <Field label="Display name" value={name ?? ''} onChange={(e) => (setName(e.target.value), setSaved(false))} hint="Shown to your trusted contacts only, end-to-end encrypted." />
+        <Button type="submit" variant="ghost" disabled={!name?.trim()}>
+          {saved ? 'Saved' : 'Save'}
+        </Button>
+      </form>
+    </Section>
+  );
+}
+
+function Devices() {
+  const naisho = useNaisho();
+  const { data: devices, reload } = useLive((n) => n.devices(), []);
+  const [removing, setRemoving] = useState<DeviceInfo | null>(null);
+  return (
+    <Section title="Devices">
+      <ul className="flex flex-col gap-2">
+        {devices?.map((d) => (
+          <li key={d.deviceId} className="flex items-center gap-3 rounded-md border border-sinew px-3 py-2.5">
+            <span className="flex-1">
+              <span className="block font-mono text-sm text-bone">{d.deviceId.slice(0, 12)}</span>
+              <span className="text-xs text-bone-faint">
+                {d.current ? 'This device · ' : ''}
+                {d.pending ? 'Waiting to be linked' : `added ${new Date(d.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`}
+              </span>
+            </span>
+            {!d.current && (
+              <Button variant="quiet" className="min-h-9 px-2 text-sm" onClick={() => setRemoving(d)}>
+                Remove
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <Link to="/settings/link" className="mt-3 flex min-h-11 items-center justify-center rounded-md bg-verdigris px-4 font-medium text-oil">
+        Link a new device
+      </Link>
+      <p className="mt-2 text-xs leading-relaxed text-bone-faint">If you lose your only device, the account is lost with it. A second device keeps it alive.</p>
+      {removing && (
+        <ConfirmDialog
+          title="Remove this device?"
+          confirmLabel="Remove"
+          tone="danger"
+          onCancel={() => setRemoving(null)}
+          onConfirm={async () => {
+            await naisho.removeDevice(removing.deviceId);
+            setRemoving(null);
+            reload();
+          }}
+        >
+          <p className="text-bone-dim">
+            <span className="font-mono text-bone">{removing.deviceId.slice(0, 12)}</span> loses access at once. What is stored on it stays encrypted and can no longer be opened.
+          </p>
+        </ConfirmDialog>
+      )}
+    </Section>
+  );
+}
+
+export function LinkDevice() {
+  const naisho = useNaisho();
+  const offer = useRef<DeviceLinkOffer | null>(null);
+  const [stage, setStage] = useState<'show' | 'compare' | 'transfer' | 'done' | 'failed'>('show');
+  const [confirmation, setConfirmation] = useState('');
+  const [progress, setProgress] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const o = naisho.startDeviceLink();
+    offer.current = o;
+    setStage('show');
+    o.waitForDevice().then(
+      ({ confirmationCode }) => {
+        setConfirmation(confirmationCode);
+        setStage('compare');
+      },
+      () => setStage((s) => (s === 'show' ? 'failed' : s)),
+    );
+    return () => o.cancel();
+  }, [naisho, attempt]);
+
+  const approve = async () => {
+    setStage('transfer');
+    try {
+      await offer.current!.approve(setProgress);
+      setStage('done');
+    } catch {
+      setStage('failed');
+    }
+  };
+
+  return (
+    <>
+      <TopBar title="Link a new device" back="/settings" />
+      <div className="mx-auto flex max-w-xl flex-col gap-4 p-4">
+        {stage === 'show' && offer.current && (
+          <Section title="On the new device">
+            <p className="mb-4 text-[0.95rem] leading-relaxed text-bone-dim">Install Naisho there, choose “I already have an account” and log in. Then scan this code or paste it.</p>
+            <CodeShare code={offer.current.code} label="Valid for ten minutes, for one device." />
+          </Section>
+        )}
+        {stage === 'compare' && (
+          <Section title="Compare">
+            <p className="text-[0.95rem] leading-relaxed text-bone-dim">Does the new device show exactly this number?</p>
+            <p data-testid="link-confirmation" className="my-6 text-center font-mono text-4xl tracking-[0.3em] text-bone">
+              {confirmation}
+            </p>
+            <div className="flex flex-col gap-3">
+              <Button onClick={approve}>It matches — link it</Button>
+              <Button variant="ghost" onClick={() => setAttempt((a) => a + 1)}>
+                It differs — cancel
+              </Button>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-bone-faint">Linking copies your keys, contacts and recent messages to the new device.</p>
+          </Section>
+        )}
+        {stage === 'transfer' && (
+          <Section title="Transferring">
+            <progress className="w-full accent-verdigris" value={progress} max={1} aria-label="Transferring" />
+          </Section>
+        )}
+        {stage === 'done' && (
+          <Section title="Linked">
+            <p className="text-bone">The new device is ready.</p>
+            <Link to="/settings" className="mt-4 inline-block text-verdigris-bright underline">
+              Back to settings
+            </Link>
+          </Section>
+        )}
+        {stage === 'failed' && (
+          <Section title="Not linked">
+            <ErrorLine>Linking did not complete. Nothing was transferred.</ErrorLine>
+            <Button className="mt-4" onClick={() => setAttempt((a) => a + 1)}>
+              Try again
+            </Button>
+          </Section>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ChangePassword() {
+  const naisho = useNaisho();
+  const [open, setOpen] = useState(false);
+  const [old, setOld] = useState('');
+  const [next, setNext] = useState('');
+  const [repeat, setRepeat] = useState('');
+  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'error'>('idle');
+  if (!open)
+    return (
+      <Button variant="ghost" onClick={() => setOpen(true)}>
+        Change password
+      </Button>
+    );
+  const ok = old && next.length >= MIN_PASSWORD && next === repeat && next !== old;
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ok) return;
+    setState('busy');
+    try {
+      await naisho.changePassword(old, next);
+      setState('done');
+      setOld('');
+      setNext('');
+      setRepeat('');
+    } catch {
+      setState('error');
+    }
+  };
+  return (
+    <form className="flex flex-col gap-3 rounded-md border border-sinew p-3" onSubmit={submit}>
+      <Field label="Current password" type="password" autoComplete="current-password" value={old} onChange={(e) => setOld(e.target.value)} />
+      <Field label="New password" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} hint={`At least ${MIN_PASSWORD} characters.`} />
+      <Field label="Repeat new password" type="password" autoComplete="new-password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+      {state === 'error' && <ErrorLine>The password was not changed. Check the current password.</ErrorLine>}
+      {state === 'done' && <p className="text-sm text-verdigris-bright">Password changed on all your devices.</p>}
+      <div className="flex gap-3">
+        <Button type="submit" disabled={!ok || state === 'busy'}>
+          {state === 'busy' ? 'Changing…' : 'Change password'}
+        </Button>
+        <Button variant="quiet" onClick={() => setOpen(false)}>
+          Close
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function Storage() {
+  const { data: usage } = useLive((n) => n.usage(), []);
+  const { data: instance } = useLive((n) => n.instance(), []);
+  const pct = usage && usage.quotaBytes > 0 ? Math.min(100, (usage.usageBytes / usage.quotaBytes) * 100) : 0;
+  return (
+    <Section title="Storage">
+      {usage ? (
+        <>
+          <div className="h-2 overflow-hidden rounded-full bg-oil-3" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label="Storage used">
+            <div className="h-full bg-verdigris" style={{ width: `${pct}%` }} />
+          </div>
+          <p className="mt-2 text-sm text-bone-dim">
+            {formatBytes(usage.usageBytes)} of {formatBytes(usage.quotaBytes)} used by files you sent
+          </p>
+        </>
+      ) : (
+        <p className="text-sm text-bone-faint">…</p>
+      )}
+      {instance && (
+        <p className="mt-2 text-xs leading-relaxed text-bone-faint">
+          Messages are deleted after {instance.retention.messagesDays} days and files after {instance.retention.attachmentsDays} days, everywhere.
+        </p>
+      )}
+    </Section>
+  );
+}
+
+function About() {
+  return (
+    <Section title="About">
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+        <dt className="text-bone-faint">Version</dt>
+        <dd className="font-mono text-bone">{pkg.version}</dd>
+        <dt className="text-bone-faint">Licence</dt>
+        <dd className="text-bone">AGPL-3.0</dd>
+        <dt className="text-bone-faint">Source</dt>
+        <dd className="text-bone">
+          <Markdown text="[github.com/SCAI-NGO/naisho](https://github.com/SCAI-NGO/naisho)" />
+        </dd>
+      </dl>
+      <p className="mt-3 text-xs leading-relaxed text-bone-faint">No telemetry, no analytics, nothing loaded from anywhere but your instance.</p>
+    </Section>
+  );
+}
+

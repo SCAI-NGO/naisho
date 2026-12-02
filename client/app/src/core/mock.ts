@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// In-memory stand-in for the crypto core, used only when VITE_NAISHO_MOCK=1 (development, tests, screenshots).
+// It is never part of a production build. Conventions for trying the flows by hand:
+//   login name "newdevice"            → link-required
+//   login name "member"               → a normal, non-admin account
+//   password "jericho" (or the duress password set in settings) → fresh (everything is forgotten)
+//   password "wrong"                  → failure
+// Any invite or link code with the right prefix is accepted.
+
+import type {
+  AdminAccount,
+  AdminInvite,
+  AdminSettings,
+  ChatMessage,
+  ChatSummary,
+  Contact,
+  DeviceInfo,
+  DeviceLinkJoin,
+  DeviceLinkOffer,
+  LoginResult,
+  Naisho,
+  NaishoEvent,
+  NaishoOptions,
+  Session,
+  TrustExchange,
+} from '@naisho/crypto/facade';
+
+export interface MockOptions {
+  delayMs?: number;
+}
+
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const MiB = 1024 * 1024;
+const HOUR = 3600_000;
+
+function randomCode(prefix: string, chars = 40): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(chars));
+  const body = Array.from(bytes, (b) => CROCKFORD[b % 32]).join('');
+  return prefix + (body.match(/.{1,5}/g) ?? []).join('-');
+}
+
+function digits(n: number): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => String(b % 10)).join('');
+}
+
+function svgDataUrl(hue: number, label: string): string {
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="220" viewBox="0 0 320 220">` +
+    `<defs><radialGradient id="g" cx="40%" cy="35%" r="80%"><stop offset="0" stop-color="hsl(${hue} 22% 52%)"/>` +
+    `<stop offset="1" stop-color="hsl(${hue} 18% 12%)"/></radialGradient></defs>` +
+    `<rect width="320" height="220" fill="url(#g)"/>` +
+    `<path d="M0 170 C80 120 140 210 320 140 L320 220 L0 220Z" fill="hsl(${hue} 15% 8% / .7)"/>` +
+    `<text x="16" y="204" font-family="sans-serif" font-size="13" fill="#e8e0cf" opacity=".7">${label}</text></svg>`;
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+interface State {
+  session: Session | null;
+  displayName: string;
+  duress: string | null;
+  password: string;
+  contacts: Contact[];
+  chats: ChatSummary[];
+  messages: Map<string, ChatMessage[]>;
+  devices: DeviceInfo[];
+  invites: AdminInvite[];
+  accounts: AdminAccount[];
+  settings: AdminSettings;
+}
+
+function seed(): State {
+  const now = Date.now();
+  const contacts: Contact[] = [
+    { id: 'c-ines', displayName: 'Ines', safetyCode: '30521 88412 07733 51960 24187 66305', trustedAt: now - 20 * 24 * HOUR, state: 'trusted' },
+    { id: 'c-tomasz', displayName: 'Tomasz', safetyCode: '91844 20067 35512 77409 18233 40951', trustedAt: now - 9 * 24 * HOUR, state: 'trusted' },
+    { id: 'c-ruth', displayName: 'Ruth', safetyCode: '55109 63284 11970 08426 93351 27718', trustedAt: now - 3 * 24 * HOUR, state: 'trusted' },
+  ];
+  const ines: ChatMessage[] = [
+    { id: 'm1', chatId: 'chat-ines', senderId: 'c-ines', at: now - 26 * HOUR, text: 'Did you get the notes from Thursday?', state: 'delivered' },
+    { id: 'm2', chatId: 'chat-ines', senderId: 'c-ines', at: now - 25 * HOUR, text: '', state: 'delivered', unreadable: true },
+    {
+      id: 'm3', chatId: 'chat-ines', senderId: 'self', at: now - 5 * HOUR, state: 'delivered',
+      text: 'Yes. The decay rate is **not** linear, it is\n\n$$N(t) = N_0 e^{-\\lambda t}$$\n\nso after $t_{1/2} = \\frac{\\ln 2}{\\lambda}$ half of it is gone. Same as our messages, really.',
+    },
+    {
+      id: 'm4', chatId: 'chat-ines', senderId: 'c-ines', at: now - 4 * HOUR, state: 'delivered',
+      attachment: { blobId: 'b1', name: 'harbour.jpg', mime: 'image/jpeg', size: 412_331, isImage: true, thumbnail: svgDataUrl(160, 'harbour.jpg') },
+    },
+    {
+      id: 'm5', chatId: 'chat-ines', senderId: 'c-ines', at: now - 3 * HOUR, state: 'delivered',
+      text: 'Script for the backup, in case:\n\n```bash\nrsync -a --delete ./notes/ /mnt/vault/notes/\n```\n\nSee https://example.org/guide before you run it.',
+    },
+    {
+      id: 'm6', chatId: 'chat-ines', senderId: 'self', at: now - 2 * HOUR, state: 'delivered',
+      attachment: { blobId: 'b2', name: 'minutes-2026-11.pdf', mime: 'application/pdf', size: 88_204, isImage: false, expired: true },
+    },
+    { id: 'm7', chatId: 'chat-ines', senderId: 'self', at: now - 40 * 60_000, text: 'See you at the usual place.', state: 'sent' },
+  ];
+  const group: ChatMessage[] = [
+    { id: 'g1', chatId: 'chat-reading', senderId: 'c-ruth', at: now - 50 * HOUR, text: 'Next book: *The Rings of Saturn*.', state: 'delivered' },
+    { id: 'g2', chatId: 'chat-reading', senderId: 'c-tomasz', at: now - 49 * HOUR, text: 'Fine by me. Chapter 1–3 by Sunday?', state: 'delivered' },
+  ];
+  const compromised: ChatMessage[] = [
+    { id: 'x1', chatId: 'chat-allotment', senderId: 'c-tomasz', at: now - 80 * HOUR, text: 'Water rota for December attached soon.', state: 'delivered' },
+  ];
+  return {
+    session: null,
+    displayName: 'Mara',
+    duress: null,
+    password: '',
+    contacts,
+    chats: [
+      { id: 'chat-ines', kind: 'direct', title: 'Ines', memberIds: ['c-ines'], unread: 2, lastMessage: { preview: 'See you at the usual place.', at: now - 40 * 60_000, fromSelf: true } },
+      { id: 'chat-reading', kind: 'group', title: 'Reading circle', memberIds: ['c-ruth', 'c-tomasz'], unread: 0, lastMessage: { preview: 'Fine by me. Chapter 1–3 by Sunday?', at: now - 49 * HOUR, fromSelf: false } },
+      { id: 'chat-allotment', kind: 'group', title: 'Allotment', memberIds: ['c-tomasz'], unread: 0, compromised: true, lastMessage: { preview: 'Water rota for December attached soon.', at: now - 80 * HOUR, fromSelf: false } },
+    ],
+    messages: new Map([
+      ['chat-ines', ines],
+      ['chat-reading', group],
+      ['chat-allotment', compromised],
+    ]),
+    devices: [
+      { deviceId: 'd-7f3a9c', createdAt: now - 30 * 24 * HOUR, current: true, pending: false },
+      { deviceId: 'd-21be04', createdAt: now - 12 * 24 * HOUR, current: false, pending: false },
+    ],
+    invites: [
+      { inviteId: 'i-1', code: '', expiresAt: now + 30 * HOUR, used: false },
+      { inviteId: 'i-2', code: '', expiresAt: now - 10 * HOUR, used: true },
+    ],
+    accounts: [
+      { accountId: '8f1c2a7e90b34d51', createdAt: now - 40 * 24 * HOUR, usageBytes: 182 * MiB, quotaBytes: 1024 * MiB, disabled: false, isAdmin: true, devices: 2 },
+      { accountId: '3b77d0e15a6c9f28', createdAt: now - 20 * 24 * HOUR, usageBytes: 41 * MiB, quotaBytes: 1024 * MiB, disabled: false, isAdmin: false, devices: 1 },
+      { accountId: 'c0e94a1d27f8b365', createdAt: now - 3 * 24 * HOUR, usageBytes: 0, quotaBytes: 512 * MiB, disabled: true, isAdmin: false, devices: 1 },
+    ],
+    settings: {
+      messageRetentionDays: 30,
+      attachmentRetentionDays: 30,
+      defaultQuotaBytes: 1024 * MiB,
+      instanceCapBytes: 50 * 1024 * MiB,
+      maxFileBytes: 200 * MiB,
+      maxAccounts: 500,
+      maxGroupMembers: 64,
+    },
+  };
+}
+
+export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {}): Naisho {
+  const delayMs = mock.delayMs ?? 350;
+  const wait = <T>(value: T, ms = delayMs): Promise<T> => new Promise((r) => setTimeout(() => r(value), ms));
+  const listeners = new Set<(e: NaishoEvent) => void>();
+  const emit = (e: NaishoEvent) => listeners.forEach((l) => l(e));
+  let s = seed();
+  let remembered: { instanceUrl: string; loginName: string } | null = null;
+
+  const requireSession = () => {
+    if (!s.session) throw new Error('not logged in');
+    return s.session;
+  };
+  const newSession = (loginName: string): Session => ({
+    accountId: '8f1c2a7e90b34d51',
+    deviceId: 'd-7f3a9c',
+    isAdmin: loginName.toLowerCase() !== 'member',
+  });
+  const wipe = async () => {
+    s = seed();
+    remembered = null;
+    await options.secureStore.clear();
+  };
+  const chat = (id: string) => {
+    const c = s.chats.find((x) => x.id === id);
+    if (!c) throw new Error('no such chat');
+    return c;
+  };
+  const push = (m: ChatMessage, preview: string) => {
+    const list = s.messages.get(m.chatId) ?? [];
+    list.push(m);
+    s.messages.set(m.chatId, list);
+    const c = chat(m.chatId);
+    c.lastMessage = { preview, at: m.at, fromSelf: m.senderId === 'self' };
+    emit({ type: 'message', message: m });
+    emit({ type: 'chats-changed' });
+  };
+  const progress = async (onProgress?: (f: number) => void) => {
+    for (let i = 1; i <= 5; i++) {
+      await wait(null, delayMs / 3);
+      onProgress?.(i / 5);
+    }
+  };
+  const deliver = (m: ChatMessage) => {
+    setTimeout(() => {
+      m.state = 'sent';
+      emit({ type: 'message-state', chatId: m.chatId, messageId: m.id, state: 'sent' });
+    }, delayMs);
+    setTimeout(() => {
+      m.state = 'delivered';
+      emit({ type: 'message-state', chatId: m.chatId, messageId: m.id, state: 'delivered' });
+    }, delayMs * 4);
+  };
+
+  const naisho: Naisho = {
+    instance: () => wait({ version: '0.1.0-mock', retention: { messagesDays: 30, attachmentsDays: 30 }, limits: { maxFileBytes: 200 * MiB, maxGroupMembers: 64 } }),
+
+    async register(inviteCode, loginName, password, displayName) {
+      await wait(null);
+      if (!/^naisho-invite:/i.test(inviteCode.trim())) throw new Error('invalid invite');
+      s.displayName = displayName;
+      s.password = password;
+      s.contacts = [];
+      s.chats = [];
+      s.messages = new Map();
+      s.devices = [s.devices[0]!];
+      s.session = newSession(loginName);
+      remembered = { instanceUrl: options.instanceUrl, loginName };
+      return s.session;
+    },
+
+    async login(loginName, password): Promise<LoginResult> {
+      await wait(null, delayMs * 2);
+      if (password === 'jericho' || (s.duress !== null && password === s.duress)) {
+        await wipe();
+        return { kind: 'fresh' };
+      }
+      if (password === 'wrong' || password.length < 4) throw new Error('login failed');
+      remembered = { instanceUrl: options.instanceUrl, loginName };
+      if (loginName.toLowerCase() === 'newdevice') return { kind: 'link-required' };
+      s.session = newSession(loginName);
+      return { kind: 'ok', session: s.session };
+    },
+
+    async logout() {
+      s.session = null;
+    },
+    rememberedLogin: () => wait(remembered, 0),
+
+    startDeviceLink(): DeviceLinkOffer {
+      let cancelled = false;
+      return {
+        code: { text: randomCode('naisho-link:'), expiresAt: Date.now() + 10 * 60_000 },
+        async waitForDevice() {
+          await wait(null, delayMs * 6);
+          if (cancelled) throw new Error('cancelled');
+          return { confirmationCode: digits(6) };
+        },
+        async approve(onProgress) {
+          await progress(onProgress);
+          s.devices.push({ deviceId: 'd-' + digits(6), createdAt: Date.now(), current: false, pending: false });
+        },
+        cancel: () => void (cancelled = true),
+      };
+    },
+
+    joinDeviceLink(): DeviceLinkJoin {
+      return {
+        async useCode(text) {
+          await wait(null);
+          if (!/^naisho-link:/i.test(text.trim())) throw new Error('invalid code');
+          return { confirmationCode: digits(6) };
+        },
+        async complete(onProgress) {
+          await wait(null, delayMs * 3);
+          await progress(onProgress);
+          s.session = newSession(remembered?.loginName ?? '');
+          return s.session;
+        },
+        cancel: () => undefined,
+      };
+    },
+
+    profile: async () => ({ displayName: s.displayName }),
+    async setDisplayName(name) {
+      requireSession();
+      s.displayName = name;
+    },
+    contacts: async () => s.contacts.map((c) => ({ ...c })),
+
+    async startTrustExchange(): Promise<TrustExchange> {
+      await wait(null, delayMs / 2);
+      let pending: Contact | null = null;
+      return {
+        myCode: { text: randomCode('naisho-trust:', 60), expiresAt: Date.now() + 10 * 60_000 },
+        async acceptTheirCode(text) {
+          await wait(null);
+          if (!/^naisho-trust:/i.test(text.trim())) throw new Error('invalid code');
+          const safetyCode = Array.from({ length: 6 }, () => digits(5)).join(' ');
+          pending = { id: 'c-' + digits(8), displayName: 'New contact', safetyCode, trustedAt: 0, state: 'pending' };
+          return { safetyCode, contactId: pending.id };
+        },
+        async confirm(displayNameForThem) {
+          await wait(null, delayMs * 2);
+          if (!pending) throw new Error('no code yet');
+          const contact: Contact = { ...pending, displayName: displayNameForThem || 'New contact', state: 'trusted', trustedAt: Date.now() };
+          s.contacts.push(contact);
+          emit({ type: 'contacts-changed' });
+          return contact;
+        },
+        cancel: () => void (pending = null),
+      };
+    },
+
+    async revokeTrust(contactId) {
+      await wait(null);
+      const c = s.contacts.find((x) => x.id === contactId);
+      if (c) c.state = 'revoked';
+      s.chats = s.chats.filter((ch) => !(ch.kind === 'direct' && ch.memberIds[0] === contactId));
+      emit({ type: 'contacts-changed' });
+      emit({ type: 'chats-changed' });
+    },
+
+    chats: async () => s.chats.map((c) => ({ ...c })).sort((a, b) => (b.lastMessage?.at ?? 0) - (a.lastMessage?.at ?? 0)),
+
+    async openDirectChat(contactId) {
+      const existing = s.chats.find((c) => c.kind === 'direct' && c.memberIds[0] === contactId);
+      if (existing) return existing.id;
+      const contact = s.contacts.find((c) => c.id === contactId && c.state === 'trusted');
+      if (!contact) throw new Error('not trusted');
+      const id = 'chat-' + contactId;
+      s.chats.push({ id, kind: 'direct', title: contact.displayName, memberIds: [contactId], unread: 0 });
+      s.messages.set(id, []);
+      emit({ type: 'chats-changed' });
+      return id;
+    },
+
+    async createGroup(name, contactIds) {
+      await wait(null);
+      const id = 'chat-' + digits(8);
+      s.chats.push({ id, kind: 'group', title: name, memberIds: [], unread: 0 });
+      s.messages.set(id, []);
+      emit({ type: 'chats-changed' });
+      contactIds.forEach((cid, i) => setTimeout(() => void naisho.addToGroup(id, cid), delayMs * (i + 1)));
+      return id;
+    },
+
+    async addToGroup(chatId, contactId) {
+      const c = chat(chatId);
+      // The mock pretends that someone in every group distrusts Tomasz, so the neutral failure can be seen.
+      const ok = contactId !== 'c-tomasz';
+      if (ok && !c.memberIds.includes(contactId)) c.memberIds.push(contactId);
+      emit({ type: 'group-add-result', chatId, contactId, ok });
+      emit({ type: 'chats-changed' });
+    },
+
+    async leaveGroup(chatId) {
+      s.chats = s.chats.filter((c) => c.id !== chatId);
+      emit({ type: 'chats-changed' });
+    },
+
+    messages: async (chatId) => (s.messages.get(chatId) ?? []).map((m) => ({ ...m })),
+
+    async sendText(chatId, markdown) {
+      if (chat(chatId).compromised) throw new Error('sending disabled');
+      const m: ChatMessage = { id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), text: markdown, state: 'sending' };
+      push(m, markdown.slice(0, 80));
+      deliver(m);
+      return { ...m };
+    },
+
+    async sendFile(chatId, file, name, onProgress) {
+      if (chat(chatId).compromised) throw new Error('sending disabled');
+      await progress(onProgress);
+      const isImage = file.type.startsWith('image/');
+      const thumbnail = isImage && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : undefined;
+      const m: ChatMessage = {
+        id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), state: 'sending',
+        attachment: { blobId: 'b-' + digits(8), name, mime: file.type || 'application/octet-stream', size: file.size, isImage, thumbnail },
+      };
+      push(m, isImage ? 'Image' : name);
+      deliver(m);
+      return { ...m };
+    },
+
+    async openAttachment(messageId, onProgress) {
+      await progress(onProgress);
+      const m = [...s.messages.values()].flat().find((x) => x.id === messageId);
+      const a = m?.attachment;
+      if (!a || a.expired) throw new Error('attachment expired');
+      if (a.isImage) return { url: a.thumbnail ?? svgDataUrl(200, a.name), name: a.name, mime: a.mime };
+      const blob = new Blob(['mock attachment'], { type: a.mime });
+      return { url: URL.createObjectURL(blob), name: a.name, mime: a.mime };
+    },
+
+    async markRead(chatId) {
+      const c = s.chats.find((x) => x.id === chatId);
+      if (c && c.unread) {
+        c.unread = 0;
+        emit({ type: 'chats-changed' });
+      }
+    },
+
+    devices: async () => s.devices.map((d) => ({ ...d })),
+    async removeDevice(deviceId) {
+      await wait(null);
+      s.devices = s.devices.filter((d) => d.deviceId !== deviceId);
+    },
+    async changePassword(oldPassword, newPassword) {
+      await wait(null, delayMs * 2);
+      if (oldPassword === 'wrong' || newPassword.length < 8) throw new Error('password change failed');
+      s.password = newPassword;
+    },
+    hasDuressPassword: async () => s.duress !== null,
+    async setDuressPassword(currentPassword, duressPassword) {
+      await wait(null, delayMs * 2);
+      if (currentPassword === 'wrong' || duressPassword === currentPassword) throw new Error('rejected');
+      s.duress = duressPassword;
+    },
+    async removeDuressPassword() {
+      s.duress = null;
+    },
+    async destroyAccount() {
+      await wait(null, delayMs * 2);
+      await wipe();
+    },
+    usage: async () => ({ usageBytes: 182 * MiB, quotaBytes: 1024 * MiB }),
+
+    admin: {
+      async createInvite(expiresHours = 48) {
+        await wait(null);
+        const invite: AdminInvite = {
+          inviteId: 'i-' + digits(6),
+          code: `naisho-invite:${options.instanceUrl}#${randomCode('', 32)}`,
+          expiresAt: Date.now() + expiresHours * HOUR,
+          used: false,
+        };
+        s.invites.unshift({ ...invite, code: '' });
+        return invite;
+      },
+      invites: async () => s.invites.map((i) => ({ ...i })),
+      async revokeInvite(inviteId) {
+        s.invites = s.invites.filter((i) => i.inviteId !== inviteId);
+      },
+      accounts: async () => s.accounts.map((a) => ({ ...a })),
+      async updateAccount(accountId, change) {
+        const a = s.accounts.find((x) => x.accountId === accountId);
+        if (a) Object.assign(a, change);
+      },
+      async deleteAccount(accountId) {
+        s.accounts = s.accounts.filter((a) => a.accountId !== accountId);
+      },
+      settings: async () => ({ ...s.settings }),
+      async updateSettings(settings) {
+        await wait(null);
+        s.settings = { ...settings };
+      },
+    },
+
+    on(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  return naisho;
+}
