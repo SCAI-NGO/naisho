@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 using System.Net;
 using System.Text.Json.Nodes;
+using MongoDB.Driver;
 using Naisho.Server.Tests.Support;
 
 namespace Naisho.Server.Tests;
@@ -113,6 +114,23 @@ public sealed class LoginTests(NaishoFactory factory) : IClassFixture<NaishoFact
         AssertSameShape(await TestApi.Json(without.Raw), await TestApi.Json(with.Raw));
     }
 
+    /// <summary>Audit H2: whether a duress password is set must not show in the keys database. Every account has two
+    /// records from its registration on, and nothing deletes one short of Jericho or account removal.</summary>
+    [Fact]
+    public async Task Every_account_holds_two_opaque_records_whether_or_not_a_duress_password_is_set()
+    {
+        var (_, user) = await api.AdminAndUserAsync();
+        var id = Server.B64.Exact(user.AccountId, 16)!;
+        var ct = TestContext.Current.CancellationToken;
+        Assert.Equal(2, await factory.Db.OpaqueRecords.CountDocumentsAsync(r => r.AccountId == id, cancellationToken: ct));
+        Assert.Equal(HttpStatusCode.NoContent, (await api.SetPasswordAsync(user, 1, "duress words here")).StatusCode);
+        Assert.Equal(2, await factory.Db.OpaqueRecords.CountDocumentsAsync(r => r.AccountId == id, cancellationToken: ct));
+        using var client = api.Client(user.Session);
+        var delete = await client.DeleteAsync("/api/v1/account/opaque/1", ct);
+        Assert.True(delete.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
+        Assert.Equal(2, await factory.Db.OpaqueRecords.CountDocumentsAsync(r => r.AccountId == id, cancellationToken: ct));
+    }
+
     [Fact]
     public async Task A_login_state_is_used_once()
     {
@@ -199,9 +217,8 @@ public sealed class LoginTests(NaishoFactory factory) : IClassFixture<NaishoFact
     {
         var (_, user) = await api.AdminAndUserAsync();
         Assert.Equal(HttpStatusCode.NoContent, (await api.SetPasswordAsync(user, 1, "duress words")).StatusCode);
-        using var client = api.Client(user.Session);
-        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync("/api/v1/account/opaque/1")).StatusCode);
-        Assert.Equal(HttpStatusCode.BadRequest, (await client.DeleteAsync("/api/v1/account/opaque/0")).StatusCode);
+        // "Remove" = slot 1 re-registered with a random password the client discards (spec §4.4).
+        Assert.Equal(HttpStatusCode.NoContent, (await api.SetPasswordAsync(user, 1, TestApi.B64(TestApi.Random(24)))).StatusCode);
         var (response, _) = await api.LoginAsync(user.LoginName, "duress words", user.DeviceId, user.DeviceKey);
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
         var (still, _) = await api.LoginAsync(user.LoginName, user.Password, user.DeviceId, user.DeviceKey);

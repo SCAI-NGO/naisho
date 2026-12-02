@@ -10,9 +10,9 @@ using Naisho.Server.Realtime;
 
 namespace Naisho.Server.Api;
 
-public sealed record RegisterStartRequest(string? Code, string? LoginName, string? RegistrationRequest);
-public sealed record RegisterStartResponse(string RegistrationId, string AccountId, string RegistrationResponse);
-public sealed record RegisterFinishRequest(string? RegistrationId, string? RegistrationRecord, string? DevicePublicKey, string? WrappedMk);
+public sealed record RegisterStartRequest(string? Code, string? LoginName, string[]? RegistrationRequests);
+public sealed record RegisterStartResponse(string RegistrationId, string AccountId, string[] RegistrationResponses);
+public sealed record RegisterFinishRequest(string? RegistrationId, string[]? RegistrationRecords, string? DevicePublicKey, string? WrappedMk);
 public sealed record RegisterFinishResponse(string AccountId, string DeviceId, string Session, bool IsAdmin);
 public sealed record LoginStartRequest(string? LoginName, string[]? StartLoginRequests);
 public sealed record LoginStartResponse(string LoginId, string[] LoginResponses);
@@ -52,7 +52,9 @@ public static class AuthEndpoints
         if (!AddressAllowed(http, "register", 10, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (B64.Exact(body.Code, 32) is not { } code) return Err.Forbidden("invalid-code");
         if (secrets.LoginHash(body.LoginName) is not { } loginHash) return Err.Bad("invalid-login-name");
-        if (B64.OpaqueMessage(body.RegistrationRequest) is not { } request) return Err.Bad();
+        // Both slots, always: slot 1 with a random password the client discards unless the user sets a duress
+        // password, so the keys database holds two records for every account (spec §4.1, §4.4).
+        if (body.RegistrationRequests is not { Length: 2 } requests || requests.Any(r => B64.OpaqueMessage(r) is null)) return Err.Bad();
 
         var now = time.GetUtcNow().UtcDateTime;
         var secretHash = Hashing.Sha256(code);
@@ -64,8 +66,12 @@ public static class AuthEndpoints
         if (await db.Accounts.Find(a => a.LoginHash == loginHash).AnyAsync(ct)) return Err.Conflict("login-name-taken");
 
         var accountId = Hashing.Random(IdLength);
-        var response = Opaque.RegistrationResponse(secrets.Keys.OpaqueSetup, B64.Encode(accountId), request);
-        if (response is null) return Err.Bad();
+        var responses = new string[2];
+        for (var slot = 0; slot < 2; slot++)
+        {
+            if (Opaque.RegistrationResponse(secrets.Keys.OpaqueSetup, B64.Encode(accountId), requests[slot]) is not { } response) return Err.Bad();
+            responses[slot] = response;
+        }
         var registration = new RegistrationDoc
         {
             Id = Hashing.Random(IdLength),
@@ -76,7 +82,7 @@ public static class AuthEndpoints
             ExpiresAt = now + RegistrationLifetime,
         };
         await db.Registrations.InsertOneAsync(registration, cancellationToken: ct);
-        return Results.Ok(new RegisterStartResponse(B64.Encode(registration.Id), B64.Encode(accountId), response));
+        return Results.Ok(new RegisterStartResponse(B64.Encode(registration.Id), B64.Encode(accountId), responses));
     }
 
     private static async Task<IResult> RegisterFinish(RegisterFinishRequest body, HttpContext http, Db db, Sessions sessions,
@@ -84,7 +90,8 @@ public static class AuthEndpoints
     {
         if (!AddressAllowed(http, "register", 10, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (B64.Exact(body.RegistrationId, IdLength) is not { } registrationId) return Err.Bad();
-        if (B64.OpaqueMessage(body.RegistrationRecord) is not { } record || !Opaque.RecordIsValid(record)) return Err.Bad();
+        if (body.RegistrationRecords is not { Length: 2 } records || records.Any(r => B64.OpaqueMessage(r) is null || !Opaque.RecordIsValid(r!)))
+            return Err.Bad();
         if (B64.Exact(body.DevicePublicKey, Ed25519.PublicKeyLength) is not { } devicePublicKey || !Ed25519.IsValidPublicKey(devicePublicKey)) return Err.Bad();
         if (B64.Decode(body.WrappedMk, MinWrap, MaxWrap) is not { } wrappedMk) return Err.Bad();
 
@@ -122,7 +129,8 @@ public static class AuthEndpoints
                     }, cancellationToken: c);
                 }
                 catch (MongoException e) when (Db.IsDuplicateKey(e)) { throw new Refused(409, "login-name-taken"); }
-                await db.OpaqueRecords.InsertOneAsync(tx, Records.Doc(registration.AccountId, 0, record), cancellationToken: c);
+                await db.OpaqueRecords.InsertManyAsync(tx,
+                    [Records.Doc(registration.AccountId, 0, records[0]), Records.Doc(registration.AccountId, 1, records[1])], cancellationToken: c);
                 await db.Devices.InsertOneAsync(tx, new DeviceDoc
                 {
                     Id = deviceId, AccountId = registration.AccountId, PublicKey = devicePublicKey, Active = true, CreatedAt = now,

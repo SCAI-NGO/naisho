@@ -111,7 +111,7 @@ public sealed class CanaryTests
         await anonymous.PostAsync("/api/v1/login/start", TestApi.RawJson($"{{\"loginName\":\"{Canary}\",\"{Canary}\":\"{Canary}\"}}"));
         await anonymous.PostAsync("/api/v1/login/start", TestApi.RawJson($"{{\"loginName\":\"{Canary}\",\"startLoginRequests\":[\"{Canary}!\",\"x\"]}}"));
         await anonymous.PostAsync("/api/v1/login/finish", TestApi.RawJson($"{{\"loginId\":\"{Canary}\",\"slot\":0,\"finishLoginRequest\":\"{Canary}\"}}"));
-        await anonymous.PostAsync("/api/v1/register/start", TestApi.RawJson($"{{\"code\":\"{Canary}\",\"loginName\":\"{Canary}\",\"registrationRequest\":\"{Canary}\"}}"));
+        await anonymous.PostAsync("/api/v1/register/start", TestApi.RawJson($"{{\"code\":\"{Canary}\",\"loginName\":\"{Canary}\",\"registrationRequests\":[\"{Canary}\",\"{Canary}\"]}}"));
         await anonymous.PostAsync("/api/v1/register/start", TestApi.RawJson($"{{\"code\":{CanaryBytes.Length},\"loginName\":\"{Canary}\"}}"));
         await anonymous.PostAsync("/api/v1/register/start", TestApi.RawJson("{\"code\":\"" + new string('A', 70_000) + Canary + "\"}"));
         await anonymous.GetAsync($"/api/v1/routes/{Canary}?after={Canary}");
@@ -119,10 +119,9 @@ public sealed class CanaryTests
         await client.PostAsync($"/api/v1/devices/{Canary}/approve", null);
         await client.DeleteAsync($"/api/v1/devices/{TestApi.B64(Seed(16))}");
         await client.GetAsync($"/api/v1/blobs/{TestApi.B64(Seed(32))}/chunks/0");
-        await client.PostAsync("/api/v1/register/start", TestApi.RawJson($"{{\"code\":\"{TestApi.B64(Seed(32))}\",\"loginName\":\"{loginName}\",\"registrationRequest\":\"AAAA\"}}"));
+        await client.PostAsync("/api/v1/register/start", TestApi.RawJson($"{{\"code\":\"{TestApi.B64(Seed(32))}\",\"loginName\":\"{loginName}\",\"registrationRequests\":[\"AAAA\",\"AAAA\"]}}"));
         // A duplicate login name reaches the unique index (its error quotes the key).
-        var (_, dupRequest) = OpaqueClient.RegistrationStart("pw");
-        await anonymous.PostAsync("/api/v1/register/start", TestApi.Body(new { code = await api.InviteAsync(admin), loginName, registrationRequest = dupRequest }));
+        await anonymous.PostAsync("/api/v1/register/start", TestApi.Body(new { code = await api.InviteAsync(admin), loginName, registrationRequests = TestApi.RegistrationRequests("pw").Requests }));
         using (var badAuth = api.Client(Canary))
             await badAuth.GetAsync("/api/v1/account");
 

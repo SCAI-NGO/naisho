@@ -26,7 +26,7 @@ Calls made by Claude without Chris (marked so they can be checked):
 
 - **C1 — Lost only device = lost account.** Reinstalling the app on the only device cannot restore the account (decision 8 makes the password alone insufficient). The admin can invite the person again. Documented in README. Everything expires after 30 days anyway, so a lost account costs little. Recommended: link a second device.
 - **C2 — Login name.** OPAQUE needs a handle to find the record. Users pick a private *login name* that is never shown to anyone; the server stores only `SHA-256("naisho/v1/login" ‖ instanceSalt ‖ lowercase(loginName))`. Display names are separate and end-to-end encrypted. The README says to pick a login name that does not identify you.
-- **C3 — Two OPAQUE slots in every login.** Each login runs two OPAQUE logins in parallel (slot 0 = real, slot 1 = duress). The server answers both, with opaque-ke's dummy record where a slot (or the whole account) does not exist, so nobody can tell whether a duress password exists. The client can finish at most one slot.
+- **C3 — Two OPAQUE slots in every login.** Each login runs two OPAQUE logins in parallel (slot 0 = real, slot 1 = duress). The server answers both, with opaque-ke's dummy record only for an unknown login name. Every account holds **two real records from its registration on**: slot 1 is registered with a random password the client discards, and a duress password replaces it (audit H2: a missing slot-1 record in the keys database would show who has no duress password). The client can finish at most one slot.
 - **C4 — Per-device MK wraps with a device secret.** The server stores, per device, `Outer(exportKey, Inner(deviceSecret, MK))`. A compelled server handing out wraps gives nothing to someone who only has the password; a wiped device plus a pre-event DB snapshot gives nothing either.
 - **C5 — Routing capabilities.** Mailboxes ("routes") are 32-byte random or derived identifiers; knowing a route id is the capability to read and post. MLS group routes rotate every epoch (derived from the MLS exporter). The database holds no account-to-route mapping. Every realtime connection is authenticated by a session (membership), so the server *process* could correlate session and routes in RAM; it does not store or log it. Unlinkable access tokens (RFC 9474 blind signatures) are the roadmap item that turns this "won't" into "can't".
 - **C6 — UnifiedPush.** The server side (endpoint registration, payload-free wake) ships in v1. The Android client side needs a native plugin; v1 reconnects on foreground and the plugin follows (tracked in README roadmap).
@@ -94,9 +94,9 @@ Cipher suite: identical to `@serenity-kit/opaque` 1.x default (Ristretto255 OPRF
 
 ### 4.1 Registration (invite or setup token)
 
-1. `POST /api/v1/register/start` `{ code, loginName, registrationRequest }` — `code` is an invite code or the setup token. Validates the code (not consumed yet), checks the login name is free, creates a pending registration (10 min TTL) with a fresh `accountId`. → `{ registrationId, accountId, registrationResponse }`.
-2. Client: `finishRegistration` → `registrationRecord`, `exportKey`. Generates MK, deviceSecret, device auth key, identity key, SSK; computes the MK wrap.
-3. `POST /api/v1/register/finish` `{ registrationId, registrationRecord, devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), device, session. → `{ accountId, deviceId, session, isAdmin }`.
+1. `POST /api/v1/register/start` `{ code, loginName, registrationRequests: [slot0, slot1] }` — `code` is an invite code or the setup token. Slot 0 is the password, slot 1 a random password the client discards (C3). Validates the code (not consumed yet), creates a pending registration (10 min TTL) with a fresh `accountId`. → `{ registrationId, accountId, registrationResponses: [r0, r1] }`.
+2. Client: `finishRegistration` on both → `registrationRecords`, and slot 0's `exportKey`. Generates MK, deviceSecret, device auth key, identity key, SSK; computes the MK wrap.
+3. `POST /api/v1/register/finish` `{ registrationId, registrationRecords: [rec0, rec1], devicePublicKey, wrappedMk }` — consumes the code atomically (one use), creates account (admin if setup token), both OPAQUE records, device, session. → `{ accountId, deviceId, session, isAdmin }`.
 
 Login names are normalised to Unicode NFC and lower-cased (invariant culture) before hashing; 1–64 characters, no control characters, not trimmed by the server.
 
@@ -119,9 +119,9 @@ Bearer token, 32 random bytes base64url, stored as SHA-256 with `accountId`, `de
 ### 4.4 Password and duress password
 
 - `POST /api/v1/account/opaque/start` `{ slot, registrationRequest }` → `{ registrationResponse }` (full session).
-- `POST /api/v1/account/opaque/finish` `{ slot, registrationRecord, rewraps?: [{ deviceId, wrappedMk }] }`. Slot 0 requires `rewraps` for every active device. Slot 1 creates/replaces the duress record.
+- `POST /api/v1/account/opaque/finish` `{ slot, registrationRecord, rewraps?: [{ deviceId, wrappedMk }] }`. Slot 0 requires `rewraps` for every active device. Slot 1 replaces the slot-1 record.
 - `GET /api/v1/account/wraps` → `[{ deviceId, wrappedMk }]` (full session; for the rewrap).
-- `DELETE /api/v1/account/opaque/1` removes the duress password.
+- There is no endpoint that deletes a record: "remove the duress password" re-registers slot 1 with a random password the client discards. Records go only with Jericho or the admin's account removal (C3, audit H2).
 - The client refuses a duress password equal to the real one (it checks by running a login against slot 0 with the candidate before registering slot 1).
 - Whether a duress password is set is not asked of the server (no endpoint): the flag lives in the account state and is synced to the account's devices over the self group.
 

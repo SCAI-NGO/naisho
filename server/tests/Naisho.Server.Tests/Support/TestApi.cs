@@ -56,22 +56,36 @@ public sealed class TestApi(NaishoFactory factory)
 
     public string SetupCode() => factory.Get<SetupToken>().Issue();
 
+    /// <summary>The two registration requests of spec §4.1: slot 0 with <paramref name="password"/>, slot 1 with a
+    /// random password (as the app does when no duress password is set).</summary>
+    public static (byte[][] States, string[] Requests, string[] Passwords) RegistrationRequests(string password)
+    {
+        var duress = B64(Random(24));
+        var s0 = OpaqueClient.RegistrationStart(password);
+        var s1 = OpaqueClient.RegistrationStart(duress);
+        return ([s0.State, s1.State], [s0.Request, s1.Request], [password, duress]);
+    }
+
+    /// <summary>Finishes both slots of <see cref="RegistrationRequests"/> against the server's responses.</summary>
+    public static string[] RegistrationRecords((byte[][] States, string[] Requests, string[] Passwords) started, JsonNode responses) =>
+        [.. Enumerable.Range(0, 2).Select(i => OpaqueClient.RegistrationFinish(started.States[i], started.Passwords[i], (string)responses[i]!).Record)];
+
     /// <summary>Registers an account with <paramref name="code"/> (an invite secret or the setup token).</summary>
     public async Task<TestAccount> RegisterAsync(string code, string? loginName = null, string password = "correct horse battery")
     {
         loginName ??= "user-" + Guid.NewGuid().ToString("N")[..10];
         using var client = Client();
-        var (state, request) = OpaqueClient.RegistrationStart(password);
-        var start = await client.PostAsync("/api/v1/register/start", Body(new { code, loginName, registrationRequest = request }));
+        var requests = RegistrationRequests(password);
+        var start = await client.PostAsync("/api/v1/register/start", Body(new { code, loginName, registrationRequests = requests.Requests }));
         Assert.Equal(HttpStatusCode.OK, start.StatusCode);
         var started = await Json(start);
-        var (record, _) = OpaqueClient.RegistrationFinish(state, password, (string)started["registrationResponse"]!);
+        var records = RegistrationRecords(requests, started["registrationResponses"]!);
         var key = NewDeviceKey();
         var wrappedMk = Random(112);
         var finish = await client.PostAsync("/api/v1/register/finish", Body(new
         {
             registrationId = (string)started["registrationId"]!,
-            registrationRecord = record,
+            registrationRecords = records,
             devicePublicKey = PublicKey(key),
             wrappedMk = B64(wrappedMk),
         }));

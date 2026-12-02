@@ -28,7 +28,6 @@ public static class AccountEndpoints
         full.MapGet("", Get);
         full.MapPost("/opaque/start", OpaqueStart).WithSmallBody();
         full.MapPost("/opaque/finish", OpaqueFinish).WithBodyLimit(MaxDevices * 2048 + 4096);
-        full.MapDelete("/opaque/{slot:int}", DeleteDuress);
         full.MapGet("/wraps", Wraps);
         full.MapPost("/jericho", Jericho);
     }
@@ -55,6 +54,7 @@ public static class AccountEndpoints
         if (body.Slot == 1)
         {
             if (body.Rewraps is not null) return Err.Bad();
+            // Replaces slot 1 (the duress password, or a random one that "removes" it): there is always a record.
             var duress = Records.Doc(accountId, 1, record);
             await db.OpaqueRecords.ReplaceOneAsync(r => r.Id == duress.Id, duress, new ReplaceOptions { IsUpsert = true }, ct);
             return Results.NoContent();
@@ -98,14 +98,6 @@ public static class AccountEndpoints
         }
         catch (Refused r) { return r.Result; }
         foreach (var id in removedPending) hub.CloseDevice(id);
-        return Results.NoContent();
-    }
-
-    private static async Task<IResult> DeleteDuress(int slot, HttpContext http, Db db, CancellationToken ct)
-    {
-        if (slot != 1) return Err.Bad();
-        var id = Records.Doc(http.Session().AccountId, 1, "").Id;
-        await db.OpaqueRecords.DeleteOneAsync(r => r.Id == id, ct);
         return Results.NoContent();
     }
 

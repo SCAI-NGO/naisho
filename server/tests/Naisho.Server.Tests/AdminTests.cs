@@ -45,8 +45,7 @@ public sealed class AdminTests(NaishoFactory factory) : IClassFixture<NaishoFact
         Assert.Equal("", (string)entry["code"]!);
         Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync($"/api/v1/admin/invites/{inviteId}")).StatusCode);
         using var anonymous = api.Client();
-        var (_, request) = OpaqueClient.RegistrationStart("pw");
-        var start = await anonymous.PostAsync("/api/v1/register/start", TestApi.Body(new { code = code[(code.IndexOf('#') + 1)..], loginName = "late", registrationRequest = request }));
+        var start = await anonymous.PostAsync("/api/v1/register/start", TestApi.Body(new { code = code[(code.IndexOf('#') + 1)..], loginName = "late", registrationRequests = TestApi.RegistrationRequests("pw").Requests }));
         Assert.Equal(HttpStatusCode.Forbidden, start.StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/v1/admin/invites", TestApi.Body(new { expiresHours = 169 }))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/v1/admin/invites", TestApi.Body(new { expiresHours = 0 }))).StatusCode);
