@@ -83,30 +83,44 @@ public static class Caller
     public static SessionDoc Session(this HttpContext context) =>
         context.Items[Key] as SessionDoc ?? throw new InvalidOperationException("no session");
 
-    public static RouteGroupBuilder RequireSession(this RouteGroupBuilder group, Access access)
+    /// <summary>Marks the group's endpoints as needing a session of <paramref name="access"/>; the check runs in
+    /// <see cref="UseSessions"/>, before the endpoint reads its body (an unauthenticated body is never parsed).</summary>
+    public static RouteGroupBuilder RequireSession(this RouteGroupBuilder group, Access access) =>
+        group.WithMetadata(new SessionRequirement(access));
+
+    public static IApplicationBuilder UseSessions(this IApplicationBuilder app) => app.Use(async (http, next) =>
     {
-        group.AddEndpointFilter(async (ctx, next) =>
+        if (http.GetEndpoint()?.Metadata.GetMetadata<SessionRequirement>() is not { } requirement)
         {
-            var http = ctx.HttpContext;
-            var services = http.RequestServices;
-            var session = await services.GetRequiredService<Sessions>().ValidateAsync(Sessions.BearerToken(http), http.RequestAborted);
-            if (session is null) return Err.Unauthorised();
-            var allowed = access switch
-            {
-                Access.Full or Access.Admin => session.Scope == Scopes.Full,
-                Access.Pending => session.Scope == Scopes.PendingDevice,
-                _ => true,
-            };
-            if (!allowed) return Err.Forbidden();
-            if (access == Access.Admin)
-            {
-                var db = services.GetRequiredService<Db>();
-                var isAdmin = await db.Accounts.Find(a => a.Id == session.AccountId && a.IsAdmin && !a.Disabled).AnyAsync(http.RequestAborted);
-                if (!isAdmin) return Err.Forbidden();
-            }
-            http.Items[Key] = session;
-            return await next(ctx);
-        });
-        return group;
-    }
+            await next(http);
+            return;
+        }
+        var services = http.RequestServices;
+        var session = await services.GetRequiredService<Sessions>().ValidateAsync(Sessions.BearerToken(http), http.RequestAborted);
+        if (session is null)
+        {
+            await Err.Unauthorised().ExecuteAsync(http);
+            return;
+        }
+        var allowed = requirement.Access switch
+        {
+            Access.Full or Access.Admin => session.Scope == Scopes.Full,
+            Access.Pending => session.Scope == Scopes.PendingDevice,
+            _ => true,
+        };
+        if (allowed && requirement.Access == Access.Admin)
+        {
+            var db = services.GetRequiredService<Db>();
+            allowed = await db.Accounts.Find(a => a.Id == session.AccountId && a.IsAdmin && !a.Disabled).AnyAsync(http.RequestAborted);
+        }
+        if (!allowed)
+        {
+            await Err.Forbidden().ExecuteAsync(http);
+            return;
+        }
+        http.Items[Key] = session;
+        await next(http);
+    });
 }
+
+public sealed record SessionRequirement(Access Access);

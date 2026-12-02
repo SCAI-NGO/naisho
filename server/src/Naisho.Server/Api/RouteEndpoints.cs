@@ -36,8 +36,8 @@ public static class RouteEndpoints
     {
         if (B64.Exact(route, Frames.RouteLength) is not { } r || !RouteStore.IsKind(body.K)) return Err.Bad();
         if (body.B is null) return Err.Bad();
-        if (B64.Decode(body.B, 1, Frames.MaxBody) is not { } bytes)
-            return body.B.Length > Frames.MaxBody / 3 * 4 + 4 ? Err.TooLarge() : Err.Bad();
+        if (body.B.Length * 3L / 4 > Frames.MaxBody) return Err.TooLarge();
+        if (B64.Decode(body.B, 1, Frames.MaxBody) is not { } bytes) return Err.Bad();
         if (!limiter.Allow("publish", http.Session().Id, PublishLimitPerMinute, TimeSpan.FromMinutes(1))) return Err.RateLimited();
         var (seq, error) = await store.PublishAsync(r, body.K!, bytes, ct);
         return error switch

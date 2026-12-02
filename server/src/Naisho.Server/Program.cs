@@ -86,6 +86,7 @@ app.UseSecurityHeaders();
 app.UseRouting();
 app.UseCors();
 app.UseBodyLimits();
+app.UseSessions();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
 
 app.MapGet("/healthz", () => Results.Text("ok"));

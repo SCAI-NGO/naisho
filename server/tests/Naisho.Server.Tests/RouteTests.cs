@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+using System.Net;
+using System.Net.WebSockets;
+using MessagePack;
+using MongoDB.Driver;
+using Naisho.Server.Push;
+using Naisho.Server.Tests.Support;
+
+namespace Naisho.Server.Tests;
+
+/// <summary>Routes, the WebSocket and push (spec §5).</summary>
+public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFactory>
+{
+    private readonly TestApi api = new(factory);
+
+    private async Task<TestAccount> UserAsync() => (await api.AdminAndUserAsync()).User;
+
+    private static async Task<HttpResponseMessage> PostAsync(HttpClient client, byte[] route, string kind, byte[] body) =>
+        await client.PostAsync($"/api/v1/routes/{TestApi.B64(route)}", TestApi.Body(new { k = kind, b = TestApi.B64(body) }));
+
+    [Fact]
+    public async Task Messages_come_back_after_a_cursor()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        for (var i = 1; i <= 5; i++)
+        {
+            var posted = await TestApi.Json(await PostAsync(client, route, "app", [(byte)i]));
+            Assert.Equal(i, (long)posted["s"]!);
+        }
+        var after2 = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(route)}?after=2"))).AsArray();
+        Assert.Equal([3L, 4L, 5L], after2.Select(m => (long)m!["s"]!).ToArray());
+        Assert.Equal(TestApi.B64([3]), (string)after2[0]!["b"]!);
+        Assert.Equal("app", (string)after2[0]!["k"]!);
+        Assert.True((long)after2[0]!["at"]! > 0);
+    }
+
+    [Fact]
+    public async Task A_route_takes_one_commit_and_then_closes()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "app", [1])).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "commit", [2])).StatusCode);
+        var second = await PostAsync(client, route, "commit", [3]);
+        Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
+        Assert.Equal("epoch-closed", (string)(await TestApi.Json(second))["error"]!);
+        var late = await PostAsync(client, route, "app", [4]);
+        Assert.Equal(HttpStatusCode.Conflict, late.StatusCode);
+        // Neither was stored.
+        var stored = (await TestApi.Json(await client.GetAsync($"/api/v1/routes/{TestApi.B64(route)}"))).AsArray();
+        Assert.Equal(["app", "commit"], stored.Select(m => (string)m!["k"]!).ToArray());
+    }
+
+    [Fact]
+    public async Task Concurrent_commits_leave_exactly_one()
+    {
+        var user = await UserAsync();
+        var route = TestApi.Random(32);
+        var tasks = Enumerable.Range(0, 8).Select(async i =>
+        {
+            using var client = api.Client(user.Session);
+            return (await PostAsync(client, route, "commit", [(byte)i])).StatusCode;
+        });
+        var results = await Task.WhenAll(tasks);
+        Assert.Single(results, s => s == HttpStatusCode.OK);
+        Assert.All(results.Where(s => s != HttpStatusCode.OK), s => Assert.Equal(HttpStatusCode.Conflict, s));
+    }
+
+    [Fact]
+    public async Task Welcome_and_signal_routes_take_no_commit()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "welcome", [1])).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync(client, route, "commit", [2])).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "welcome", [3])).StatusCode);
+    }
+
+    [Fact]
+    public async Task Bodies_are_bounded_and_kinds_checked()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync(client, route, "app", TestApi.Random(256 * 1024))).StatusCode);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await PostAsync(client, route, "app", TestApi.Random(256 * 1024 + 1))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync(client, route, "text", [1])).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync(client, TestApi.Random(16), "app", [1])).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync(client, route, "app", [])).StatusCode);
+    }
+
+    [Fact]
+    public async Task Routes_need_a_session()
+    {
+        using var client = api.Client();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync($"/api/v1/routes/{TestApi.B64(TestApi.Random(32))}")).StatusCode);
+        using var bogus = api.Client(TestApi.B64(TestApi.Random(32)));
+        Assert.Equal(HttpStatusCode.Unauthorized, (await bogus.GetAsync($"/api/v1/routes/{TestApi.B64(TestApi.Random(32))}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task The_socket_closes_unless_the_first_frame_authenticates()
+    {
+        await using (var ws = await WsClient.ConnectAsync(factory))
+        {
+            await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("t"); w.Write("ping"); });
+            Assert.True(await ws.ClosedAsync());
+        }
+        await using (var ws = await WsClient.ConnectAsync(factory))
+        {
+            await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(2); w.Write("t"); w.Write("auth"); w.Write("session"); w.Write(TestApi.B64(TestApi.Random(32))); });
+            Assert.True(await ws.ClosedAsync());
+        }
+        await using (var ws = await WsClient.ConnectAsync(factory))
+        {
+            await ws.SendRawAsync("{\"t\":\"auth\"}"u8.ToArray(), WebSocketMessageType.Text);
+            Assert.True(await ws.ClosedAsync());
+        }
+    }
+
+    [Fact]
+    public async Task A_page_from_another_origin_cannot_open_the_socket()
+    {
+        await Assert.ThrowsAnyAsync<Exception>(() => WsClient.ConnectAsync(factory, origin: "https://evil.example"));
+        await using var ok = await WsClient.ConnectAsync(factory, origin: "capacitor://localhost");
+    }
+
+    [Fact]
+    public async Task The_ok_frame_carries_the_retention()
+    {
+        var user = await UserAsync();
+        await using var ws = await WsClient.ConnectAsync(factory);
+        await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(2); w.Write("t"); w.Write("auth"); w.Write("session"); w.Write(user.Session); });
+        var ok = await ws.ReceiveAsync();
+        Assert.Equal("ok", ok["t"]);
+        var retention = (Dictionary<string, object?>)ok["retention"]!;
+        Assert.Equal(30L, retention["messagesDays"]);
+        Assert.Equal(30L, retention["attachmentsDays"]);
+        await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("t"); w.Write("ping"); });
+        Assert.Equal("pong", (await ws.ReceiveAsync())["t"]);
+    }
+
+    [Fact]
+    public async Task Two_sockets_get_the_backlog_then_live_messages()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        await PostAsync(client, route, "app", [1]);
+        await PostAsync(client, route, "app", [2]);
+
+        await using var a = await WsClient.AuthenticatedAsync(factory, user.Session);
+        await using var b = await WsClient.AuthenticatedAsync(factory, user.Session);
+        await a.SubscribeAsync(route, after: 0);
+        await b.SubscribeAsync(route, after: 1);
+        Assert.Equal(1L, (await a.ReceiveAsync())["s"]);
+        Assert.Equal(2L, (await a.ReceiveAsync())["s"]);
+        Assert.Equal(2L, (await b.ReceiveAsync())["s"]);
+
+        // Live: published over the socket by a, received by both; a gets its ack.
+        await a.PublishAsync(7, route, "app", [3, 3, 3]);
+        var gotA = new List<Dictionary<string, object?>> { await a.ReceiveAsync(), await a.ReceiveAsync() };
+        var ack = gotA.Single(f => (string)f["t"]! == "ack");
+        Assert.Equal(7L, ack["id"]);
+        Assert.Equal(3L, ack["s"]);
+        var msgA = gotA.Single(f => (string)f["t"]! == "msg");
+        var msgB = await b.ReceiveAsync();
+        foreach (var m in new[] { msgA, msgB })
+        {
+            Assert.Equal("msg", m["t"]);
+            Assert.Equal(route, (byte[])m["r"]!);
+            Assert.Equal(3L, m["s"]);
+            Assert.Equal("app", m["k"]);
+            Assert.Equal(new byte[] { 3, 3, 3 }, (byte[])m["b"]!);
+        }
+
+        // An HTTP post reaches the sockets as well.
+        await PostAsync(client, route, "commit", [4]);
+        Assert.Equal(4L, (await a.ReceiveAsync())["s"]);
+        Assert.Equal(4L, (await b.ReceiveAsync())["s"]);
+        // After the commit the socket answers epoch-closed.
+        await b.PublishAsync(8, route, "app", [5]);
+        var nack = await b.ReceiveAsync();
+        Assert.Equal("nack", nack["t"]);
+        Assert.Equal("epoch-closed", nack["e"]);
+        Assert.Equal(8L, nack["id"]);
+    }
+
+    [Fact]
+    public async Task Unsubscribed_routes_go_quiet()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        await using var ws = await WsClient.AuthenticatedAsync(factory, user.Session);
+        await ws.SubscribeAsync(route);
+        await ws.SendAsync((ref MessagePackWriter w) =>
+        {
+            w.WriteMapHeader(2); w.Write("t"); w.Write("unsub"); w.Write("routes"); w.WriteArrayHeader(1); w.Write(route);
+        });
+        await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("t"); w.Write("ping"); });
+        Assert.Equal("pong", (await ws.ReceiveAsync())["t"]);
+        await PostAsync(client, route, "app", [1]);
+        await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("t"); w.Write("ping"); });
+        Assert.Equal("pong", (await ws.ReceiveAsync())["t"]);
+    }
+
+    [Fact]
+    public async Task Malformed_frames_get_a_nack_not_a_crash()
+    {
+        var user = await UserAsync();
+        await using var ws = await WsClient.AuthenticatedAsync(factory, user.Session);
+        await ws.SendRawAsync([0xc1]);
+        Assert.Equal("bad-request", (await ws.ReceiveAsync())["e"]);
+        await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(2); w.Write("t"); w.Write("ping"); w.Write("extra"); w.Write(1); });
+        Assert.Equal("bad-request", (await ws.ReceiveAsync())["e"]);
+        await ws.SendAsync((ref MessagePackWriter w) =>
+        {
+            w.WriteMapHeader(5); w.Write("t"); w.Write("pub"); w.Write("id"); w.Write(1); w.Write("r"); w.Write(new byte[5]); w.Write("k"); w.Write("app"); w.Write("b"); w.Write(new byte[1]);
+        });
+        Assert.Equal("bad-request", (await ws.ReceiveAsync())["e"]);
+        await ws.PublishAsync(2, TestApi.Random(32), "app", TestApi.Random(256 * 1024 + 1));
+        Assert.Equal("too-large", (await ws.ReceiveAsync())["e"]);
+        await ws.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("t"); w.Write("ping"); });
+        Assert.Equal("pong", (await ws.ReceiveAsync())["t"]);
+    }
+
+    [Fact]
+    public async Task Deleting_an_ssk_wrap_tells_its_watchers()
+    {
+        var (admin, user) = await api.AdminAndUserAsync();
+        var wrapId = TestApi.Random(32);
+        using var owner = api.Client(user.Session);
+        Assert.Equal(HttpStatusCode.NoContent, (await owner.PutAsync($"/api/v1/ssk/{TestApi.B64(wrapId)}", TestApi.Body(new { wrap = TestApi.B64(TestApi.Random(72)) }))).StatusCode);
+        await using var watcher = await WsClient.AuthenticatedAsync(factory, admin.Session);
+        await watcher.WatchAsync(wrapId);
+        await watcher.SendAsync((ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("t"); w.Write("ping"); });
+        Assert.Equal("pong", (await watcher.ReceiveAsync())["t"]);
+        Assert.Equal(HttpStatusCode.NoContent, (await owner.DeleteAsync($"/api/v1/ssk/{TestApi.B64(wrapId)}")).StatusCode);
+        var revoked = await watcher.ReceiveAsync();
+        Assert.Equal("revoked", revoked["t"]);
+        Assert.Equal(wrapId, (byte[])revoked["w"]!);
+    }
+
+    [Fact]
+    public async Task Push_wakes_a_device_at_most_once_a_minute_without_a_payload()
+    {
+        var user = await UserAsync();
+        using var client = api.Client(user.Session);
+        var route = TestApi.Random(32);
+        var endpoint = "https://push.example.org/wake/" + Guid.NewGuid().ToString("N");
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync("/api/v1/devices/self/push",
+            TestApi.Body(new { endpoint, routes = new[] { TestApi.B64(route) } }))).StatusCode);
+        var push = factory.Get<PushService>();
+        await push.WakeAsync(route);
+        await push.WakeAsync(route);
+        await push.WakeAsync(TestApi.Random(32));
+        Assert.Single(factory.Push.Sent, u => u.ToString() == endpoint);
+        // The stored registration holds route tags, never the routes.
+        var stored = await factory.Db.Push.Find(p => p.Endpoint == endpoint).FirstAsync();
+        Assert.DoesNotContain(stored.RouteTags, t => t.AsSpan().SequenceEqual(route));
+        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync("/api/v1/devices/self/push")).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("8.8.8.8", true)]
+    [InlineData("2606:4700::1111", true)]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("10.0.0.1", false)]
+    [InlineData("172.16.5.4", false)]
+    [InlineData("192.168.1.1", false)]
+    [InlineData("169.254.169.254", false)]
+    [InlineData("100.64.0.1", false)]
+    [InlineData("::1", false)]
+    [InlineData("fe80::1", false)]
+    [InlineData("fd00::1", false)]
+    [InlineData("::ffff:127.0.0.1", false)]
+    public void Push_targets_must_be_public(string address, bool expected) =>
+        Assert.Equal(expected, PushService.IsPublic(IPAddress.Parse(address)));
+}
