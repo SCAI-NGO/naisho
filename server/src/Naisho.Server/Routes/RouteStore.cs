@@ -10,7 +10,7 @@ namespace Naisho.Server.Routes;
 
 /// <summary>Mailboxes (spec §5): a route id is the capability to read and post. The database links no route to an
 /// account.</summary>
-public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider time, IOptions<NaishoOptions> options)
+public sealed class RouteStore(Db db, Hub hub, PushService push, InstanceSettings settings, TimeProvider time, IOptions<NaishoOptions> options)
 {
     // Message bytes per account and UTC day (audit M5), in memory only: (day number, bytes).
     private readonly ConcurrentDictionary<string, (long Day, long Bytes)> posted = new();
@@ -34,16 +34,18 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
 
     /// <summary>Stores a message posted by <paramref name="accountId"/> and hands it to subscribers and push. Returns
     /// its sequence number, or an error code (<c>epoch-closed</c>, <c>bad-request</c>, <c>too-large</c>,
-    /// <c>rate-limited</c>).</summary>
-    public async Task<(long Seq, string? Error)> PublishAsync(byte[] accountId, byte[] route, string kind, byte[] body, CancellationToken ct)
+    /// <c>rate-limited</c>). <paramref name="expireAfter"/> is the sender's <c>x</c> (additions spec C): seconds after
+    /// which the server deletes the message, at least 60, capped by the message retention.</summary>
+    public async Task<(long Seq, string? Error)> PublishAsync(byte[] accountId, byte[] route, string kind, byte[] body, long? expireAfter, CancellationToken ct)
     {
         if (route.Length != Frames.RouteLength || !IsKind(kind) || body.Length == 0) return (0, "bad-request");
+        if (!InstanceSettings.ValidExpireAfter(expireAfter)) return (0, "bad-request");
         if (body.Length > Frames.MaxBody) return (0, "too-large");
         if (!Charge(accountId, body.Length)) return (0, "rate-limited");
 
         var stripe = stripes[(route[0] | route[1] << 8) % stripes.Length];
         await stripe.WaitAsync(ct);
-        try { return await PublishLockedAsync(route, kind, body, ct); }
+        try { return await PublishLockedAsync(route, kind, body, expireAfter, ct); }
         finally { stripe.Release(); }
     }
 
@@ -76,7 +78,7 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
     /// JavaScript number) for the next two centuries.</summary>
     public long FirstSeq() => time.GetUtcNow().ToUnixTimeMilliseconds() * 1000;
 
-    private async Task<(long Seq, string? Error)> PublishLockedAsync(byte[] route, string kind, byte[] body, CancellationToken ct)
+    private async Task<(long Seq, string? Error)> PublishLockedAsync(byte[] route, string kind, byte[] body, long? expireAfter, CancellationToken ct)
     {
         // Under the route's lock: nothing else changes this head meanwhile.
         var head = await db.RouteHeads.Find(h => h.Id == route).FirstOrDefaultAsync(ct);
@@ -85,7 +87,8 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
 
         var now = time.GetUtcNow().UtcDateTime;
         var seq = Math.Max(head?.Seq ?? 0, head is null ? FirstSeq() : 0) + 1;
-        var message = new MessageDoc { Route = route, Seq = seq, Kind = kind, Body = body, CreatedAt = now };
+        var expireAt = InstanceSettings.ExpiryOf(now, expireAfter, TimeSpan.FromDays(settings.Current.MessageRetentionDays));
+        var message = new MessageDoc { Route = route, Seq = seq, Kind = kind, Body = body, CreatedAt = now, ExpireAt = expireAt };
         var update = Builders<RouteHeadDoc>.Update.Set(h => h.Seq, seq).Set(h => h.UpdatedAt, now);
         if (kind == "commit") update = update.Set(h => h.Committed, true);
 
@@ -108,7 +111,9 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, TimeProvider ti
     {
         var page = new List<MessageDoc>();
         long bytes = 0;
-        using var cursor = await db.Messages.Find(m => m.Route == route && m.Seq > after, new FindOptions { BatchSize = 64 })
+        // Expired but not yet removed (the TTL monitor runs once a minute): already gone for clients.
+        var now = time.GetUtcNow().UtcDateTime;
+        using var cursor = await db.Messages.Find(m => m.Route == route && m.Seq > after && m.ExpireAt > now, new FindOptions { BatchSize = 64 })
             .SortBy(m => m.Seq).Limit(limit).ToCursorAsync(ct);
         while (await cursor.MoveNextAsync(ct))
         {

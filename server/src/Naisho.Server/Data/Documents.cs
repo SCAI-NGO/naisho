@@ -107,6 +107,8 @@ public sealed class MessageDoc
     public string Kind { get; set; } = "";
     public byte[] Body { get; set; } = [];
     public DateTime CreatedAt { get; set; }
+    /// <summary>When the TTL index removes it: <c>createdAt + min(x, retention)</c> (additions spec C).</summary>
+    public DateTime ExpireAt { get; set; }
 }
 
 public sealed class PoolDoc
@@ -143,6 +145,8 @@ public sealed class BlobDoc
     public List<int> Received { get; set; } = [];
     public bool Complete { get; set; }
     public DateTime CreatedAt { get; set; }
+    /// <summary>When the TTL index removes the record (and the sweeper the file): <c>createdAt + min(x, retention)</c>.</summary>
+    public DateTime ExpireAt { get; set; }
 }
 
 /// <summary>An account whose wipe has begun (its keys are gone) but whose remaining records are not yet deleted

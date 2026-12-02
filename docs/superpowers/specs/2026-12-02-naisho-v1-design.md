@@ -150,7 +150,7 @@ A **route** is a 32-byte identifier (base64url on the wire). Knowing it is the c
 | Device link | `HKDF(linkSecret, "naisho/v1/link-route")` |
 | Account device signals | random, in account state (wipe signal to own devices) |
 
-Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt }`, TTL index on `createdAt` with the message retention. `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`. The route's head and the message are written in one transaction that the client cannot interrupt.
+Server storage per message: `{ route, seq (per route, monotonically increasing; publishing to one route is serialised, so a message is stored and delivered only after every lower seq), kind, body, createdAt, expireAt }`, TTL index on `expireAt` (no delay), where `expireAt = createdAt + min(x, retention)` (additions spec C; without `x`, the retention). `body` ≤ 256 KiB (padded client-side). `kind ∈ { app, commit, welcome, signal }`. The route's head and the message are written in one transaction that the client cannot interrupt.
 
 **Sequence numbers** are large: a route's first message gets `UnixMillis × 1000 + 1`, later ones count up by one (audit L4: a head that expired with its messages and comes back must never reuse a number a client's cursor has passed). They stay below 2^53. Clients must not assume they start at 1 or are small; `after=0` still means "from the start".
 
@@ -170,7 +170,7 @@ Client → server:
 |---|---|
 | `{ t: "sub", routes: [{ r, after }] }` | subscribe; the server sends backlog after `after` (seq), then live messages |
 | `{ t: "unsub", routes: [r] }` | |
-| `{ t: "pub", id, r, k, b }` | post body `b` of kind `k` to route `r`; `id` is the client's request id |
+| `{ t: "pub", id, r, k, b, x? }` | post body `b` of kind `k` to route `r`; `id` is the client's request id; optional `x` (integer seconds, ≥ 60): the server deletes the message after `min(x, retention)` (additions spec C); `x < 60` → `nack bad-request` |
 | `{ t: "watch", wraps: [w] }` | revocation notices for SSK wrap ids (§9) |
 | `{ t: "ping" }` | |
 
@@ -184,7 +184,7 @@ Server → client:
 | `{ t: "revoked", w }` | SSK wrap `w` was deleted |
 | `{ t: "pong" }` | |
 
-HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b }` → `{ s }` (`409 epoch-closed`, `413 too-large`). Routes may be used with a full or a `pending-device` session.
+HTTP fallbacks with the same semantics: `GET /api/v1/routes/{r}?after=s` → `[{ s, k, b, at }]` (≤ 500 messages and ≤ 8 MiB of bodies, but at least one message when there is one; audit M5: a client pages on with the last `s` until a page comes back **empty**), `POST /api/v1/routes/{r}` `{ k, b, x? }` → `{ s }` (`409 epoch-closed`, `413 too-large`, `400 bad-request` for `x < 60` or a non-integer `x`). Messages past their `expireAt` are no longer served, even before the TTL monitor removes them. Routes may be used with a full or a `pending-device` session.
 
 A client resends an app message whose publish was cut off by a dropping connection (a fresh MLS ciphertext; receivers drop the duplicate by its payload `id`); it never resends a commit that way.
 
@@ -324,7 +324,7 @@ The server sees two posts to a random route and two SSK wrap uploads; nothing na
 
 ## 12. Retention (brief §4.8)
 
-Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: TTL indexes on route messages and blob records (+ a sweeper deleting blob files); lowering a value updates the TTL index (`collMod`) and the sweeper purges older blobs. Clients learn the values at login (`ok` frame, `GET /api/v1/instance` → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`) and purge local messages and cached files past them on start and every hour.
+Instance settings `messageRetentionDays` (default 30) and `attachmentRetentionDays` (default 30). Server: route messages and blob records carry `expireAt = createdAt + min(x, retention)` with a TTL index on it (+ a sweeper deleting expired blob records and files without a record); route heads keep a TTL on `updatedAt` with the message retention (`collMod`). Lowering a value moves every `expireAt` later than `createdAt + new retention` back to that (so older content goes at once) and the sweeper purges the blobs; raising one leaves stored content with the expiry it had (reason: the server cannot tell an `x` from the old retention, and keeping content longer than its sender expected is the worse error). Expired content is not served even before the TTL monitor (once a minute) removes it. Clients learn the values at login (`ok` frame, `GET /api/v1/instance` → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`) and purge local messages and cached files past them on start and every hour.
 
 ---
 

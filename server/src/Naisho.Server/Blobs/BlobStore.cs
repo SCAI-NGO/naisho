@@ -59,7 +59,7 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
 
     /// <summary>Creates a blob record, charging its size once. Error codes: <c>too-large</c>, <c>quota</c>,
     /// <c>instance-full</c>.</summary>
-    public async Task<(byte[]? BlobId, string? Error)> CreateAsync(byte[] owner, long size, int chunkSize, CancellationToken ct)
+    public async Task<(byte[]? BlobId, string? Error)> CreateAsync(byte[] owner, long size, int chunkSize, long? expireAfter, CancellationToken ct)
     {
         var s = settings.Current;
         if (size > s.MaxFileBytes) return (null, "too-large");
@@ -85,7 +85,8 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
                 Charged = charged,
                 ChunkSize = chunkSize,
                 ChunkCount = checked((int)((size + chunkSize - 1) / chunkSize)),
-                CreatedAt = time.GetUtcNow().UtcDateTime,
+                CreatedAt = now.UtcDateTime,
+                ExpireAt = InstanceSettings.ExpiryOf(now.UtcDateTime, expireAfter, TimeSpan.FromDays(s.AttachmentRetentionDays)),
             };
             await db.Blobs.InsertOneAsync(blob, cancellationToken: ct);
             // The file exists from here on; chunk writes only ever open it (audit L5).
@@ -145,12 +146,12 @@ public sealed class BlobStore(Db db, InstanceSettings settings, IOptions<NaishoO
         catch (UnauthorizedAccessException) { }
     }
 
-    /// <summary>The sweeper's pass (spec §12): blob records older than the attachment retention (the TTL monitor
-    /// may lag, and a lowered retention must purge at once), then files without a record.</summary>
+    /// <summary>The sweeper's pass (spec §12): expired blob records (the TTL monitor may lag; a lowered retention has
+    /// moved their expiry back already), then files without a record.</summary>
     public async Task SweepAsync(CancellationToken ct)
     {
-        var cutoff = time.GetUtcNow().UtcDateTime - TimeSpan.FromDays(settings.Current.AttachmentRetentionDays);
-        await db.Blobs.DeleteManyAsync(b => b.CreatedAt < cutoff, ct);
+        var now = time.GetUtcNow().UtcDateTime;
+        await db.Blobs.DeleteManyAsync(b => b.ExpireAt <= now, ct);
         if (!Directory.Exists(Root)) return;
         // A file written in the last minutes may belong to a record being created: leave it for the next pass.
         var graceCutoff = time.GetUtcNow().UtcDateTime - TimeSpan.FromMinutes(10);

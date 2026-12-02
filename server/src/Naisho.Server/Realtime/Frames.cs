@@ -20,6 +20,8 @@ public sealed class ClientFrame
     public byte[]? Route;
     public string? Kind;
     public byte[]? Body;
+    /// <summary><c>pub</c>: the optional <c>x</c>, seconds after which the server deletes the message.</summary>
+    public long? ExpireAfter;
 }
 
 public static class Frames
@@ -54,6 +56,7 @@ public static class Frames
                     case "r": frame.Route = ReadBin(ref reader, RouteLength, RouteLength); if (frame.Route is null) return null; break;
                     case "k": frame.Kind = ReadString(ref reader, 16); break;
                     case "b": frame.Body = ReadBin(ref reader, 1, int.MaxValue); if (frame.Body is null) return null; break;
+                    case "x": if (reader.NextMessagePackType != MessagePackType.Integer) return null; frame.ExpireAfter = reader.ReadInt64(); break;
                     default: return null;
                 }
             }

@@ -82,15 +82,17 @@ public sealed class Db
             [Asc<InviteDoc>("secretHash", unique: true), Asc<InviteDoc>("createdBy"), Ttl<InviteDoc>("expiresAt")], ct);
         await Registrations.Indexes.CreateManyAsync([Ttl<RegistrationDoc>("expiresAt")], ct);
         await Logins.Indexes.CreateManyAsync([Asc<LoginDoc>("accountId"), Ttl<LoginDoc>("expiresAt")], ct);
-        await Messages.Indexes.CreateOneAsync(new CreateIndexModel<MessageDoc>(
-            Builders<MessageDoc>.IndexKeys.Ascending(m => m.Route).Ascending(m => m.Seq), new CreateIndexOptions { Unique = true }), cancellationToken: ct);
+        await Messages.Indexes.CreateManyAsync([
+            new CreateIndexModel<MessageDoc>(Builders<MessageDoc>.IndexKeys.Ascending(m => m.Route).Ascending(m => m.Seq), new CreateIndexOptions { Unique = true }),
+            Ttl<MessageDoc>("expireAt"),
+        ], ct);
         await EnsureUniqueAsync(Pools, "owner", ct);
         await KeyPackages.Indexes.CreateManyAsync([
             new CreateIndexModel<KeyPackageDoc>(Builders<KeyPackageDoc>.IndexKeys
                 .Ascending(k => k.PoolId).Ascending(k => k.DeviceId).Ascending(k => k.LastResort).Ascending(k => k.CreatedAt)),
             Asc<KeyPackageDoc>("deviceId"),
         ], ct);
-        await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner")], ct);
+        await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner"), Ttl<BlobDoc>("expireAt")], ct);
         // Push registrations were once stored here; they live in memory only now (audit H3).
         await Main.DropCollectionAsync("push", ct);
         await OpaqueRecords.Indexes.CreateManyAsync([Asc<OpaqueRecordDoc>("accountId")], ct);

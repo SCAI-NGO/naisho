@@ -6,7 +6,7 @@ using Naisho.Server.Routes;
 
 namespace Naisho.Server.Api;
 
-public sealed record PostMessageRequest(string? K, string? B);
+public sealed record PostMessageRequest(string? K, string? B, long? X = null);
 public sealed record PostMessageResponse(long S);
 public sealed record RouteMessage(long S, string K, string B, long At);
 
@@ -35,11 +35,11 @@ public static class RouteEndpoints
     private static async Task<IResult> Post(string route, PostMessageRequest body, HttpContext http, RouteStore store, RateLimiter limiter, CancellationToken ct)
     {
         if (B64.Exact(route, Frames.RouteLength) is not { } r || !RouteStore.IsKind(body.K)) return Err.Bad();
-        if (body.B is null) return Err.Bad();
+        if (body.B is null || !Data.InstanceSettings.ValidExpireAfter(body.X)) return Err.Bad();
         if (body.B.Length * 3L / 4 > Frames.MaxBody) return Err.TooLarge();
         if (B64.Decode(body.B, 1, Frames.MaxBody) is not { } bytes) return Err.Bad();
         if (!limiter.Allow("publish", http.Session().Id, PublishLimitPerMinute, TimeSpan.FromMinutes(1))) return Err.RateLimited();
-        var (seq, error) = await store.PublishAsync(http.Session().AccountId, r, body.K!, bytes, ct);
+        var (seq, error) = await store.PublishAsync(http.Session().AccountId, r, body.K!, bytes, body.X, ct);
         return error switch
         {
             null => Results.Ok(new PostMessageResponse(seq)),
