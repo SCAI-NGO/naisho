@@ -11,7 +11,7 @@ import { createMockNaisho } from '../core/mock';
 import { memoryStore } from '../platform/secureStore';
 
 const INSTANCE = 'https://naisho.example.org';
-const INVITE = `naisho-invite:${INSTANCE}#K7Q2M-9XW4P-T3VBN-H8RZD`;
+const INVITE = `naisho-invite:${INSTANCE}#kFAgGBpHhirHMm2BuT7tDVtAVPxR847f9wLSu3YSHyE`;
 
 function renderApp({ path = '/', instance = false, delayMs = 0 }: { path?: string; instance?: boolean; delayMs?: number } = {}) {
   if (instance) localStorage.setItem('naisho.instance', INSTANCE);
