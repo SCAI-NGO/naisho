@@ -109,9 +109,9 @@ public static class AccountEndpoints
         return Results.Ok(wraps.Select(w => new DeviceWrap(B64.Encode(w.Id), B64.Encode(w.WrappedMk))));
     }
 
-    private static async Task<IResult> Jericho(HttpContext http, AccountWiper wiper, CancellationToken ct)
+    private static async Task<IResult> Jericho(HttpContext http, AccountWiper wiper)
     {
-        await wiper.WipeAsync(http.Session().AccountId, ct);
+        await wiper.WipeAsync(http.Session().AccountId);
         return Results.Ok(new JerichoResponse(true));
     }
 }

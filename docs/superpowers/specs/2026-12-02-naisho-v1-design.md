@@ -241,11 +241,12 @@ A `pending-device` session may use routes (HTTP and WebSocket: the link channel)
 
 Triggered by a slot-1 login (or "Destroy my account now" in settings, `POST /api/v1/account/jericho`).
 
-Server, in one transaction where MongoDB allows, then best effort:
+Server, in two steps that the client cannot interrupt (audit H1: the request's cancellation never reaches them):
 
-1. Delete the account's OPAQUE records (both slots), all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), its KeyPackage pools, its blobs (files and index) and quota, sessions, push registrations, devices, invites it created, and the account record. Nothing remains that names the account.
-2. Messages already in routes stay until their TTL (they are unreadable ciphertext, and routes are not linked to the account).
-3. Response `{ jericho: true }`. The client wipes: local DB, deviceSecret, device auth key, every cache; then shows the first-run screen.
+1. **Durable first step**, one small transaction: write a tombstone (`wipes`, the account id), delete both OPAQUE records, all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), sessions, open logins and the account record; close its sockets and drop its push registrations. Once this is written the account can never be opened again. The response goes out now.
+2. **Background second step**: its KeyPackage pools, its blobs (files and index) and quota, devices, invites it created, registrations; then the tombstone. It retries; a tombstone left by a crash is finished at the next start and every ten minutes. Afterwards nothing remains that names the account.
+3. Messages already in routes stay until their TTL (they are unreadable ciphertext, and routes are not linked to the account).
+4. Response `{ jericho: true, pad }` (§4.2). The client wipes: local DB, deviceSecret, device auth key, every cache; then shows the first-run screen.
 
 The account's other devices learn it at their next login attempt (generic failure → local data stays encrypted under an MK whose wraps no longer exist). Only "Destroy my account now" (a full session) posts a wipe signal on the account signal route first, which online own devices act on. A duress login does not: it has no session to post with, and an extra request would make it look different from a normal login.
 

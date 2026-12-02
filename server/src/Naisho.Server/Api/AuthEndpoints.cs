@@ -182,8 +182,11 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> LoginFinish(LoginFinishRequest body, HttpContext http, Db db, Sessions sessions,
-        AccountWiper wiper, TimeProvider time, CancellationToken ct)
+        AccountWiper wiper, TimeProvider time)
     {
+        // Not the request's token: once the login state is consumed, a client that hangs up must not be able to stop
+        // what follows halfway, least of all a Jericho (audit H1).
+        var ct = CancellationToken.None;
         if (!AddressAllowed(http, "login", 30, TimeSpan.FromMinutes(5))) return Err.RateLimited();
         if (B64.Exact(body.LoginId, IdLength) is not { } loginId) return Err.Bad();
         if (body.Slot is not (0 or 1) || B64.OpaqueMessage(body.FinishLoginRequest) is not { } finish) return Err.Bad();
@@ -205,7 +208,7 @@ public static class AuthEndpoints
 
         if (body.Slot == 1)
         {
-            await wiper.WipeAsync(accountId, ct);
+            await wiper.WipeAsync(accountId);
             return Results.Ok(new JerichoResponse(true));
         }
         if (account.Disabled) return Err.Unauthorised();

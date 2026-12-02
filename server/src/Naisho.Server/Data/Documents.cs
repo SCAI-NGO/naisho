@@ -137,6 +137,14 @@ public sealed class PushDoc
     public DateTime ExpiresAt { get; set; }
 }
 
+/// <summary>An account whose wipe has begun (its keys are gone) but whose remaining records are not yet deleted
+/// (Accounts/AccountWiper.cs). Deleted when the wipe is done.</summary>
+public sealed class WipeDoc
+{
+    [BsonId] public byte[] Id { get; set; } = [];
+    public DateTime CreatedAt { get; set; }
+}
+
 public sealed class SettingsDoc
 {
     public const string InstanceId = "instance";

@@ -69,6 +69,7 @@ builder.Services.AddSingleton<RouteStore>();
 builder.Services.AddSingleton<BlobStore>();
 builder.Services.AddSingleton<AccountWiper>();
 builder.Services.AddHostedService<BlobSweeper>();
+builder.Services.AddHostedService<WipeResumer>();
 
 var app = builder.Build();
 

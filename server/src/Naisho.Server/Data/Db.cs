@@ -32,6 +32,7 @@ public sealed class Db
         Blobs = Main.GetCollection<BlobDoc>("blobs");
         Push = Main.GetCollection<PushDoc>("push");
         Settings = Main.GetCollection<SettingsDoc>("settings");
+        Wipes = Main.GetCollection<WipeDoc>("wipes");
         ServerKeys = Keys.GetCollection<ServerKeysDoc>("server");
         OpaqueRecords = Keys.GetCollection<OpaqueRecordDoc>("opaqueRecords");
         Wraps = Keys.GetCollection<WrapDoc>("wraps");
@@ -55,6 +56,7 @@ public sealed class Db
     public IMongoCollection<BlobDoc> Blobs { get; }
     public IMongoCollection<PushDoc> Push { get; }
     public IMongoCollection<SettingsDoc> Settings { get; }
+    public IMongoCollection<WipeDoc> Wipes { get; }
     public IMongoCollection<ServerKeysDoc> ServerKeys { get; }
     public IMongoCollection<OpaqueRecordDoc> OpaqueRecords { get; }
     public IMongoCollection<WrapDoc> Wraps { get; }

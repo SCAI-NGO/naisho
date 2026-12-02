@@ -108,7 +108,7 @@ public static class AdminEndpoints
         if (B64.Exact(accountId, AuthEndpoints.IdLength) is not { } id) return Err.NotFound();
         if (id.AsSpan().SequenceEqual(http.Session().AccountId)) return Err.Bad("cannot-delete-self");
         if (!await db.Accounts.Find(a => a.Id == id).AnyAsync(ct)) return Err.NotFound();
-        await wiper.WipeAsync(id, ct);
+        await wiper.WipeAsync(id);
         return Results.NoContent();
     }
 
