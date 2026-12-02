@@ -3,14 +3,13 @@ using System.Collections.Concurrent;
 using Microsoft.Extensions.Options;
 using MongoDB.Driver;
 using Naisho.Server.Data;
-using Naisho.Server.Push;
 using Naisho.Server.Realtime;
 
 namespace Naisho.Server.Routes;
 
 /// <summary>Mailboxes (spec §5): a route id is the capability to read and post. The database links no route to an
 /// account.</summary>
-public sealed class RouteStore(Db db, Hub hub, PushService push, InstanceSettings settings, TimeProvider time, IOptions<NaishoOptions> options)
+public sealed class RouteStore(Db db, Hub hub, InstanceSettings settings, TimeProvider time, IOptions<NaishoOptions> options)
 {
     // Message bytes per account and UTC day (audit M5), in memory only: (day number, bytes).
     private readonly ConcurrentDictionary<string, (long Day, long Bytes)> posted = new();
@@ -32,7 +31,8 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, InstanceSetting
     // route so the memory stays fixed and nothing here names a route.
     private readonly SemaphoreSlim[] stripes = [.. Enumerable.Range(0, 256).Select(_ => new SemaphoreSlim(1, 1))];
 
-    /// <summary>Stores a message posted by <paramref name="accountId"/> and hands it to subscribers and push. Returns
+    /// <summary>Stores a message posted by <paramref name="accountId"/> and hands it to subscribers (push is the
+    /// sender's to ask for, by wake token: additions spec A.4). Returns
     /// its sequence number, or an error code (<c>epoch-closed</c>, <c>bad-request</c>, <c>too-large</c>,
     /// <c>rate-limited</c>). <paramref name="expireAfter"/> is the sender's <c>x</c> (additions spec C): seconds after
     /// which the server deletes the message, at least 60, capped by the message retention.</summary>
@@ -101,7 +101,6 @@ public sealed class RouteStore(Db db, Hub hub, PushService push, InstanceSetting
             return true;
         }, CancellationToken.None);
         hub.Deliver(message);
-        push.Wake(route);
         return (message.Seq, null);
     }
 

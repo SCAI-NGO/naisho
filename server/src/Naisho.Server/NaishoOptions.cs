@@ -24,6 +24,8 @@ public sealed class NaishoOptions
 
     public KeysOptions Keys { get; set; } = new();
 
+    public PushOptions Push { get; set; } = new();
+
     public string EffectivePublicUrl => string.IsNullOrWhiteSpace(PublicUrl) ? "http://localhost:8080" : PublicUrl.TrimEnd('/');
 }
 
@@ -65,6 +67,13 @@ public sealed class KeysOptions
 
     /// <summary>A file holding the KEK in base64 (a Docker secret).</summary>
     public string? KekFile { get; set; }
+}
+
+public sealed class PushOptions
+{
+    /// <summary>The VAPID <c>sub</c> (RFC 8292): a <c>mailto:</c> or <c>https:</c> contact for the push services.
+    /// Unset, the public URL.</summary>
+    public string? Subject { get; set; }
 }
 
 public sealed class ProxyOptions

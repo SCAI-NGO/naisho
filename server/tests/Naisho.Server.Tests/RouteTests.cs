@@ -9,7 +9,7 @@ using Naisho.Server.Tests.Support;
 
 namespace Naisho.Server.Tests;
 
-/// <summary>Routes, the WebSocket and push (spec §5).</summary>
+/// <summary>Routes, the WebSocket and the push address guard (spec §5).</summary>
 public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFactory>
 {
     private readonly TestApi api = new(factory);
@@ -334,56 +334,6 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
         Assert.Equal(wrapId, (byte[])revoked["w"]!);
     }
 
-    [Fact]
-    public async Task Push_wakes_a_device_at_most_once_a_minute_without_a_payload()
-    {
-        var user = await UserAsync();
-        using var client = api.Client(user.Session);
-        var route = TestApi.Random(32);
-        var endpoint = "https://push.example.org/wake/" + Guid.NewGuid().ToString("N");
-        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync("/api/v1/devices/self/push",
-            TestApi.Body(new { endpoint, routes = new[] { TestApi.B64(route) } }))).StatusCode);
-        var push = factory.Get<PushService>();
-        await push.WakeAsync(route);
-        await push.WakeAsync(route);
-        await push.WakeAsync(TestApi.Random(32));
-        Assert.Single(factory.Push.Sent, u => u.ToString() == endpoint);
-        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync("/api/v1/devices/self/push")).StatusCode);
-        await push.WakeAsync(TestApi.Random(32));
-    }
-
-    /// <summary>Audit H3: a push registration links a device (and so an account) to its routes, so it must never be
-    /// written to either database; it lives in the server's memory and goes with the device or the account.</summary>
-    [Fact]
-    public async Task Push_registrations_are_never_stored()
-    {
-        var user = await UserAsync();
-        using var client = api.Client(user.Session);
-        var route = TestApi.Random(32);
-        var endpoint = "https://push.example.org/wake/" + Guid.NewGuid().ToString("N");
-        var push = factory.Get<PushService>();
-        var before = push.Count;
-        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync("/api/v1/devices/self/push",
-            TestApi.Body(new { endpoint, routes = new[] { TestApi.B64(route) } }))).StatusCode);
-        Assert.Equal(before + 1, push.Count);
-        var endpointBytes = System.Text.Encoding.UTF8.GetBytes(endpoint);
-        foreach (var (db, name) in await factory.Db.AllCollectionsAsync(CancellationToken.None))
-        {
-            foreach (var doc in await db.GetCollection<MongoDB.Bson.BsonDocument>(name).Find(FilterDefinition<MongoDB.Bson.BsonDocument>.Empty).ToListAsync())
-            {
-                var bytes = doc.ToBson();
-                Assert.True(bytes.AsSpan().IndexOf(endpointBytes) < 0, $"endpoint stored in {name}");
-                Assert.True(bytes.AsSpan().IndexOf(route) < 0, $"route stored in {name}");
-            }
-        }
-        Assert.DoesNotContain("push", await (await factory.Db.Main.ListCollectionNamesAsync()).ToListAsync());
-
-        // Jericho drops it with the account.
-        using (var reauthed = await api.ReauthClientAsync(user))
-            Assert.Equal(HttpStatusCode.OK, (await reauthed.PostAsync("/api/v1/account/jericho", null)).StatusCode);
-        Assert.Equal(before, push.Count);
-    }
-
     [Theory]
     [InlineData("8.8.8.8", true)]
     [InlineData("2606:4700::1111", true)]
@@ -419,6 +369,8 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
     [InlineData("http://push.example.org/x", false)]
     [InlineData("https://[::127.0.0.1]/x", false)]
     [InlineData("https://[2002:a00:1::1]/x", false)]
+    [InlineData("https://push.example.org/x#frag", false)]
+    [InlineData("https://user@push.example.org/x", false)]
     public void Push_endpoints_are_https_on_port_443_to_public_hosts(string endpoint, bool valid) =>
         Assert.Equal(valid, PushService.ValidEndpoint(endpoint) is not null);
 }

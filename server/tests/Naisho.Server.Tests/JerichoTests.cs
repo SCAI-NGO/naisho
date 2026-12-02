@@ -54,8 +54,8 @@ public sealed class JerichoTests
         var blobPath = factory.Get<Blobs.BlobStore>().PathOf(Server.B64.Exact(blobId, 32)!);
         Assert.True(File.Exists(blobPath));
 
-        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync("/api/v1/devices/self/push",
-            TestApi.Body(new { endpoint = "https://push.example.org/wake/abc", routes = new[] { TestApi.B64(TestApi.Random(32)) } }))).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync($"/api/v1/push/{TestApi.B64(TestApi.Random(32))}",
+            TestApi.Body(new { kind = "webpush", endpoint = "https://push.example.org/wake/abc" }))).StatusCode);
 
         Assert.Equal(HttpStatusCode.OK, (await client.PostAsync($"/api/v1/routes/{TestApi.B64(TestApi.Random(32))}",
             TestApi.Body(new { k = "signal", b = TestApi.B64(TestApi.Random(64)) }))).StatusCode);

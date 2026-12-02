@@ -6,7 +6,7 @@ using Naisho.Server.Data;
 namespace Naisho.Server.Auth;
 
 /// <summary>The key-encryption key that seals the server's secrets in <c>naisho-keys</c> (audit M8): a copy of the
-/// database alone no longer yields the OPAQUE server setup, the login-name salt or the HMAC key. It comes from
+/// database alone no longer yields the OPAQUE server setup, the login-name salt, the HMAC key or the VAPID key. It comes from
 /// <c>Naisho__Keys__Kek</c> (base64, 32 bytes) or the file <c>Naisho__Keys__KekFile</c> names (a Docker secret);
 /// failing both, from <c>{DataPath}/kek</c>, created on first start with mode 0600.</summary>
 public static class Kek
@@ -51,12 +51,14 @@ public static class Kek
     /// <summary>nonce ‖ AES-256-GCM(secrets as BSON) ‖ tag.</summary>
     public static byte[] Seal(byte[] kek, ServerKeysDoc keys)
     {
-        var plain = new BsonDocument
+        var plainDoc = new BsonDocument
         {
             { "opaqueSetup", new BsonBinaryData(keys.OpaqueSetup) },
             { "loginSalt", new BsonBinaryData(keys.LoginSalt) },
             { "hmacKey", new BsonBinaryData(keys.HmacKey) },
-        }.ToBson();
+        };
+        if (keys.VapidKey.Length > 0) plainDoc.Add("vapidKey", new BsonBinaryData(keys.VapidKey));
+        var plain = plainDoc.ToBson();
         var sealedBytes = new byte[NonceSize + plain.Length + TagSize];
         var nonce = sealedBytes.AsSpan(0, NonceSize);
         RandomNumberGenerator.Fill(nonce);
@@ -89,6 +91,7 @@ public static class Kek
                 OpaqueSetup = doc["opaqueSetup"].AsByteArray,
                 LoginSalt = doc["loginSalt"].AsByteArray,
                 HmacKey = doc["hmacKey"].AsByteArray,
+                VapidKey = doc.TryGetValue("vapidKey", out var vapid) ? vapid.AsByteArray : [],
             };
         }
         finally { CryptographicOperations.ZeroMemory(plain); }

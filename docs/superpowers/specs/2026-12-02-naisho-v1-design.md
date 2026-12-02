@@ -196,9 +196,7 @@ The WebSocket must stay able to carry a second, high-frequency binary stream typ
 
 ### 5.2 Push (C6)
 
-`PUT /api/v1/devices/self/push` `{ endpoint, routes: [r] }` registers a UnifiedPush endpoint (https on port 443 only, `400 invalid-endpoint` otherwise) and the routes to wake for (TTL = message retention). On a new message on such a route the server POSTs an empty body to the endpoint (at most once per minute per device). `DELETE` removes it.
-
-Registrations are held **in the server's memory only**, never in a database (audit H3: a stored registration links a device, and so an account, to its routes, which C5 rules out; a route tag under a key from the keys database only moved the link next door). A server restart forgets them: the client registers again after every (re)connect and whenever its route list changes. Device removal and Jericho drop them at once.
+Superseded by the additions spec (`2026-12-02-naisho-v1-additions-design.md`) **A.4: content-free wake tokens**. A device registers its Web Push or UnifiedPush endpoint under a secret push key (`PUT /api/v1/push/{pushKey}`), shares only the derived wake token with its groups inside MLS, and a sender's client asks the server to wake the other devices by token (`POST /api/v1/push/wake`). The stored registration names no account, device, session or route (C5), so it may live in the database (and survive restarts); the server sees which session wakes which tokens only at request time, in memory. The route-based `PUT /api/v1/devices/self/push`, which kept route lists in the server's memory (audit H3), is removed.
 
 ---
 
@@ -252,7 +250,7 @@ A `pending-device` session may use routes (HTTP and WebSocket: the link channel)
 6. A calls `POST /api/v1/devices/{pendingDeviceId}/approve` (with a re-authentication token, §4.5); the server activates the device and upgrades B's session to full scope.
 7. B uploads KeyPackages; A adds B to the self group and to every group of the account.
 
-`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, push registration. Own devices then remove its leaves from all groups.
+`DELETE /api/v1/devices/{deviceId}` (full session and a re-authentication token, §4.5) removes a device: wrap, sessions, KeyPackages. Its push registration is not linked to it (additions A.4): it stops being woken when the groups remove the device and expires after 30 days; a device that can still run deletes its own. Own devices then remove its leaves from all groups.
 
 ---
 
@@ -262,7 +260,7 @@ Triggered by a slot-1 login, also during a re-authentication (or "Destroy my acc
 
 Server, in two steps that the client cannot interrupt (audit H1: the request's cancellation never reaches them):
 
-1. **Durable first step**, one small transaction: write a tombstone (`wipes`, the account id), delete both OPAQUE records, all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), sessions, open logins and the account record; close its sockets and drop its push registrations. Once this is written the account can never be opened again. The response goes out now.
+1. **Durable first step**, one small transaction: write a tombstone (`wipes`, the account id), delete both OPAQUE records, all device MK wraps, all SSK wraps it owns (each deletion emits `revoked` to watchers), sessions, open logins and the account record; close its sockets (push registrations name no account, additions A.4; the device that survives deletes its own, the rest expire). Once this is written the account can never be opened again. The response goes out now.
 2. **Background second step**: its KeyPackage pools, its blobs (files and index) and quota, devices, invites it created, registrations; then the tombstone. It retries; a tombstone left by a crash is finished at the next start and every ten minutes. Afterwards nothing remains that names the account.
 3. Messages already in routes stay until their TTL (they are unreadable ciphertext, and routes are not linked to the account).
 4. Response `{ jericho: true, pad }` (§4.2). The client wipes: local DB, deviceSecret, device auth key, every cache; then shows the first-run screen.
@@ -345,7 +343,7 @@ First start with no admin: the server generates a setup token and prints it to t
 
 - ASP.NET Core minimal API, .NET 10, Kestrel behind Traefik/Caddy. JSON bodies with base64url for binary; strict size limits per endpoint; unknown fields rejected.
 - MongoDB deployment (audit M6, L7): a single-node replica set with the oplog at its minimum (990 MB), so deleted records leave the oplog sooner; deleted documents' space in the data files is not scrubbed, which is why the server's disk must be encrypted (docs/self-hosting.md). With a password, the server signs in as `naisho` with `readWrite` and `dbAdmin` on its two databases only (`dbAdmin` for TTL changes by `collMod`); a separate `root` user serves the health check alone. Images are pinned by digest.
-- MongoDB: database `naisho` (accounts, devices, sessions, invites, registrations, logins, routes, pools, blobs, settings, wipes, counters; push registrations are in memory only) and `naisho-keys` (opaque records, OPAQUE server setup, device wraps, SSK wraps). Backups exclude `naisho-keys` (docs/self-hosting.md). The server's own secrets there (OPAQUE server setup, login-name salt, HMAC key) are stored sealed with AES-256-GCM under a key-encryption key that is not in the database (audit M8): `Naisho__Keys__KekFile` (a Docker secret, preferred) or `Naisho__Keys__Kek` (base64, 32 bytes), else `{DataPath}/kek`, made on first start with mode 0600. A copy of `naisho-keys` alone then cannot compute login-name hashes or run OPAQUE as the server; a wrong KEK stops the start. Secrets stored in the clear by an older version are sealed at the next start.
+- MongoDB: database `naisho` (accounts, devices, sessions, invites, registrations, logins, routes, pools, blobs, settings, wipes, counters, pushRegistrations: endpoints under a hash of a wake token, no owner, additions A.4) and `naisho-keys` (opaque records, OPAQUE server setup, device wraps, SSK wraps). Backups exclude `naisho-keys` (docs/self-hosting.md). The server's own secrets there (OPAQUE server setup, login-name salt, HMAC key, VAPID key) are stored sealed with AES-256-GCM under a key-encryption key that is not in the database (audit M8): `Naisho__Keys__KekFile` (a Docker secret, preferred) or `Naisho__Keys__Kek` (base64, 32 bytes), else `{DataPath}/kek`, made on first start with mode 0600. A copy of `naisho-keys` alone then cannot compute login-name hashes or run OPAQUE as the server; a wrong KEK stops the start. Secrets stored in the clear by an older version are sealed at the next start.
 - Blob files on disk under `/data/blobs/{aa}/{blobId}`.
 - No request logging, no IP logging; ASP.NET logging at Warning, never logs bodies, routes or ids. Rate limits in memory.
 - Security headers on every response; CORS allows only the app's origins (`capacitor://localhost`, `https://localhost`, `http://localhost` for the Android WebView; more through `Naisho__Cors__Origins__0…`, e.g. a dev server). The WebSocket refuses other browser origins too.

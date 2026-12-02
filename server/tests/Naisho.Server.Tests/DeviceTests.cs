@@ -140,21 +140,6 @@ public sealed class DeviceTests(NaishoFactory factory) : IClassFixture<NaishoFac
         Assert.Equal(5, devices.Count(d => (string)d!["state"]! == "pending"));
     }
 
-    [Theory]
-    [InlineData("http://push.example.org/x")]
-    [InlineData("https://127.0.0.1/x")]
-    [InlineData("https://10.1.2.3/x")]
-    [InlineData("https://[::1]/x")]
-    [InlineData("https://user:pw@push.example.org/x")]
-    [InlineData("not a url")]
-    public async Task A_push_endpoint_must_be_public_https(string endpoint)
-    {
-        var (_, user) = await api.AdminAndUserAsync();
-        using var client = api.Client(user.Session);
-        var response = await client.PutAsync("/api/v1/devices/self/push", TestApi.Body(new { endpoint, routes = Array.Empty<string>() }));
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-    }
-
     [Fact]
     public async Task The_device_list_names_no_one_else()
     {

@@ -70,8 +70,10 @@ builder.Services.AddSingleton<CorsPolicy>();
 builder.Services.AddSingleton<SetupToken>();
 builder.Services.AddSingleton<Hub>();
 builder.Services.AddSingleton<SocketLimits>();
+builder.Services.AddSingleton<Vapid>();
 builder.Services.AddSingleton<IPushSender, HttpPushSender>();
 builder.Services.AddSingleton<PushService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PushService>());
 builder.Services.AddSingleton<RouteStore>();
 builder.Services.AddSingleton<BlobStore>();
 builder.Services.AddSingleton<AccountWiper>();
@@ -115,6 +117,7 @@ RouteEndpoints.Map(api);
 PoolEndpoints.Map(api);
 SskEndpoints.Map(api);
 BlobEndpoints.Map(api);
+PushEndpoints.Map(api);
 AdminEndpoints.Map(api);
 WebSocketEndpoint.Map(api);
 

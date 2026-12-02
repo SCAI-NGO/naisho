@@ -128,12 +128,14 @@ services:
       # Origins of the PWA allowed to call the API (comma-separated): the official one on GitHub Pages by default;
       # add your own PWA host name if you serve the PWA yourself (docs/self-hosting.md), or set it empty for none.
       Naisho__Cors__PwaOrigins: ${NAISHO_PWA_ORIGINS:-https://scai-ngo.github.io}
+      # The contact push services see in Web Push requests (mailto: or https:); unset, the public URL.
+      Naisho__Push__Subject: ${NAISHO_PUSH_SUBJECT:-}
       # Logging: warnings and errors only, never request bodies, identifiers or addresses.
       Logging__LogLevel__Default: Warning
       TZ: UTC
     networks:
       - db
-      # The way out, for UnifiedPush wake-ups to the push servers the phones registered.
+      # The way out, for Web Push and UnifiedPush wake-ups to the push services the devices registered.
       - default
     volumes:
       # Encrypted attachment blobs (ciphertext only).

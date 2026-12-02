@@ -20,8 +20,8 @@ public sealed class RateLimiter(TimeProvider time)
     }
 
     /// <summary>Counts one attempt against <paramref name="bucket"/>; false once more than <paramref name="limit"/>
-    /// attempts fell into the current window.</summary>
-    public bool Allow(string bucket, ReadOnlySpan<byte> subject, int limit, TimeSpan window)
+    /// attempts fell into the current window. One call may count as <paramref name="cost"/> attempts.</summary>
+    public bool Allow(string bucket, ReadOnlySpan<byte> subject, int limit, TimeSpan window, int cost = 1)
     {
         var id = bucket + ":" + Convert.ToHexString(Hashing.Hmac(key, bucket, subject).AsSpan(0, 16));
         var now = time.GetUtcNow().ToUnixTimeMilliseconds();
@@ -34,7 +34,7 @@ public sealed class RateLimiter(TimeProvider time)
                 w.Start = now;
                 w.Count = 0;
             }
-            w.Count++;
+            w.Count += cost;
             return w.Count <= limit;
         }
     }
