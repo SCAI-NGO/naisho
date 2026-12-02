@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { Contact } from '@naisho/crypto/facade';
 import { useNaisho } from '../core/app';
 import { useLive } from '../core/useLive';
+import { contactLabels } from '../core/text';
 import { ConfirmDialog } from '../components/Dialog';
 import { SafetyCode } from '../components/Codes';
 import { EmptyState } from '../components/Ornaments';
@@ -17,6 +18,8 @@ export function Contacts() {
   const [open, setOpen] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<Contact | null>(null);
   const [busy, setBusy] = useState(false);
+  const labels = useMemo(() => contactLabels(contacts ?? []), [contacts]);
+  const label = (c: Contact) => labels.get(c.id) ?? '?';
   const trusted = contacts?.filter((c) => c.state !== 'revoked') ?? [];
   const revoked = contacts?.filter((c) => c.state === 'revoked') ?? [];
 
@@ -32,9 +35,9 @@ export function Contacts() {
         {trusted.map((c) => (
           <li key={c.id} className="px-4 py-3">
             <button type="button" className="flex w-full items-center gap-3 text-left" onClick={() => setOpen(open === c.id ? null : c.id)} aria-expanded={open === c.id}>
-              <span className="grid h-10 w-10 place-items-center rounded-full border border-sinew bg-oil-2 font-display text-bone-dim">{c.displayName.slice(0, 1).toUpperCase()}</span>
+              <span className="grid h-10 w-10 place-items-center rounded-full border border-sinew bg-oil-2 font-display text-bone-dim">{label(c).slice(0, 1).toUpperCase()}</span>
               <span className="flex-1">
-                <span className="block text-bone">{c.displayName}</span>
+                <span className="block text-bone">{label(c)}</span>
                 <span className="text-xs text-bone-faint">{c.state === 'pending' ? 'Waiting for confirmation' : `Trusted since ${new Date(c.trustedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}`}</span>
               </span>
             </button>
@@ -62,14 +65,14 @@ export function Contacts() {
           <p className="mb-2 text-xs uppercase tracking-[0.16em] text-bone-faint">No longer trusted</p>
           <ul className="flex flex-col gap-1 text-sm text-bone-faint">
             {revoked.map((c) => (
-              <li key={c.id}>{c.displayName}</li>
+              <li key={c.id}>{label(c)}</li>
             ))}
           </ul>
         </div>
       )}
       {revoking && (
         <ConfirmDialog
-          title={`Revoke trust in ${revoking.displayName}?`}
+          title={`Revoke trust in ${label(revoking)}?`}
           confirmLabel="Revoke trust"
           tone="danger"
           busy={busy}
@@ -102,6 +105,7 @@ export function NewGroup() {
   const [name, setName] = useState('');
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const labels = useMemo(() => contactLabels(contacts ?? []), [contacts]);
   const trusted = contacts?.filter((c) => c.state === 'trusted') ?? [];
   const max = (instance?.limits.maxGroupMembers ?? 64) - 1;
 
@@ -133,7 +137,7 @@ export function NewGroup() {
           {trusted.map((c) => (
             <label key={c.id} className="flex min-h-11 items-center gap-3 rounded-md px-2 hover:bg-oil-2">
               <input type="checkbox" className="h-5 w-5 accent-verdigris" checked={picked.has(c.id)} onChange={() => toggle(c.id)} />
-              <span className="text-bone">{c.displayName}</span>
+              <span className="text-bone">{labels.get(c.id)}</span>
             </label>
           ))}
         </fieldset>

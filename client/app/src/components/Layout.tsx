@@ -3,6 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { NavLink, Outlet } from 'react-router';
 import { useNaisho } from '../core/app';
+import { contactLabels } from '../core/text';
 
 type Toast = { id: number; text: string; tone: 'normal' | 'alert' };
 const ToastContext = createContext<(text: string, tone?: Toast['tone']) => void>(() => undefined);
@@ -25,7 +26,7 @@ export function ToastHost({ children }: { children: ReactNode }) {
       naisho.on((e) => {
         if (e.type === 'group-add-result') {
           if (e.ok) {
-            void naisho.contacts().then((cs) => show(`${cs.find((c) => c.id === e.contactId)?.displayName ?? 'They'} joined the group.`));
+            void naisho.contacts().then((cs) => show(`${contactLabels(cs).get(e.contactId) ?? 'They'} joined the group.`));
           } else show(NOT_EVERYONE_TRUSTS);
         }
       }),

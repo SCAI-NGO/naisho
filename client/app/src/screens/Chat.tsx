@@ -5,6 +5,7 @@ import { useNavigate, useParams } from 'react-router';
 import type { ChatMessage, ChatSummary, Contact } from '@naisho/crypto/facade';
 import { useNaisho } from '../core/app';
 import { useLive } from '../core/useLive';
+import { cleanName, contactLabels } from '../core/text';
 import { ConfirmDialog, Dialog } from '../components/Dialog';
 import { useToast } from '../components/Layout';
 import { EmptyState } from '../components/Ornaments';
@@ -58,7 +59,7 @@ export function Chat() {
     bottom.current?.scrollIntoView?.({ block: 'end' });
   }, [messages?.length]);
 
-  const names = useMemo(() => new Map((contacts ?? []).map((c) => [c.id, c.displayName])), [contacts]);
+  const names = useMemo(() => contactLabels(contacts ?? []), [contacts]);
 
   if (chats && !chat) {
     return (
@@ -72,7 +73,7 @@ export function Chat() {
   return (
     <div className="flex h-dvh flex-col">
       <TopBar
-        title={chat?.title ?? ''}
+        title={chat ? cleanName(chat.title) : ''}
         back="/"
         right={
           chat?.kind === 'group' && (
@@ -384,6 +385,7 @@ function IconButton({ label, d, onClick, disabled, primary }: { label: string; d
 }
 
 function AddMember({ chat, contacts, onClose, onAdd }: { chat: ChatSummary; contacts: Contact[]; onClose: () => void; onAdd: (id: string) => void }) {
+  const labels = contactLabels(contacts);
   const candidates = contacts.filter((c) => c.state === 'trusted' && !chat.memberIds.includes(c.id));
   return (
     <Dialog title="Add someone" onClose={onClose}>
@@ -393,7 +395,7 @@ function AddMember({ chat, contacts, onClose, onAdd }: { chat: ChatSummary; cont
         {candidates.map((c) => (
           <li key={c.id}>
             <button type="button" className="w-full rounded-md px-3 py-2.5 text-left text-bone hover:bg-oil-3" onClick={() => onAdd(c.id)}>
-              {c.displayName}
+              {labels.get(c.id)}
             </button>
           </li>
         ))}

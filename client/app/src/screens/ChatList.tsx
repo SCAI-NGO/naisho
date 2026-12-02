@@ -2,6 +2,7 @@
 
 import { Link } from 'react-router';
 import { useLive } from '../core/useLive';
+import { cleanName } from '../core/text';
 import { EmptyState, Rivet } from '../components/Ornaments';
 import { formatTime, TopBar } from '../components/ui';
 
@@ -27,11 +28,11 @@ export function ChatList() {
           <li key={c.id}>
             <Link to={`/chat/${encodeURIComponent(c.id)}`} className="flex items-center gap-3 px-4 py-3.5 hover:bg-oil-2">
               <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full border border-sinew bg-oil-2 font-display text-bone-dim">
-                {c.kind === 'group' ? <GroupGlyph /> : c.title.slice(0, 1).toUpperCase()}
+                {c.kind === 'group' ? <GroupGlyph /> : cleanName(c.title).slice(0, 1).toUpperCase()}
               </span>
               <span className="min-w-0 flex-1">
                 <span className="flex items-baseline gap-2">
-                  <span className="truncate font-medium text-bone">{c.title}</span>
+                  <span className="truncate font-medium text-bone">{cleanName(c.title)}</span>
                   {c.compromised && <span className="shrink-0 rounded-sm bg-signal/15 px-1.5 text-[0.7rem] uppercase tracking-wider text-signal">warning</span>}
                   <span className="ml-auto shrink-0 text-xs text-bone-faint">{c.lastMessage ? formatTime(c.lastMessage.at) : ''}</span>
                 </span>

@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import type { Contact, TrustExchange } from '@naisho/crypto/facade';
 import { useNaisho } from '../core/app';
+import { cleanName } from '../core/text';
 import { CodeInput, CodeShare, SafetyCode } from '../components/Codes';
 import { Button, ErrorLine, Field, Section, Spinner, TopBar } from '../components/ui';
 
@@ -101,7 +102,7 @@ export function Trust() {
         {stage.kind === 'done' && (
           <Section title="Trusted">
             <p className="text-bone">
-              You and <strong>{stage.contact.displayName}</strong> now trust each other.
+              You and <strong>{cleanName(stage.contact.displayName)}</strong> now trust each other.
             </p>
             <div className="mt-4 flex flex-col gap-3">
               <Button onClick={async () => navigate(`/chat/${encodeURIComponent(await naisho.openDirectChat(stage.contact.id))}`)}>Start a chat</Button>
