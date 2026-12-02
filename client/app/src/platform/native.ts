@@ -3,9 +3,30 @@
 // Everything that differs between the Android app and the browser dev build. Kept small on purpose.
 
 import { App } from '@capacitor/app';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 
 export const isNative = (): boolean => Capacitor.isNativePlatform();
+
+/** Our own small native plugin (android/…/NaishoNativePlugin.java). */
+interface NaishoNativePlugin {
+  wipeWebData(): Promise<void>;
+}
+const NaishoNative = registerPlugin<NaishoNativePlugin>('NaishoNative');
+
+// ---------------------------------------------------------------------------------------------------------------
+// Forgetting: after Jericho the device must look like a fresh install. The core has already destroyed its database
+// and the secure store; this removes what the WebView keeps on its own (web storage, cache, cookies, the network
+// service's list of hosts and their HSTS state).
+
+export async function wipeWebViewData(): Promise<void> {
+  try {
+    localStorage.clear();
+    sessionStorage.clear();
+  } catch {
+    // Storage unavailable: nothing to forget.
+  }
+  if (isNative()) await NaishoNative.wipeWebData();
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Opening decrypted files with another app. The plaintext copy goes to the cache directory and is deleted as soon

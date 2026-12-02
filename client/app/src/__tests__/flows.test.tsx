@@ -14,12 +14,19 @@ const INSTANCE = 'https://naisho.example.org';
 const INVITE = `naisho-invite:${INSTANCE}#kFAgGBpHhirHMm2BuT7tDVtAVPxR847f9wLSu3YSHyE`;
 
 function renderApp({ path = '/', instance = false, delayMs = 0 }: { path?: string; instance?: boolean; delayMs?: number } = {}) {
-  if (instance) localStorage.setItem('naisho.instance', INSTANCE);
-  return render(
-    <AppProvider connect={async (o) => createMockNaisho(o, { delayMs })} secureStore={async () => memoryStore()}>
+  // Like the core, the mock remembers the instance and login name only in the secure store.
+  const store = memoryStore();
+  if (instance) void store.set('login', new TextEncoder().encode(JSON.stringify({ instanceUrl: INSTANCE, loginName: '' })));
+  const utils = render(
+    <AppProvider connect={async (o) => createMockNaisho(o, { delayMs })} secureStore={async () => store}>
       <App initialPath={path} />
     </AppProvider>,
   );
+  const remembered = async () => {
+    const v = await store.get('login');
+    return v ? (JSON.parse(new TextDecoder().decode(v)) as { instanceUrl: string }).instanceUrl : null;
+  };
+  return { ...utils, store, remembered };
 }
 
 const type = (label: string | RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
@@ -40,7 +47,7 @@ async function readyAs(loginName = 'mara', path = '/') {
 
 describe('first run', () => {
   it('joins with a pasted invite code and creates the account', async () => {
-    renderApp();
+    const { remembered } = renderApp();
     fireEvent.click(await screen.findByRole('button', { name: 'Join with an invite code' }));
     expect(screen.getByText(/Use the setup code from the server log/)).toBeInTheDocument();
     type('Code', INVITE);
@@ -55,7 +62,8 @@ describe('first run', () => {
     click('Create account');
 
     expect(await screen.findByRole('heading', { name: 'Chats' })).toBeInTheDocument();
-    expect(localStorage.getItem('naisho.instance')).toBe(INSTANCE);
+    expect(await remembered()).toBe(INSTANCE);
+    expect(localStorage.length).toBe(0); // nothing in plain web storage
   });
 
   it('refuses codes of the wrong kind and short passwords', async () => {
@@ -95,11 +103,11 @@ describe('login outcomes', () => {
     const freshHtml = fresh.container.innerHTML;
     fresh.unmount();
 
-    const { container } = renderApp({ instance: true });
+    const { container, remembered } = renderApp({ instance: true });
     await loginAs('mara', 'jericho');
     await screen.findByRole('button', { name: 'Join with an invite code' });
     expect(container.innerHTML).toBe(freshHtml);
-    expect(localStorage.getItem('naisho.instance')).toBeNull();
+    expect(await remembered()).toBeNull();
   });
 
   it('shows the same neutral spinner for every outcome', async () => {
@@ -110,7 +118,6 @@ describe('login outcomes', () => {
       seen.push((await screen.findByRole('status')).textContent!);
       await waitFor(() => expect(screen.queryByText('Opening')).toBeNull());
       r.unmount();
-      localStorage.clear();
     }
     expect(new Set(seen).size).toBe(1);
   });
@@ -175,14 +182,16 @@ describe('Jericho setup', () => {
   });
 
   it('destroys the account only after the phrase and a last confirmation, then shows the first run', async () => {
-    await readyAs('mara', '/settings/jericho');
+    const { remembered } = await readyAs('mara', '/settings/jericho');
+    localStorage.setItem('left-over', 'x');
     const destroy = await screen.findByRole('button', { name: 'Destroy my account' });
     expect(destroy).toBeDisabled();
     type(/To confirm, type “destroy my account now”/, 'destroy my account now');
     fireEvent.click(destroy);
     click('Destroy it');
     expect(await screen.findByRole('button', { name: 'Join with an invite code' })).toBeInTheDocument();
-    expect(localStorage.getItem('naisho.instance')).toBeNull();
+    expect(await remembered()).toBeNull();
+    expect(localStorage.length).toBe(0); // web storage wiped too
   });
 });
 

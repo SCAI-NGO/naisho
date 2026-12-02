@@ -6,8 +6,10 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { Naisho, Session } from '@naisho/crypto/facade';
 import { connect as defaultConnect, instanceFromInvite, type Connect } from './naisho';
 import { createSecureStore, type PlatformSecureStore } from '../platform/secureStore';
-import { forgetEverything, rememberInstance, storedInstance } from '../platform/prefs';
-import { onResume, purgeOpenedFiles } from '../platform/native';
+import { onResume, purgeOpenedFiles, wipeWebViewData } from '../platform/native';
+
+// rememberedLogin() reads only the secure store, so any client can answer it; this one never connects anywhere.
+const PROBE_INSTANCE = 'https://naisho.invalid';
 
 export type Phase =
   | { kind: 'boot' }
@@ -82,7 +84,9 @@ export function AppProvider({
   );
 
   const becomeFresh = useCallback(() => {
-    forgetEverything();
+    // Best effort and in the background: the first run is shown at once, whatever these leave behind.
+    void purgeOpenedFiles().catch(() => undefined);
+    void wipeWebViewData().catch(() => undefined);
     client.current = null;
     setNaisho(null);
     setInstanceUrl(null);
@@ -93,18 +97,27 @@ export function AppProvider({
     void purgeOpenedFiles();
     const off = onResume(() => void purgeOpenedFiles());
     (async () => {
-      const url = storedInstance();
-      if (!url) return setPhase({ kind: 'first-run' });
+      // The instance is remembered only by the core, in the secure store (never in plain web storage).
+      let remembered: { instanceUrl: string; loginName: string } | null = null;
       try {
-        const n = await clientFor(url);
-        const remembered = await n.rememberedLogin();
-        setPhase({ kind: 'login', loginName: remembered?.loginName ?? '' });
+        store.current ??= await (secureStore ?? createSecureStore)();
+        const probe = await connect({ instanceUrl: PROBE_INSTANCE, secureStore: store.current });
+        remembered = await probe.rememberedLogin();
       } catch {
-        setPhase({ kind: 'login', loginName: '' });
+        remembered = null;
+      }
+      if (!remembered) return setPhase({ kind: 'first-run' });
+      try {
+        await clientFor(remembered.instanceUrl);
+        setPhase({ kind: 'login', loginName: remembered.loginName });
+      } catch {
+        // Offline or the like: still a login screen; logging in tries to connect again.
+        setInstanceUrl(remembered.instanceUrl);
+        setPhase({ kind: 'login', loginName: remembered.loginName });
       }
     })();
     return off;
-  }, [clientFor]);
+  }, [clientFor, connect, secureStore]);
 
   useEffect(() => {
     if (!naisho) return;
@@ -124,7 +137,6 @@ export function AppProvider({
         if (!url) throw new Error('not an invite code');
         const n = await clientFor(url);
         const session = await n.register(inviteCode.trim(), loginName, password, displayName);
-        rememberInstance(url);
         setPhase({ kind: 'ready', session });
       },
       async login(loginName, password, url) {
@@ -133,7 +145,6 @@ export function AppProvider({
         const n = await clientFor(target);
         const result = await n.login(loginName, password);
         if (result.kind === 'fresh') return becomeFresh();
-        rememberInstance(target);
         if (result.kind === 'link-required') return setPhase({ kind: 'link' });
         setPhase({ kind: 'ready', session: result.session });
       },

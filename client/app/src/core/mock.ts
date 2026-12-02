@@ -151,7 +151,9 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
   const listeners = new Set<(e: NaishoEvent) => void>();
   const emit = (e: NaishoEvent) => listeners.forEach((l) => l(e));
   let s = seed();
-  let remembered: { instanceUrl: string; loginName: string } | null = null;
+  // Like the core: the remembered login (and with it the instance) lives in the secure store, under 'login'.
+  const remember = (loginName: string) =>
+    options.secureStore.set('login', new TextEncoder().encode(JSON.stringify({ instanceUrl: options.instanceUrl, loginName })));
 
   const requireSession = () => {
     if (!s.session) throw new Error('not logged in');
@@ -164,7 +166,6 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
   });
   const wipe = async () => {
     s = seed();
-    remembered = null;
     await options.secureStore.clear();
   };
   const chat = (id: string) => {
@@ -211,7 +212,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       s.messages = new Map();
       s.devices = [s.devices[0]!];
       s.session = newSession(loginName);
-      remembered = { instanceUrl: options.instanceUrl, loginName };
+      await remember(loginName);
       return s.session;
     },
 
@@ -222,7 +223,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
         return { kind: 'fresh' };
       }
       if (password === 'wrong' || password.length < 4) throw new Error('login failed');
-      remembered = { instanceUrl: options.instanceUrl, loginName };
+      await remember(loginName);
       if (loginName.toLowerCase() === 'newdevice') return { kind: 'link-required' };
       s.session = newSession(loginName);
       return { kind: 'ok', session: s.session };
@@ -231,7 +232,15 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     async logout() {
       s.session = null;
     },
-    rememberedLogin: () => wait(remembered, 0),
+    async rememberedLogin() {
+      const v = await options.secureStore.get('login');
+      if (!v) return null;
+      try {
+        return JSON.parse(new TextDecoder().decode(v)) as { instanceUrl: string; loginName: string };
+      } catch {
+        return null;
+      }
+    },
 
     startDeviceLink(): DeviceLinkOffer {
       let cancelled = false;
@@ -260,7 +269,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
         async complete(onProgress) {
           await wait(null, delayMs * 3);
           await progress(onProgress);
-          s.session = newSession(remembered?.loginName ?? '');
+          s.session = newSession((await naisho.rememberedLogin())?.loginName ?? '');
           return s.session;
         },
         cancel: () => undefined,
