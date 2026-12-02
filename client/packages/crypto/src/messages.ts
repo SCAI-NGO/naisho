@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// Application payloads inside MLS (spec §10): MessagePack `{ v: 1, id, type, at, … }`, padded to buckets.
+
+import { decode, encode } from '@msgpack/msgpack';
+import type { Bytes } from './bytes.js';
+import { padBucket, unpadBucket } from './padding.js';
+
+export const MAX_TEXT = 64 * 1024;
+
+export interface AttachmentRef {
+  blobId: string;
+  key: Bytes;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: Bytes;
+  thumbnail?: { blobId: string; key: Bytes };
+}
+
+/** A contact record as it travels to the account's own devices over the self group. */
+export interface SyncedContact {
+  id: string;
+  identityKey: Bytes;
+  poolId: Bytes;
+  trustSecret: Bytes;
+  displayName: string;
+  state: 'pending' | 'trusted' | 'revoked';
+  trustedAt: number;
+  trustCursor: number;
+}
+
+export type Body =
+  | { type: 'text'; text: string }
+  | { type: 'attachment'; attachment: AttachmentRef }
+  | { type: 'delivered'; ids: string[] }
+  | { type: 'add-proposal'; candidateIdentityKey: Bytes; proposalId: string }
+  | { type: 'add-vote'; proposalId: string; trust: boolean }
+  | { type: 'group-meta'; kind: 'self' | 'direct' | 'group'; name?: string }
+  | { type: 'profile'; displayName: string }
+  | { type: 'self-sync'; contact?: SyncedContact; displayName?: string; hasDuress?: boolean };
+
+export type Payload = { v: 1; id: string; at: number } & Body;
+
+export function encodePayload(p: Payload): Bytes {
+  return padBucket(encode(p, { ignoreUndefined: true }));
+}
+
+const str = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max;
+const bin = (v: unknown, len?: number): v is Bytes => v instanceof Uint8Array && (len === undefined || v.length === len);
+
+/** Decodes and validates the shape of a payload; anything unexpected yields null. */
+export function decodePayload(bytes: Bytes): Payload | null {
+  let p: Record<string, unknown>;
+  try {
+    p = decode(unpadBucket(bytes)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!p || typeof p !== 'object' || p.v !== 1 || !str(p.id, 64) || typeof p.at !== 'number') return null;
+  switch (p.type) {
+    case 'text':
+      return str(p.text, MAX_TEXT) ? (p as Payload) : null;
+    case 'attachment': {
+      const a = p.attachment as Record<string, unknown> | undefined;
+      if (!a || !str(a.blobId, 128) || !bin(a.key, 32) || !str(a.name, 1024) || !str(a.mime, 256) || typeof a.size !== 'number' || !bin(a.sha256, 32)) return null;
+      const t = a.thumbnail as Record<string, unknown> | undefined;
+      if (t !== undefined && (!str(t.blobId, 128) || !bin(t.key, 32))) return null;
+      return p as Payload;
+    }
+    case 'delivered':
+      return Array.isArray(p.ids) && p.ids.length <= 1000 && p.ids.every((i) => str(i, 64)) ? (p as Payload) : null;
+    case 'add-proposal':
+      return bin(p.candidateIdentityKey, 32) && str(p.proposalId, 64) ? (p as Payload) : null;
+    case 'add-vote':
+      return str(p.proposalId, 64) && typeof p.trust === 'boolean' ? (p as Payload) : null;
+    case 'group-meta':
+      return (p.kind === 'self' || p.kind === 'direct' || p.kind === 'group') && (p.name === undefined || str(p.name, 200)) ? (p as Payload) : null;
+    case 'profile':
+      return str(p.displayName, 200) ? (p as Payload) : null;
+    case 'self-sync':
+      return p as Payload; // only accepted from own devices; validated where used
+    default:
+      return null;
+  }
+}
