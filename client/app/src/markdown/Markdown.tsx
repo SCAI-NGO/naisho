@@ -9,6 +9,7 @@ import { toJsxRuntime, type Components } from 'hast-util-to-jsx-runtime';
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime';
 import { ConfirmDialog } from '../components/Dialog';
 import { openExternal } from '../platform/native';
+import { checkLink } from './links';
 import { truncate } from './pipeline';
 import { cached, renderMarkdown, type Rendered } from './render';
 
@@ -16,25 +17,42 @@ export { safeUrl, truncate } from './pipeline';
 
 function ExternalLink({ href, children }: { href?: string; children?: ReactNode }) {
   const [asking, setAsking] = useState(false);
-  if (!href) return <span className="md-link-dead">{children}</span>;
+  const link = href ? checkLink(href) : null;
+  if (!link) return <span className="md-link-dead">{children}</span>;
   return (
     <>
       <button type="button" className="md-link" onClick={() => setAsking(true)}>
         {children}
       </button>
-      {asking && (
+      {asking && !link.ok && (
+        <ConfirmDialog title="This link is not opened" confirmLabel="OK" onCancel={() => setAsking(false)} onConfirm={() => setAsking(false)}>
+          <p className="text-bone-dim" data-testid="link-refused">
+            {link.reason}
+          </p>
+        </ConfirmDialog>
+      )}
+      {asking && link.ok && (
         <ConfirmDialog
           title="Open this link?"
-          confirmLabel="Open in browser"
+          confirmLabel={link.scheme === 'mailto' ? 'Open in mail app' : 'Open in browser'}
           onCancel={() => setAsking(false)}
           onConfirm={() => {
             setAsking(false);
-            openExternal(href);
+            openExternal(link.href);
           }}
         >
-          <p className="text-bone-dim">It opens outside Naisho, in your browser. The site will see your IP address.</p>
-          <p className="mt-3 break-all rounded-md bg-oil-3 p-3 font-mono text-sm text-bone" data-testid="link-url">
-            {href}
+          <p className="text-bone-dim">
+            {link.scheme === 'mailto' ? 'It opens outside Naisho, in your mail app.' : 'It opens outside Naisho, in your browser. The site will see your IP address.'}
+          </p>
+          {link.host && (
+            <p className="mt-3 break-all font-mono text-lg font-semibold text-bone" data-testid="link-host">
+              {link.host}
+            </p>
+          )}
+          {link.idn && <p className="mt-1 text-sm text-flesh">An international address, written in its encoded form. Check it carefully: it may imitate another.</p>}
+          {link.scheme === 'http' && <p className="mt-1 text-sm text-flesh">Not encrypted: anyone on the network can read and change what you see there.</p>}
+          <p className="mt-3 break-all rounded-md bg-oil-3 p-3 font-mono text-sm text-bone-dim" data-testid="link-url">
+            {link.shown}
           </p>
         </ConfirmDialog>
       )}
