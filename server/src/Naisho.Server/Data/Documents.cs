@@ -126,17 +126,6 @@ public sealed class BlobDoc
     public DateTime CreatedAt { get; set; }
 }
 
-public sealed class PushDoc
-{
-    /// <summary>The device.</summary>
-    [BsonId] public byte[] Id { get; set; } = [];
-    public byte[] AccountId { get; set; } = [];
-    public string Endpoint { get; set; } = "";
-    /// <summary>HMAC(keys.hmacKey, route): the routes to wake for, unreadable without the keys database.</summary>
-    public List<byte[]> RouteTags { get; set; } = [];
-    public DateTime ExpiresAt { get; set; }
-}
-
 /// <summary>An account whose wipe has begun (its keys are gone) but whose remaining records are not yet deleted
 /// (Accounts/AccountWiper.cs). Deleted when the wipe is done.</summary>
 public sealed class WipeDoc
@@ -169,7 +158,7 @@ public sealed class ServerKeysDoc
     public byte[] OpaqueSetup { get; set; } = [];
     /// <summary>The instance salt of login name hashes (spec §1 C2).</summary>
     public byte[] LoginSalt { get; set; } = [];
-    /// <summary>Keys the fake OPAQUE identifier of unknown login names and the push route tags.</summary>
+    /// <summary>Keys the fake OPAQUE identifier of unknown login names.</summary>
     public byte[] HmacKey { get; set; } = [];
 }
 

@@ -30,6 +30,4 @@ public sealed class ServerSecrets
     /// <summary>The stable fake OPAQUE identifier of an unknown login name: <c>HMAC(serverKey, loginNameHash)</c>,
     /// 16 bytes like a real account id.</summary>
     public byte[] FakeAccountId(byte[] loginHash) => Hashing.Hmac(Keys.HmacKey, "naisho/v1/fake-account", loginHash)[..16];
-
-    public byte[] RouteTag(byte[] route) => Hashing.Hmac(Keys.HmacKey, "naisho/v1/push-route", route);
 }

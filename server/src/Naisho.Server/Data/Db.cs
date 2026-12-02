@@ -30,7 +30,6 @@ public sealed class Db
         Pools = Main.GetCollection<PoolDoc>("pools");
         KeyPackages = Main.GetCollection<KeyPackageDoc>("keyPackages");
         Blobs = Main.GetCollection<BlobDoc>("blobs");
-        Push = Main.GetCollection<PushDoc>("push");
         Settings = Main.GetCollection<SettingsDoc>("settings");
         Wipes = Main.GetCollection<WipeDoc>("wipes");
         ServerKeys = Keys.GetCollection<ServerKeysDoc>("server");
@@ -54,7 +53,6 @@ public sealed class Db
     public IMongoCollection<PoolDoc> Pools { get; }
     public IMongoCollection<KeyPackageDoc> KeyPackages { get; }
     public IMongoCollection<BlobDoc> Blobs { get; }
-    public IMongoCollection<PushDoc> Push { get; }
     public IMongoCollection<SettingsDoc> Settings { get; }
     public IMongoCollection<WipeDoc> Wipes { get; }
     public IMongoCollection<ServerKeysDoc> ServerKeys { get; }
@@ -86,7 +84,8 @@ public sealed class Db
             Asc<KeyPackageDoc>("deviceId"),
         ], ct);
         await Blobs.Indexes.CreateManyAsync([Asc<BlobDoc>("owner")], ct);
-        await Push.Indexes.CreateManyAsync([Asc<PushDoc>("accountId"), Asc<PushDoc>("routeTags"), Ttl<PushDoc>("expiresAt")], ct);
+        // Push registrations were once stored here; they live in memory only now (audit H3).
+        await Main.DropCollectionAsync("push", ct);
         await OpaqueRecords.Indexes.CreateManyAsync([Asc<OpaqueRecordDoc>("accountId")], ct);
         await Wraps.Indexes.CreateManyAsync([Asc<WrapDoc>("accountId"), Ttl<WrapDoc>("pendingExpiresAt")], ct);
         await SskWraps.Indexes.CreateManyAsync([Asc<SskWrapDoc>("owner")], ct);

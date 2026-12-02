@@ -51,9 +51,8 @@ something open, and the places where it deviates. Each wants either a line in th
    change removes pending devices (their wrap would be under the old export key): they link again.
 2. **Pending scope** may use routes (HTTP and WebSocket: the link channel), `PUT /devices/self/wrap` and `logout`;
    nothing else (no blobs, no pools, no SSK).
-3. **Push registrations store route tags**, `HMAC(serverKey, route)`, not the routes: the `naisho` database alone
-   (the backed-up one) cannot link a device to its routes. The server process can, by design of push (spec §5.2
-   asks for the route list; C5 says the database holds no account-to-route mapping, so this is the closest fit).
+3. **Push registrations live in memory only** (audit H3; spec §5.2): no database holds them, so no dump links a
+   device to its routes. The server process can, by design of push. Clients register again after every connect.
    Push endpoints must be absolute `https` without credentials; connections go to public addresses only, checked
    after DNS (no SSRF into the server's network). Only one wake-up per device per minute, `TTL: 86400`, empty body.
 4. **Blob files** are named by the hex form of the blob id: `{DataPath}/blobs/{first two hex chars}/{hex id}`

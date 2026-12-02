@@ -190,6 +190,8 @@ The WebSocket must stay able to carry a second, high-frequency binary stream typ
 
 `PUT /api/v1/devices/self/push` `{ endpoint, routes: [r] }` registers a UnifiedPush endpoint (https only) and the routes to wake for (TTL = message retention). On a new message on such a route the server POSTs an empty body to the endpoint (at most once per minute per device). `DELETE` removes it.
 
+Registrations are held **in the server's memory only**, never in a database (audit H3: a stored registration links a device, and so an account, to its routes, which C5 rules out; a route tag under a key from the keys database only moved the link next door). A server restart forgets them: the client registers again after every (re)connect and whenever its route list changes. Device removal and Jericho drop them at once.
+
 ---
 
 ## 6. MLS

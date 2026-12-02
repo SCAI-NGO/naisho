@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using MongoDB.Driver;
-using Naisho.Server.Auth;
-using Naisho.Server.Data;
 
 namespace Naisho.Server.Push;
 
@@ -14,11 +10,77 @@ public interface IPushSender
     Task SendAsync(Uri endpoint, CancellationToken ct);
 }
 
-/// <summary>Payload-free wake-ups (spec §5.2): at most one per device and minute.</summary>
-public sealed class PushService(Db db, ServerSecrets secrets, IPushSender sender, TimeProvider time, ILogger<PushService> log)
+/// <summary>Payload-free wake-ups (spec §5.2): at most one per device and minute.
+///
+/// Registrations live in this process's memory only and are never written anywhere (audit H3): a stored list of
+/// the routes a device wants to be woken for links its account to its routes, which is exactly what the database
+/// must not hold (spec §1 C5). After a restart nothing is registered until the devices register again, which they
+/// do on every connect.</summary>
+public sealed class PushService(IPushSender sender, TimeProvider time, ILogger<PushService> log)
 {
     public static readonly TimeSpan MinInterval = TimeSpan.FromMinutes(1);
-    private readonly ConcurrentDictionary<string, long> lastWake = new();
+
+    private sealed class Registration(byte[] accountId, byte[] deviceId, Uri endpoint, string[] routes, DateTimeOffset expiresAt)
+    {
+        public byte[] AccountId { get; } = accountId;
+        public byte[] DeviceId { get; } = deviceId;
+        public Uri Endpoint { get; } = endpoint;
+        public string[] Routes { get; } = routes;
+        public DateTimeOffset ExpiresAt { get; } = expiresAt;
+        public long LastWake;
+    }
+
+    private readonly Dictionary<string, Registration> byDevice = new();
+    private readonly Dictionary<string, HashSet<Registration>> byRoute = new();
+    private readonly Lock structure = new();
+
+    /// <summary>Replaces the device's registration.</summary>
+    public void Register(byte[] accountId, byte[] deviceId, Uri endpoint, IEnumerable<byte[]> routes, TimeSpan lifetime)
+    {
+        var registration = new Registration(accountId, deviceId, endpoint, [.. routes.Select(r => B64.Encode(r)).Distinct()],
+            time.GetUtcNow() + lifetime);
+        lock (structure)
+        {
+            RemoveLocked(B64.Encode(deviceId));
+            byDevice[B64.Encode(deviceId)] = registration;
+            foreach (var route in registration.Routes)
+            {
+                if (!byRoute.TryGetValue(route, out var set)) byRoute[route] = set = [];
+                set.Add(registration);
+            }
+        }
+    }
+
+    public void Remove(byte[] deviceId)
+    {
+        lock (structure) RemoveLocked(B64.Encode(deviceId));
+    }
+
+    public void RemoveAccount(byte[] accountId)
+    {
+        lock (structure)
+        {
+            foreach (var key in byDevice.Where(e => e.Value.AccountId.AsSpan().SequenceEqual(accountId)).Select(e => e.Key).ToList())
+                RemoveLocked(key);
+        }
+    }
+
+    private void RemoveLocked(string deviceKey)
+    {
+        if (!byDevice.Remove(deviceKey, out var old)) return;
+        foreach (var route in old.Routes)
+        {
+            if (!byRoute.TryGetValue(route, out var set)) continue;
+            set.Remove(old);
+            if (set.Count == 0) byRoute.Remove(route);
+        }
+    }
+
+    /// <summary>The number of registrations (tests).</summary>
+    public int Count
+    {
+        get { lock (structure) return byDevice.Count; }
+    }
 
     /// <summary>Wakes the devices registered for <paramref name="route"/>, in the background.</summary>
     public void Wake(byte[] route) => _ = WakeAsync(route);
@@ -27,25 +89,29 @@ public sealed class PushService(Db db, ServerSecrets secrets, IPushSender sender
     {
         try
         {
-            var tag = secrets.RouteTag(route);
             var now = time.GetUtcNow();
-            var targets = await db.Push.Find(Builders<PushDoc>.Filter.AnyEq(p => p.RouteTags, tag) & Builders<PushDoc>.Filter.Gt(p => p.ExpiresAt, now.UtcDateTime))
-                .Project(p => new { p.Id, p.Endpoint }).ToListAsync();
-            foreach (var target in targets)
+            var stamp = now.ToUnixTimeMilliseconds();
+            var due = new List<Uri>();
+            lock (structure)
             {
-                var key = Convert.ToHexString(target.Id);
-                var stamp = now.ToUnixTimeMilliseconds();
-                var due = true;
-                lastWake.AddOrUpdate(key, stamp, (_, last) =>
+                if (!byRoute.TryGetValue(B64.Encode(route), out var set)) return;
+                foreach (var r in set.ToList())
                 {
-                    if (stamp - last < (long)MinInterval.TotalMilliseconds) { due = false; return last; }
-                    return stamp;
-                });
-                if (!due || !Uri.TryCreate(target.Endpoint, UriKind.Absolute, out var uri)) continue;
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                await sender.SendAsync(uri, cts.Token);
+                    if (r.ExpiresAt <= now)
+                    {
+                        RemoveLocked(B64.Encode(r.DeviceId));
+                        continue;
+                    }
+                    if (stamp - r.LastWake < (long)MinInterval.TotalMilliseconds) continue;
+                    r.LastWake = stamp;
+                    due.Add(r.Endpoint);
+                }
             }
-            if (lastWake.Count > 100_000) lastWake.Clear();
+            foreach (var endpoint in due)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await sender.SendAsync(endpoint, cts.Token);
+            }
         }
         catch (Exception e)
         {

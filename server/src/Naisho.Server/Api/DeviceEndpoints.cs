@@ -75,7 +75,7 @@ public static class DeviceEndpoints
     }
 
     /// <summary>Removes a device: its wrap, sessions, push registration and KeyPackages (spec §7).</summary>
-    private static async Task<IResult> Delete(string deviceId, HttpContext http, Db db, Hub hub, CancellationToken ct)
+    private static async Task<IResult> Delete(string deviceId, HttpContext http, Db db, Hub hub, PushService push, CancellationToken ct)
     {
         if (B64.Exact(deviceId, AuthEndpoints.IdLength) is not { } id) return Err.NotFound();
         var accountId = http.Session().AccountId;
@@ -85,43 +85,34 @@ public static class DeviceEndpoints
             if (deleted.DeletedCount == 0) return false;
             await db.Wraps.DeleteOneAsync(tx, w => w.Id == id, cancellationToken: c);
             await db.Sessions.DeleteManyAsync(tx, s => s.DeviceId == id, cancellationToken: c);
-            await db.Push.DeleteOneAsync(tx, p => p.Id == id, cancellationToken: c);
             await db.KeyPackages.DeleteManyAsync(tx, k => k.DeviceId == id, cancellationToken: c);
             return true;
         }, ct);
         if (!found) return Err.NotFound();
+        push.Remove(id);
         hub.CloseDevice(id);
         return Results.NoContent();
     }
 
-    private static async Task<IResult> PutPush(PushRequest body, HttpContext http, Db db, ServerSecrets secrets, InstanceSettings settings,
-        TimeProvider time, CancellationToken ct)
+    /// <summary>Registers the device's UnifiedPush endpoint and routes, in memory only (audit H3).</summary>
+    private static IResult PutPush(PushRequest body, HttpContext http, PushService push, InstanceSettings settings)
     {
-        if (PushService.ValidEndpoint(body.Endpoint) is null) return Err.Bad("invalid-endpoint");
+        if (PushService.ValidEndpoint(body.Endpoint) is not { } endpoint) return Err.Bad("invalid-endpoint");
         if (body.Routes is not { } routes || routes.Length > MaxPushRoutes) return Err.Bad();
-        var tags = new List<byte[]>(routes.Length);
+        var parsed = new List<byte[]>(routes.Length);
         foreach (var r in routes)
         {
             if (B64.Exact(r, Realtime.Frames.RouteLength) is not { } route) return Err.Bad();
-            tags.Add(secrets.RouteTag(route));
+            parsed.Add(route);
         }
         var session = http.Session();
-        var doc = new PushDoc
-        {
-            Id = session.DeviceId,
-            AccountId = session.AccountId,
-            Endpoint = body.Endpoint!,
-            RouteTags = tags,
-            ExpiresAt = time.GetUtcNow().UtcDateTime + TimeSpan.FromDays(settings.Current.MessageRetentionDays),
-        };
-        await db.Push.ReplaceOneAsync(p => p.Id == session.DeviceId, doc, new ReplaceOptions { IsUpsert = true }, ct);
+        push.Register(session.AccountId, session.DeviceId, endpoint, parsed, TimeSpan.FromDays(settings.Current.MessageRetentionDays));
         return Results.NoContent();
     }
 
-    private static async Task<IResult> DeletePush(HttpContext http, Db db, CancellationToken ct)
+    private static IResult DeletePush(HttpContext http, PushService push)
     {
-        var deviceId = http.Session().DeviceId;
-        await db.Push.DeleteOneAsync(p => p.Id == deviceId, ct);
+        push.Remove(http.Session().DeviceId);
         return Results.NoContent();
     }
 }

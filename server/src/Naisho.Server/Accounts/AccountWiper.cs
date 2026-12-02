@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using MongoDB.Driver;
 using Naisho.Server.Blobs;
 using Naisho.Server.Data;
+using Naisho.Server.Push;
 using Naisho.Server.Realtime;
 
 namespace Naisho.Server.Accounts;
@@ -16,7 +17,7 @@ namespace Naisho.Server.Accounts;
 /// registrations), then the tombstone, in the background; a tombstone left by a crash or a failure is finished by
 /// <see cref="WipeResumer"/> at the next start and every ten minutes. Messages in routes stay until their TTL: routes
 /// are not linked to accounts.</summary>
-public sealed class AccountWiper(Db db, Hub hub, BlobStore blobs, TimeProvider time, ILogger<AccountWiper> log)
+public sealed class AccountWiper(Db db, Hub hub, BlobStore blobs, PushService push, TimeProvider time, ILogger<AccountWiper> log)
 {
     private readonly ConcurrentDictionary<Task, byte> running = new();
 
@@ -39,6 +40,7 @@ public sealed class AccountWiper(Db db, Hub hub, BlobStore blobs, TimeProvider t
 
         foreach (var id in sskWrapIds) hub.Revoked(id);
         hub.CloseAccount(accountId);
+        push.RemoveAccount(accountId);
         Track(FinishWithRetriesAsync(accountId));
     }
 
@@ -99,7 +101,6 @@ public sealed class AccountWiper(Db db, Hub hub, BlobStore blobs, TimeProvider t
             var blobIds = await db.Blobs.Find(tx, b => b.Owner == accountId).Project(b => b.Id).ToListAsync(c);
             await db.Blobs.DeleteManyAsync(tx, b => b.Owner == accountId, cancellationToken: c);
 
-            await db.Push.DeleteManyAsync(tx, p => p.AccountId == accountId, cancellationToken: c);
             await db.Devices.DeleteManyAsync(tx, d => d.AccountId == accountId, cancellationToken: c);
             await db.Invites.DeleteManyAsync(tx, i => i.CreatedBy == accountId, cancellationToken: c);
             await db.Registrations.DeleteManyAsync(tx, r => r.AccountId == accountId, cancellationToken: c);
