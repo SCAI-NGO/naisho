@@ -66,12 +66,17 @@ export class Store {
     return new Store(db, dbKey, await hkdf(dbKey, 'naisho/v1/local-db-tags'));
   }
 
-  static async destroy(name: string): Promise<void> {
-    await new Promise<void>((resolve) => {
-      const r = indexedDB.deleteDatabase(name);
-      r.onsuccess = () => resolve();
-      r.onerror = () => resolve();
-      r.onblocked = () => resolve();
+  /** Deletes the database; true once it is gone (false on an error, or while an open connection blocks it). */
+  static async destroy(name: string): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      try {
+        const r = indexedDB.deleteDatabase(name);
+        r.onsuccess = () => resolve(true);
+        r.onerror = () => resolve(false);
+        r.onblocked = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
     });
   }
 

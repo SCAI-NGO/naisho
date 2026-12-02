@@ -53,6 +53,8 @@ const VOTE_WINDOW_MS = 10 * 60_000;
 const PROPOSAL_TIMEOUT_MS = 2 * 60_000;
 const RESYNC_INTERVAL_MS = 10 * 60_000;
 const MAX_RETENTION_DAYS = 365;
+/** Everything this core keeps in the secure store (removed one by one if `clear` fails). */
+const SECURE_KEYS = ['device-secret', 'device-auth-sk', 'device-auth-pk', 'device-id', 'login'];
 const TRANSPORT_CHUNK = 1 << 20;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
@@ -2393,14 +2395,32 @@ class NaishoClient implements Naisho {
     this.emit({ type: 'wiped' });
   }
 
+  /**
+   * Jericho on this device. Keys leave memory first, whatever happens next; then the database and the secure store
+   * go, retried, and if clearing the secure store keeps failing, its known keys are removed one by one. Never throws:
+   * the duress path must end on the first-run screen in any case.
+   */
   private async wipeLocal(): Promise<void> {
     const c = this.ctx;
-    if (c) this.closeCtx(c);
+    if (c) {
+      try {
+        this.closeCtx(c);
+      } catch {
+        wipe(c.mk);
+        this.ctx = undefined;
+      }
+    }
     if (this.pendingLink) wipe(this.pendingLink.exportKey);
     this.pendingLink = undefined;
     this.api.token = undefined;
-    await Store.destroy(this.dbName);
-    await this.secure.clear();
+    let dbGone = false;
+    let secureGone = false;
+    for (let attempt = 0; attempt < 3 && !(dbGone && secureGone); attempt++) {
+      if (attempt) await sleep(100 * attempt);
+      if (!dbGone) dbGone = await Store.destroy(this.dbName);
+      if (!secureGone) secureGone = await this.secure.clear().then(() => true, () => false);
+    }
+    if (!secureGone) for (const k of SECURE_KEYS) await this.secure.remove(k).catch(() => undefined);
   }
 
   async usage() {

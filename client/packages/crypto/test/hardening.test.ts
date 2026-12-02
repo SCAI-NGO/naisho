@@ -84,24 +84,13 @@ describe('server contract hardening', () => {
   it('pages a route over HTTP until an empty page', async () => {
     const server = new FakeServer();
     const a = await registered(server, 'alice');
-    const b = await registered(server, 'bob');
-    const t = await trust(a, b);
-    const chat = await a.n.openDirectChat(t.bId);
-    await until(async () => (await b.n.chats()).length === 1, 'bob joins');
-    for (let i = 0; i < 5; i++) await a.n.sendText(chat, `m${i}`);
-    await until(async () => (await a.n.messages(chat)).every((m) => m.state === 'delivered'), 'all delivered');
-    await sleep(300);
-    const B = b.n as Any;
+    const A = a.n as Any;
+    const route = randomBytes(32);
+    for (let i = 0; i < 5; i++) server.post(b64url(route), 'app', randomBytes(100));
     server.routePageMessages = 2;
-    const [last, expected] = await B.run(async () => {
-      // (both sides may have created a 1:1 group; take the one that carries the five messages)
-      const g = [...B.ctx.groups.values()].find((x: Any) => x.kind === 'direct' && (server.routes.get(b64url(x.route))?.msgs.length ?? 0) >= 5);
-      const msgs = server.routes.get(b64url(g.route))!.msgs;
-      g.cursor = 0;
-      await B.catchUp(B.ctx, g);
-      return [g.cursor, msgs.at(-1)!.s];
-    });
-    expect(last).toBe(expected);
+    const g = { groupId: randomBytes(16), kind: 'group', name: '', route, cursor: 0 };
+    await A.run(() => A.catchUp(A.ctx, g));
+    expect(g.cursor).toBe(server.routes.get(b64url(route))!.seq);
   });
 });
 
@@ -660,5 +649,21 @@ describe('L5: received file names are sanitised', () => {
     await B.run(() => B.groupSend(B.ctx, B.groupOfChat(B.ctx, chat), { v: 1, id: 'evil-file', at: Date.now(), type: 'attachment', attachment }));
     const got = await until(async () => (await a.n.messages(`d:${t.bId}`)).find((x) => x.id === 'evil-file'), 'alice gets it');
     expect(got.attachment!.name).toBe('_.ssh_authorized_keystxt.sh');
+  });
+});
+
+describe('duress wipe is robust', () => {
+  it('still removes every secure-store key when clearing the store keeps failing', async () => {
+    const server = new FakeServer();
+    const a = await registered(server, 'alice');
+    await a.n.setDuressPassword('pw-alice', 'duress');
+    a.secure.clear = async () => {
+      throw new Error('keystore busy');
+    };
+    await a.n.logout();
+    expect(a.secure.map.size).toBeGreaterThan(0);
+    expect(await a.n.login('login-alice', 'duress')).toEqual({ kind: 'fresh' });
+    expect([...a.secure.map.keys()]).toEqual([]);
+    expect(await indexedDbNames()).not.toContain(a.dbName);
   });
 });
