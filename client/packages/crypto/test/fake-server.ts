@@ -417,9 +417,9 @@ export class FakeServer {
       }
 
       case 'GET /blobs/:': {
-        this.session(token);
+        const s = this.session(token);
         const b = this.blobs.get(arg(1));
-        if (!b) throw new HttpError(404, 'not-found');
+        if (!b || b.owner !== s.accountId) throw new HttpError(404, 'not-found');
         return { size: b.size, chunkSize: b.chunkSize, received: [...b.chunks.keys()].sort((x, y) => x - y), complete: b.complete };
       }
 

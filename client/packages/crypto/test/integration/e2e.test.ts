@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// The crypto core against the real server and MongoDB (plan Task 9): onboarding through the printed setup code,
+// invites, trust exchange with the copy/paste codes, 1:1 chat with delivered receipts, a multi-megabyte attachment,
+// a group under the unanimity rule, a linked second device, an SSK revoke and a duress login. Afterwards both
+// databases and the blob directory are searched for every plaintext the clients handled.
+
+import { randomBytes as nodeRandom } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { decode } from '@msgpack/msgpack';
+import { Binary, MongoClient } from 'mongodb';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { fromB64url, hex } from '../../src/bytes.js';
+import type { ChatMessage, Naisho, NaishoEvent } from '../../src/facade.js';
+import { createNaisho } from '../../src/naisho.js';
+import { MemorySecureStore, blobUrlBytes, indexedDbNames, until } from '../helpers.js';
+import { mongoUrl, startServer } from './naisho-server.mjs';
+
+type Server = Awaited<ReturnType<typeof startServer>>;
+
+interface Person {
+  n: Naisho;
+  secure: MemorySecureStore;
+  dbName: string;
+  events: NaishoEvent[];
+  loginName: string;
+  password: string;
+  accountId?: string;
+  deviceId?: string;
+}
+
+const run = hex(nodeRandom(4));
+const CANARY = {
+  names: [`AdaCanary${run}`, `BobCanary${run}`, `CarolCanary${run}`],
+  logins: [`ada-login-canary-${run}`, `bob-login-canary-${run}`, `carol-login-canary-${run}`],
+  texts: [`first secret canary ${run}`, `reply canary ${run}`, `group canary ${run}`, `second device canary ${run}`, `back to the second device ${run}`, `carol's own canary ${run}`],
+  files: [`holiday-canary-${run}.bin`, `carols-canary-${run}.txt`],
+  group: `Group canary ${run}`,
+  passwords: [`pw-ada-${run}`, `pw-bob-${run}`, `pw-carol-${run}`, `duress-carol-${run}`],
+};
+const ATTACHMENT_BYTES = 5 * 1024 * 1024 + 12_345;
+
+let server: Server;
+let mongo: MongoClient;
+let dbCounter = 0;
+
+function person(i: number): Person {
+  const secure = new MemorySecureStore();
+  const dbName = `naisho-it-${run}-${++dbCounter}`;
+  const tag = CANARY.logins[i]!.split('-')[0];
+  const debug = process.env.NAISHO_IT_DEBUG === '1';
+  const t0 = Date.now();
+  const log = (...a: unknown[]) => debug && console.log(`[${((Date.now() - t0) / 1000).toFixed(2)}] ${tag}`, ...a);
+  const n = createNaisho({
+    instanceUrl: server.url,
+    secureStore: secure,
+    dbName,
+    fetch: async (u, init) => {
+      const r = await fetch(u, init);
+      log(init?.method ?? 'GET', u.replace(server.url, '').slice(0, 40), r.status);
+      return r;
+    },
+    WebSocket: class extends WebSocket {
+      override send(d: Parameters<WebSocket['send']>[0]) {
+        log('ws>', JSON.stringify(decode(d as Uint8Array), (_k, v) => (v instanceof Uint8Array ? `bin${v.length}` : v)).slice(0, 160));
+        super.send(d);
+      }
+      constructor(u: string) {
+        super(u);
+        this.addEventListener('message', (e) => log('ws<', JSON.stringify(decode(new Uint8Array(e.data as ArrayBuffer)), (_k, v) => (v instanceof Uint8Array ? `bin${v.length}` : v)).slice(0, 160)));
+        this.addEventListener('close', (e) => log('ws closed', e.code));
+      }
+    } as never,
+  });
+  const events: NaishoEvent[] = [];
+  n.on((e) => events.push(e));
+  return { n, secure, dbName, events, loginName: CANARY.logins[i]!, password: CANARY.passwords[i]! };
+}
+
+async function trust(a: Person, b: Person): Promise<{ aId: string; bId: string }> {
+  // Each side pastes the other's text code (decision 11), then both compare and confirm the safety code.
+  const ta = await a.n.startTrustExchange();
+  const tb = await b.n.startTrustExchange();
+  expect(ta.myCode.text).toMatch(/^naisho-trust:[0-9A-Z]{5}(-[0-9A-Z]{1,5})+$/);
+  const ra = await ta.acceptTheirCode(tb.myCode.text);
+  const rb = await tb.acceptTheirCode(ta.myCode.text);
+  expect(ra.safetyCode).toBe(rb.safetyCode);
+  expect(ra.safetyCode).toMatch(/^\d{5}( \d{5}){5}$/);
+  const [ca, cb] = await Promise.all([ta.confirm(), tb.confirm()]);
+  expect(ca.state).toBe('trusted');
+  expect(cb.state).toBe('trusted');
+  return { aId: rb.contactId, bId: ra.contactId };
+}
+
+async function received(p: Person, chatId: string, text: string): Promise<ChatMessage> {
+  return until(async () => (await p.n.messages(chatId)).find((m) => m.text === text), `${p.loginName} receives "${text}"`, 30_000);
+}
+
+async function stateOf(p: Person, chatId: string, id: string): Promise<ChatMessage['state'] | undefined> {
+  return (await p.n.messages(chatId)).find((m) => m.id === id)?.state;
+}
+
+/** Every value of every document in both databases, binaries as raw bytes. */
+async function dumpDatabases(): Promise<{ collection: string; doc: unknown; text: string }[]> {
+  const out: { collection: string; doc: unknown; text: string }[] = [];
+  for (const name of [server.database, server.keysDatabase]) {
+    const db = mongo.db(name);
+    for (const c of await db.listCollections().toArray()) {
+      for (const doc of await db.collection(c.name).find().toArray()) {
+        const parts: string[] = [];
+        const walk = (v: unknown): void => {
+          if (v instanceof Binary) parts.push(Buffer.from(v.buffer).toString('latin1'));
+          else if (typeof v === 'string') parts.push(v);
+          else if (Array.isArray(v)) v.forEach(walk);
+          else if (v && typeof v === 'object' && !(v instanceof Date)) Object.values(v).forEach(walk);
+          else parts.push(String(v));
+        };
+        walk(doc);
+        out.push({ collection: `${name}.${c.name}`, doc, text: parts.join('\u0000') });
+      }
+    }
+  }
+  return out;
+}
+
+function blobFiles(): string[] {
+  const root = join(server.dataPath, 'blobs');
+  if (!existsSync(root)) return [];
+  return readdirSync(root).flatMap((d) => readdirSync(join(root, d)).map((f) => join(root, d, f)));
+}
+
+describe('crypto core against the real server', () => {
+  const ada = {} as Person;
+  const bob = {} as Person;
+  const carol = {} as Person;
+  let bob2: Person;
+  let ids: { adaBob: { aId: string; bId: string }; adaCarol: { aId: string; bId: string } };
+  let direct: { ada: string; bob: string };
+  let groupChat: string;
+  let attachmentId: string;
+  let carolBlobs: string[] = [];
+
+  beforeAll(async () => {
+    server = await startServer();
+    mongo = await MongoClient.connect(mongoUrl);
+  }, 300_000);
+
+  afterAll(async () => {
+    for (const p of [ada, bob, carol, bob2]) await p?.n?.logout().catch(() => undefined);
+    await server?.stop();
+    if (mongo) {
+      await mongo.db(server.database).dropDatabase();
+      await mongo.db(server.keysDatabase).dropDatabase();
+      await mongo.close();
+    }
+  });
+
+  it('makes the admin with the setup code from stdout, who invites two people', async () => {
+    expect(server.setupCode).toMatch(new RegExp(`^naisho-invite:${server.url}#`));
+    Object.assign(ada, person(0));
+    const s = await ada.n.register(server.setupCode, ada.loginName, ada.password, CANARY.names[0]!);
+    expect(s.isAdmin).toBe(true);
+    Object.assign(ada, s);
+    const info = await ada.n.instance();
+    expect(info.limits.maxGroupMembers).toBeGreaterThan(1);
+    expect(info.retention.messagesDays).toBe(30);
+
+    for (const [p, i] of [[bob, 1], [carol, 2]] as const) {
+      const invite = await ada.n.admin.createInvite(24);
+      expect(invite.code.startsWith(`naisho-invite:${server.url}#`)).toBe(true);
+      Object.assign(p, person(i));
+      const ps = await p.n.register(invite.code, p.loginName, p.password, CANARY.names[i]!);
+      expect(ps.isAdmin).toBe(false);
+      Object.assign(p, ps);
+    }
+    // An invite is used once.
+    const accounts = await ada.n.admin.accounts();
+    expect(accounts).toHaveLength(3);
+    expect((await ada.n.devices()).map((d) => d.current)).toEqual([true]);
+  });
+
+  it('exchanges trust with the copy/paste codes', async () => {
+    ids = { adaBob: await trust(ada, bob), adaCarol: await trust(ada, carol) };
+    expect((await bob.n.contacts())[0]?.displayName).toBe(CANARY.names[0]);
+    expect((await ada.n.contacts()).map((c) => c.displayName).sort()).toEqual([CANARY.names[1], CANARY.names[2]].sort());
+  });
+
+  it('chats 1:1 both ways and marks messages delivered', async () => {
+    direct = { ada: await ada.n.openDirectChat(ids.adaBob.bId), bob: `d:${ids.adaBob.aId}` };
+    await until(async () => (await bob.n.chats()).some((c) => c.id === direct.bob), 'bob has the chat', 30_000);
+
+    const m1 = await ada.n.sendText(direct.ada, CANARY.texts[0]!);
+    expect(m1.state).toBe('sent');
+    const got = await received(bob, direct.bob, CANARY.texts[0]!);
+    expect(got.senderId).toBe(ids.adaBob.aId);
+    await until(async () => (await stateOf(ada, direct.ada, m1.id)) === 'delivered', 'ada sees delivered', 30_000);
+
+    const m2 = await bob.n.sendText(direct.bob, CANARY.texts[1]!);
+    await received(ada, direct.ada, CANARY.texts[1]!);
+    await until(async () => (await stateOf(bob, direct.bob, m2.id)) === 'delivered', 'bob sees delivered', 30_000);
+  });
+
+  it('sends a multi-megabyte attachment that arrives byte for byte', async () => {
+    const bytes = new Uint8Array(ATTACHMENT_BYTES);
+    for (let i = 0; i < bytes.length; i += 65_536) bytes.set(nodeRandom(Math.min(65_536, bytes.length - i)), i);
+    const progress: number[] = [];
+    const sent = await ada.n.sendFile(direct.ada, new Blob([bytes], { type: 'application/octet-stream' }), CANARY.files[0]!, (f) => progress.push(f));
+    expect(sent.state).toBe('sent');
+    expect(progress.at(-1)).toBe(1);
+    attachmentId = sent.id;
+    const msg = await until(async () => (await bob.n.messages(direct.bob)).find((m) => m.id === sent.id), 'bob gets the attachment', 30_000);
+    expect(msg.attachment?.name).toBe(CANARY.files[0]);
+    expect(msg.attachment?.size).toBe(ATTACHMENT_BYTES);
+    const opened = await bob.n.openAttachment(msg.id);
+    const back = await blobUrlBytes(opened.url);
+    URL.revokeObjectURL(opened.url);
+    expect(back.length).toBe(bytes.length);
+    expect(Buffer.compare(Buffer.from(back), Buffer.from(bytes))).toBe(0);
+    expect((await ada.n.usage()).usageBytes).toBeGreaterThan(ATTACHMENT_BYTES);
+  });
+
+  it('refuses a group add when one member does not trust the candidate, and allows it once they do', async () => {
+    groupChat = await ada.n.createGroup(CANARY.group, [ids.adaBob.bId]);
+    await until(async () => ada.events.some((e) => e.type === 'group-add-result' && e.contactId === ids.adaBob.bId && e.ok), 'bob is added');
+    await until(async () => (await bob.n.chats()).some((c) => c.id === groupChat && c.title === CANARY.group), 'bob has the group', 30_000);
+
+    // Bob does not know Carol: his device votes no, and the add fails without naming him.
+    const result = () => ada.events.filter((e) => e.type === 'group-add-result' && e.contactId === ids.adaCarol.bId) as { ok: boolean }[];
+    await ada.n.addToGroup(groupChat, ids.adaCarol.bId);
+    await until(() => result().length === 1, 'the vote finishes', 30_000);
+    expect(result()[0]!.ok).toBe(false);
+    expect((await carol.n.chats()).some((c) => c.id === groupChat)).toBe(false);
+
+    await trust(bob, carol);
+    await ada.n.addToGroup(groupChat, ids.adaCarol.bId);
+    await until(() => result().length === 2, 'the second vote finishes', 30_000);
+    expect(result()[1]!.ok).toBe(true);
+    await until(async () => (await carol.n.chats()).some((c) => c.id === groupChat && c.title === CANARY.group), 'carol has the group', 30_000);
+
+    await carol.n.sendText(groupChat, CANARY.texts[2]!);
+    await received(ada, groupChat, CANARY.texts[2]!);
+    await received(bob, groupChat, CANARY.texts[2]!);
+    const file = await carol.n.sendFile(groupChat, new Blob([`${CANARY.texts[5]}\n`.repeat(200)], { type: 'text/plain' }), CANARY.files[1]!);
+    carolBlobs = [file.attachment!.blobId];
+    await until(async () => (await bob.n.messages(groupChat)).some((m) => m.id === file.id), 'bob gets carol\'s file', 30_000);
+  });
+
+  it('links a second device of bob, which then sends and receives', async () => {
+    bob2 = { ...person(1) };
+    const login = await bob2.n.login(bob.loginName, bob.password);
+    expect(login.kind).toBe('link-required');
+    const offer = bob.n.startDeviceLink();
+    expect(offer.code.text).toMatch(/^naisho-link:/);
+    const join = bob2.n.joinDeviceLink();
+    const [a, b] = await Promise.all([offer.waitForDevice(), join.useCode(offer.code.text)]);
+    expect(a.confirmationCode).toBe(b.confirmationCode);
+    const [, session] = await Promise.all([offer.approve(), join.complete()]);
+    expect(session.accountId).toBe(bob.accountId);
+    const devices = await bob.n.devices();
+    expect(devices).toHaveLength(2);
+    expect(devices.every((d) => !d.pending)).toBe(true);
+
+    // The history came along, and the new device joins the existing chats.
+    expect((await bob2.n.messages(direct.bob)).some((m) => m.text === CANARY.texts[0])).toBe(true);
+    await until(async () => {
+      const chats = await bob2.n.chats();
+      return chats.some((c) => c.id === direct.bob) && chats.some((c) => c.id === groupChat);
+    }, 'bob2 is in both chats', 30_000);
+
+    await ada.n.sendText(direct.ada, CANARY.texts[3]!);
+    await received(bob2, direct.bob, CANARY.texts[3]!);
+    await received(bob, direct.bob, CANARY.texts[3]!);
+    await bob2.n.sendText(direct.bob, CANARY.texts[4]!);
+    await received(ada, direct.ada, CANARY.texts[4]!);
+    await received(bob, direct.bob, CANARY.texts[4]!); // own other device, through the 1:1 group
+  });
+
+  it('makes the stored history unreadable when ada revokes her SSK for bob', async () => {
+    const before = await bob.n.messages(direct.bob);
+    expect(before.find((m) => m.text === CANARY.texts[0])).toBeDefined();
+    await ada.n.revokeTrust(ids.adaBob.bId);
+    for (const p of [bob, bob2]) {
+      await until(async () => {
+        const msgs = await p.n.messages(direct.bob);
+        return msgs.filter((m) => m.senderId === ids.adaBob.aId).every((m) => m.unreadable && m.text === undefined);
+      }, `${p.loginName}'s copy of ada's messages is gone`, 30_000);
+      // Bob's own messages stay readable: they are under his own SSK.
+      expect((await p.n.messages(direct.bob)).some((m) => m.text === CANARY.texts[1] || m.text === CANARY.texts[4])).toBe(true);
+    }
+    await until(async () => (await bob.n.contacts()).find((c) => c.id === ids.adaBob.aId)?.state === 'revoked', 'bob sees the revoke', 30_000);
+    await expect(bob.n.openAttachment(attachmentId)).rejects.toThrow();
+  });
+
+  it('wipes carol completely with her duress password (Jericho)', async () => {
+    await carol.n.setDuressPassword(carol.password, CANARY.passwords[3]!);
+    expect(await carol.n.hasDuressPassword()).toBe(true);
+    const files = blobFiles();
+    const carolHex = carolBlobs.map((b) => hex(fromB64url(b)));
+    expect(files.some((f) => carolHex.some((h) => f.endsWith(h)))).toBe(true);
+    await carol.n.logout();
+
+    const r = await carol.n.login(carol.loginName, CANARY.passwords[3]!);
+    expect(r.kind).toBe('fresh');
+    expect(carol.secure.map.size).toBe(0);
+    expect(await indexedDbNames()).not.toContain(carol.dbName);
+    expect(await carol.n.rememberedLogin()).toBeNull();
+    await expect(carol.n.login(carol.loginName, carol.password)).rejects.toThrow('login-failed');
+
+    // Nothing on the server names her any more: no document holds her account or device id, and her blobs are gone.
+    const accountId = Buffer.from(fromB64url(carol.accountId!)).toString('latin1');
+    const deviceId = Buffer.from(fromB64url(carol.deviceId!)).toString('latin1');
+    const docs = await dumpDatabases();
+    const naming = docs.filter((d) => !d.collection.endsWith('.messages') && (d.text.includes(accountId) || d.text.includes(deviceId) || d.text.includes(carol.accountId!) || d.text.includes(carol.deviceId!)));
+    expect(naming.map((d) => d.collection)).toEqual([]);
+    expect(blobFiles().filter((f) => carolHex.some((h) => f.endsWith(h)))).toEqual([]);
+    expect((await ada.n.admin.accounts()).map((a) => a.accountId)).not.toContain(carol.accountId);
+  });
+
+  it('leaves no plaintext in either database, the blob files or the server output', async () => {
+    const docs = await dumpDatabases();
+    expect(docs.length).toBeGreaterThan(20);
+    const corpus = [...docs.map((d) => d.text), ...blobFiles().map((f) => readFileSync(f).toString('latin1')), server.output()];
+    const canaries = [...CANARY.names, ...CANARY.logins, ...CANARY.texts, ...CANARY.files, CANARY.group, ...CANARY.passwords];
+    for (const canary of canaries) {
+      for (const form of [canary, canary.toLowerCase(), Buffer.from(canary).toString('base64'), Buffer.from(canary).toString('base64url')]) {
+        const hit = corpus.findIndex((t) => t.includes(form));
+        expect(hit, `"${form}" found in ${docs[hit]?.collection ?? 'files or output'}`).toBe(-1);
+      }
+    }
+    // The blob directory holds ciphertext only: a 5 MB file of random bytes padded to its Padmé bucket.
+    expect(blobFiles().map((f) => statSync(f).size).some((s) => s > ATTACHMENT_BYTES)).toBe(true);
+  });
+});

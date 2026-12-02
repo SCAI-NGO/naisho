@@ -7,6 +7,7 @@ import type { Bytes } from './bytes.js';
 import { padBucket, unpadBucket } from './padding.js';
 
 export const MAX_TEXT = 64 * 1024;
+export const MAX_THUMBNAIL = 4 << 20;
 
 export interface AttachmentRef {
   blobId: string;
@@ -15,7 +16,7 @@ export interface AttachmentRef {
   mime: string;
   size: number;
   sha256: Bytes;
-  thumbnail?: { blobId: string; key: Bytes };
+  thumbnail?: { blobId: string; key: Bytes; size: number }; // size: of the thumbnail's plaintext
 }
 
 /** A contact record as it travels to the account's own devices over the self group. */
@@ -63,9 +64,9 @@ export function decodePayload(bytes: Bytes): Payload | null {
       return str(p.text, MAX_TEXT) ? (p as Payload) : null;
     case 'attachment': {
       const a = p.attachment as Record<string, unknown> | undefined;
-      if (!a || !str(a.blobId, 128) || !bin(a.key, 32) || !str(a.name, 1024) || !str(a.mime, 256) || typeof a.size !== 'number' || !bin(a.sha256, 32)) return null;
+      if (!a || !str(a.blobId, 128) || !bin(a.key, 32) || !str(a.name, 1024) || !str(a.mime, 256) || !Number.isSafeInteger(a.size) || (a.size as number) < 0 || !bin(a.sha256, 32)) return null;
       const t = a.thumbnail as Record<string, unknown> | undefined;
-      if (t !== undefined && (!str(t.blobId, 128) || !bin(t.key, 32))) return null;
+      if (t !== undefined && (!str(t.blobId, 128) || !bin(t.key, 32) || !Number.isSafeInteger(t.size) || (t.size as number) < 0 || (t.size as number) > MAX_THUMBNAIL)) return null;
       return p as Payload;
     }
     case 'delivered':

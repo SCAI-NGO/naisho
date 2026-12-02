@@ -31,7 +31,7 @@ import type {
 } from './facade.js';
 import { hkdf } from './kdf.js';
 import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChannel, linkKeys } from './link.js';
-import { type AttachmentRef, MAX_TEXT, type Payload, type SyncedContact, decodePayload, encodePayload } from './messages.js';
+import { type AttachmentRef, MAX_TEXT, MAX_THUMBNAIL, type Payload, type SyncedContact, decodePayload, encodePayload } from './messages.js';
 import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
 import { opaqueLogin, opaqueReady, opaqueRegister } from './opaque.js';
 import { safetyCode } from './safety.js';
@@ -1399,6 +1399,7 @@ class NaishoClient implements Naisho {
     const g = this.groupOfChat(c, chatId);
     if (!this.sendable(c, g)) fail('chat-not-sendable');
     const main = await this.uploadBlob(c, streamOf(file), file.size, onProgress);
+    if (thumbnail && thumbnail.size > MAX_THUMBNAIL) fail('thumbnail-too-large');
     const thumb = thumbnail ? await this.uploadBlob(c, streamOf(thumbnail), thumbnail.size) : undefined;
     const attachment: AttachmentRef = {
       blobId: main.blobId,
@@ -1407,7 +1408,7 @@ class NaishoClient implements Naisho {
       mime: (file.type || 'application/octet-stream').slice(0, 256),
       size: file.size,
       sha256: main.sha256,
-      thumbnail: thumb && { blobId: thumb.blobId, key: thumb.key },
+      thumbnail: thumb && { blobId: thumb.blobId, key: thumb.key, size: thumbnail!.size },
     };
     return this.sendContent(chatId, { attachment });
   }
@@ -1419,12 +1420,9 @@ class NaishoClient implements Naisho {
     if (!a) fail('no-attachment');
     if (rec!.at < Date.now() - c.retention.attachmentsDays * DAY) fail('attachment-expired');
     const ref = variant === 'thumbnail' ? a!.thumbnail ?? fail('no-thumbnail') : a!;
-    const status = await this.api.blobStatus(ref!.blobId);
-    // The server's numbers are untrusted: they must match what the sender announced (or a sane thumbnail bound).
-    const limit = variant === 'full' ? encryptedSize(a!.size) : 16 << 20;
-    if (!(status.size > 0 && status.size <= limit && (variant !== 'full' || status.size === limit))) fail('attachment-corrupt');
-    if (!(status.chunkSize >= 1024 && status.chunkSize <= 16 << 20)) fail('attachment-corrupt');
-    const count = Math.ceil(status.size / status.chunkSize);
+    // Sizes come from the sender's message, never from the server: every chunk but the last is TRANSPORT_CHUNK long.
+    const plainSize = variant === 'thumbnail' ? (ref as { size: number }).size : a!.size;
+    const count = Math.max(1, Math.ceil(encryptedSize(plainSize) / TRANSPORT_CHUNK));
     const api = this.api;
     async function* download() {
       for (let n = 0; n < count; n++) {
@@ -1439,7 +1437,7 @@ class NaishoClient implements Naisho {
       parts.push(p);
       total += p.length;
     }
-    if (variant === 'full' && (!digest || !equal(digest, a!.sha256) || total !== a!.size)) fail('attachment-corrupt');
+    if (total !== plainSize || (variant === 'full' && (!digest || !equal(digest, a!.sha256)))) fail('attachment-corrupt');
     const mime = variant === 'thumbnail' ? 'image/jpeg' : a!.mime;
     const blob = new Blob(parts as BlobPart[], { type: SAFE_MIME.test(mime) ? mime : 'application/octet-stream' });
     return { url: URL.createObjectURL(blob), name: a!.name, mime: a!.mime };

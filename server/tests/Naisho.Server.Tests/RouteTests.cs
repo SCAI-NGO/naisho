@@ -191,6 +191,27 @@ public sealed class RouteTests(NaishoFactory factory) : IClassFixture<NaishoFact
     }
 
     [Fact]
+    public async Task Concurrent_posts_all_reach_a_subscriber_in_order()
+    {
+        // Sequence numbers are allocated before the insert: without ordering, a later message could be delivered
+        // first and the subscriber's cursor would skip the earlier one for good.
+        var user = await UserAsync();
+        var route = TestApi.Random(32);
+        await using var socket = await WsClient.AuthenticatedAsync(factory, user.Session);
+        await socket.SubscribeAsync(route, after: 0);
+        const int count = 40;
+        var posts = Enumerable.Range(0, count).Select(async i =>
+        {
+            using var client = api.Client(user.Session);
+            return (await PostAsync(client, route, "signal", [(byte)i])).StatusCode;
+        });
+        Assert.All(await Task.WhenAll(posts), s => Assert.Equal(HttpStatusCode.OK, s));
+        var seqs = new List<long>();
+        for (var i = 0; i < count; i++) seqs.Add((long)(await socket.ReceiveAsync())["s"]!);
+        Assert.Equal(Enumerable.Range(1, count).Select(i => (long)i), seqs);
+    }
+
+    [Fact]
     public async Task Unsubscribed_routes_go_quiet()
     {
         var user = await UserAsync();
