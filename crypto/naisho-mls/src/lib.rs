@@ -118,6 +118,9 @@ pub struct Processed {
     /// Leaves the commit adds (index 0: the final index is only known after merging).
     pub added: Vec<MemberInfo>,
     pub removed: Vec<MemberInfo>,
+    /// Indices of removed leaves that proposed their own removal (a member leaving), as opposed to being removed by
+    /// someone else; the TypeScript layer lets only group admins remove others (0.2.0 spec §3).
+    pub left: Vec<u32>,
     /// Leaves whose content the commit replaces (update proposals and the committer's path).
     pub updated: Vec<MemberInfo>,
     #[serde(rename = "selfRemoved")]
@@ -352,6 +355,7 @@ impl Client {
             plaintext: None,
             added: vec![],
             removed: vec![],
+            left: vec![],
             updated: vec![],
             self_removed: false,
             staged: false,
@@ -385,8 +389,14 @@ impl Client {
                     out.added.push(MemberInfo::from_leaf(0, add.add_proposal().key_package().leaf_node()));
                 }
                 for rem in staged.remove_proposals() {
-                    if let Some(m) = group.member_at(rem.remove_proposal().removed()) {
+                    let removed = rem.remove_proposal().removed();
+                    if let Some(m) = group.member_at(removed) {
                         out.removed.push(MemberInfo::from_member(&m));
+                    }
+                    if let Sender::Member(s) = rem.sender() {
+                        if *s == removed {
+                            out.left.push(removed.u32());
+                        }
                     }
                 }
                 for upd in staged.update_proposals() {

@@ -37,6 +37,9 @@ import { LINK_TTL_MS, confirmationCode, decodeLinkCode, encodeLinkCode, linkChan
 import {
   type AttachmentRef,
   DISAPPEAR_OPTIONS,
+  MAX_AVATAR,
+  MAX_MENTIONS,
+  MAX_READ_IDS,
   MAX_TEXT,
   MAX_THUMBNAIL,
   MAX_VOICE_MS,
@@ -45,6 +48,7 @@ import {
   type SyncedContact,
   decodePayload,
   encodePayload,
+  reactionOk,
   sanitiseFileName,
 } from './messages.js';
 import { type CommitOut, type MemberInfo, MlsClient, type Processed, type WelcomeInfo, ensureMls } from './mls.js';
@@ -84,6 +88,9 @@ const MAX_RETENTION_DAYS = 365;
 /** Everything this core keeps in the secure store (removed one by one if `clear` fails). */
 const SECURE_KEYS = ['device-secret', 'device-auth-sk', 'device-auth-pk', 'device-id', 'login', ...PUSH_SECURE_KEYS];
 const TRANSPORT_CHUNK = 1 << 20;
+/** Typing indicators (0.2.0 spec §2): sent at most every 4 s per chat, shown for 6 s after the last one. */
+const TYPING_SEND_MS = 4_000;
+const TYPING_SHOWN_MS = 6_000;
 const LINK_PART = 128 * 1024;
 const KEY_PACKAGES_PER_LOGIN = 5;
 /** Disappearing messages (additions spec C): the purge runs this often while the app is open. */
@@ -122,6 +129,8 @@ interface AccountState {
   signalRoute: Bytes;
   signalKey: Bytes;
   hasDuress: boolean;
+  /** Read receipts and typing indicators (0.2.0 spec §2): both off unless the user switched them on. */
+  prefs?: { readReceipts?: boolean; typing?: boolean };
   /** The one self group (spec §6.4). Pinned at registration and moved with the device link; no other group is ever
    * treated as the self group, so a second "self" group (from a seized device or anyone) cannot sync state. */
   selfGroupId: Bytes;
@@ -152,6 +161,10 @@ interface GroupRec {
   compromised?: boolean;
   resyncing?: boolean; // stuck on an old epoch; waiting for a fresh Welcome from an own device (audit M7)
   resyncAt?: number;
+  /** Groups (0.2.0 spec §3): admins as hex identity keys (own included); absent = a group from 0.1.0, all admins. */
+  admins?: string[];
+  /** Groups: a small JPEG or WebP, set by an admin. */
+  avatar?: Bytes;
 }
 
 interface ChatMeta {
@@ -162,12 +175,26 @@ interface ChatMeta {
   /** Disappearing messages (additions spec C): the chat's timer in seconds, and the sender time of that setting. */
   disappearAfter?: number;
   disappearSetAt?: number;
+  /** An unread message names this account (0.2.0 spec §1.6). */
+  mentioned?: boolean;
+  /** Ids of received messages not read yet, for the read receipt (at most MAX_READ_IDS, newest kept). */
+  unreadIds?: string[];
 }
+
+type GroupChange = 'name' | 'avatar' | 'admins' | 'removed';
 
 interface MessageContent {
   text?: string;
   attachment?: AttachmentRef;
-  system?: { kind: 'timer'; seconds: number };
+  system?: { kind: 'timer'; seconds: number } | { kind: 'group'; change: GroupChange; name?: string; who?: string };
+  replyTo?: string;
+  mentions?: string[];
+}
+
+/** A sealed piece of a message record that someone other than its sender wrote: sealed under the writer's SSK. */
+interface SealedBy {
+  gen: number;
+  body: Bytes;
 }
 
 interface MessageRecord extends StoredMessage {
@@ -176,6 +203,10 @@ interface MessageRecord extends StoredMessage {
   state: ChatMessage['state'];
   body?: Bytes; // sealed under the sender's SSK; dropped when the sender revokes
   expiresAt?: number; // disappearing: this device deletes it then (inside the sealed record)
+  /** 0.2.0 spec §1: one reaction per account (key: contact id or 'self'), each sealed under its writer's SSK. */
+  reactions?: Record<string, SealedBy>;
+  editedAt?: number;
+  deleted?: boolean;
 }
 
 /** A message that disappears (additions spec C); `blobs`: our own uploads, deleted on the server at the same time. */
@@ -248,6 +279,8 @@ interface Ctx {
   destroying?: boolean;
   /** Called with every seq that arrives on the account signal route, before the queue (see destroyAccount). */
   onSignalSeq?: (s: number) => void;
+  /** When this device last told each chat that the user types (rate limit, 0.2.0 spec §2). */
+  typingSent: Map<string, number>;
 }
 
 interface PendingLink {
@@ -632,6 +665,7 @@ class NaishoClient implements Naisho {
       blobTrash: (await store.get<string[]>('blob-trash')) ?? [],
       clockAhead: 0,
       closed: false,
+      typingSent: new Map(),
       push: undefined as unknown as PushWake,
     };
     // A linked device brings the history: its disappearing messages keep their times.
@@ -1027,7 +1061,9 @@ class NaishoClient implements Naisho {
       const l = c.contacts.get(id)?.deviceList;
       if (l) lists.push(l);
     }
-    return encode({ w: welcome, m: seal(key, encode({ kind: g.kind, name: g.name, lists }), g.groupId) });
+    // Groups also pass on their admins and avatar (0.2.0 spec §3), so a joiner knows who governs the group.
+    const extra = g.kind === 'group' ? { admins: g.admins, avatar: g.avatar } : {};
+    return encode({ w: welcome, m: seal(key, encode({ kind: g.kind, name: g.name, lists, ...extra }, { ignoreUndefined: true }), g.groupId) });
   }
 
   private async groupCommit(c: Ctx, g: GroupRec, make: () => CommitOut, welcomeRoutes: Bytes[] = [], retry = true): Promise<boolean> {
@@ -1190,6 +1226,16 @@ class NaishoClient implements Naisho {
       const prevId = prev && this.memberIdentity(prev);
       if (!id || !prevId || !equal(id, prevId) || this.checkMember(c, m) !== 'ok') ok = false;
     }
+    // Groups (0.2.0 spec §3): someone who leaves, or an account removing its own devices, needs nobody's leave;
+    // removing another account takes an admin. A modified client that tries it breaks the group's rules.
+    const committer = p.sender ? this.memberIdentity(p.sender) : null;
+    if (g.kind === 'group') {
+      for (const m of p.removed) {
+        const id = this.memberIdentity(m);
+        if (p.left.includes(m.index) || (id && committer && equal(id, committer))) continue;
+        if (!committer || !this.isAdmin(c, g, hex(committer))) ok = false;
+      }
+    }
     if (!ok) {
       // Someone this device does not trust was added: never merge, stop using the group (spec §6).
       c.mls.discardStaged(g.groupId);
@@ -1205,7 +1251,24 @@ class NaishoClient implements Naisho {
     }
     this.advanceEpoch(c, g);
     if (p.added.length) c.push.joined(hex(g.groupId));
+    if (g.kind === 'group' && committer) await this.noteRemovals(c, g, p, committer);
     if (p.added.length || p.removed.length) this.emit({ type: 'chats-changed' });
+  }
+
+  /** A system line for every other account an admin removed from a group (0.2.0 spec §3). */
+  private async noteRemovals(c: Ctx, g: GroupRec, p: Processed, committer: Bytes): Promise<void> {
+    const chatId = this.chatIdOf(g);
+    if (!chatId) return;
+    const gone = new Set<string>();
+    for (const m of p.removed) {
+      const id = this.memberIdentity(m);
+      if (id && !equal(id, committer) && !p.left.includes(m.index) && !this.memberAccounts(c, g).has(hex(id))) gone.add(hex(id));
+    }
+    const by = equal(committer, c.account.identity.pk) ? 'self' : hex(committer);
+    for (const who of gone) {
+      const rec = await this.storeMessage(c, chatId, newId(), Date.now(), by, 'delivered', { system: { kind: 'group', change: 'removed', who } });
+      if (rec) this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
+    }
   }
 
   private async dropGroup(c: Ctx, g: GroupRec): Promise<void> {
@@ -1225,6 +1288,89 @@ class NaishoClient implements Naisho {
     return null;
   }
 
+  /**
+   * Changes to the chat (0.2.0 spec §1, §3): reactions, edits, deletes and group updates. A device never receives
+   * its own MLS messages, so the sending device applies its change through here as well, right after the send.
+   */
+  private async applyChange(c: Ctx, g: GroupRec, payload: Payload, senderId: string, fromSelf: boolean): Promise<void> {
+    switch (payload.type) {
+      case 'reaction':
+      case 'edit':
+      case 'delete': {
+        const chatId = this.chatIdOf(g);
+        const rec = chatId ? ((await c.store.getMessage(payload.target)) as MessageRecord | undefined) : undefined;
+        // Only a message of this chat, still there; edits and deletes only by its own sender (0.2.0 spec §1).
+        if (!rec || rec.chatId !== chatId || rec.deleted || !rec.body) return;
+        if (payload.type === 'reaction') {
+          if (rec.expiresAt !== undefined && rec.expiresAt <= this.expiryNow(c)) return;
+          if (payload.emoji === '') {
+            if (!rec.reactions?.[senderId]) return;
+            delete rec.reactions[senderId];
+          } else {
+            const sealed = await this.sealBy(c, senderId, `${rec.id}/reaction/${senderId}`, encode(payload.emoji));
+            if (!sealed) return;
+            rec.reactions = { ...rec.reactions, [senderId]: sealed };
+          }
+        } else {
+          if (rec.sender !== senderId) return;
+          if (payload.type === 'edit') {
+            const old = await this.contentOf(c, rec);
+            if (!old || old.text === undefined) return; // only a text can be edited
+            const mentions = this.mentionsIn(c, g, payload.mentions);
+            const content: MessageContent = { text: payload.text, replyTo: old.replyTo, mentions: mentions.length ? mentions : undefined };
+            const sealed = await this.sealBy(c, senderId, rec.id, encode(content, { ignoreUndefined: true }));
+            if (!sealed) return;
+            rec.gen = sealed.gen;
+            rec.body = sealed.body;
+            rec.editedAt = Math.min(payload.at, Date.now());
+          } else {
+            rec.body = undefined;
+            rec.reactions = undefined;
+            rec.editedAt = undefined;
+            rec.deleted = true;
+          }
+        }
+        await c.store.putMessages([rec]);
+        this.emit({ type: 'message-updated', message: await this.toChatMessage(c, rec) });
+        if (payload.type !== 'reaction') this.emit({ type: 'chats-changed' });
+        return;
+      }
+      case 'group-update': {
+        const chatId = this.chatIdOf(g);
+        if (!chatId || g.kind !== 'group' || !this.isAdmin(c, g, fromSelf ? hex(c.account.identity.pk) : senderId)) return;
+        if (await c.store.getMessage(payload.id)) return;
+        const at = Math.min(payload.at, Date.now());
+        const lines: MessageContent['system'][] = [];
+        if (payload.name !== undefined) {
+          g.name = payload.name.trim().slice(0, 200);
+          lines.push({ kind: 'group', change: 'name', name: g.name });
+        }
+        if (payload.avatar !== undefined) {
+          if (payload.avatar === null) g.avatar = undefined;
+          else if (avatarMime(payload.avatar)) g.avatar = payload.avatar.slice();
+          else return;
+          lines.push({ kind: 'group', change: 'avatar' });
+        }
+        if (payload.admins !== undefined) {
+          // Only accounts that are in the group; never an empty list (the last admin cannot leave it without one).
+          const members = new Set([...this.memberAccounts(c, g), hex(c.account.identity.pk)]);
+          const admins = [...new Set(payload.admins)].filter((a) => members.has(a));
+          if (!admins.length) return;
+          g.admins = admins;
+          lines.push({ kind: 'group', change: 'admins' });
+        }
+        let i = 0;
+        for (const system of lines) {
+          const rec = await this.storeMessage(c, chatId, i++ === 0 ? payload.id : `${payload.id}.${i}`, at, senderId, fromSelf ? 'sent' : 'delivered', { system });
+          if (rec) this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
+        }
+        await this.save(c);
+        this.emit({ type: 'chats-changed' });
+        return;
+      }
+    }
+  }
+
   private async handleApp(c: Ctx, g: GroupRec, p: Processed): Promise<void> {
     if (!p.sender || !p.plaintext) return;
     const sender = verifyCredential(p.sender.credential, p.sender.sigKey);
@@ -1241,13 +1387,21 @@ class NaishoClient implements Naisho {
         if (!chatId) return;
         if (await c.store.getMessage(payload.id)) return;
         const content: MessageContent = payload.type === 'text' ? { text: payload.text } : { attachment: { ...payload.attachment, name: sanitiseFileName(payload.attachment.name) } };
+        if (payload.replyTo) content.replyTo = payload.replyTo;
+        // Only members can be named (0.2.0 spec §1.6): anyone else is dropped, so a mention never names an outsider.
+        const mentions = this.mentionsIn(c, g, payload.mentions);
+        if (mentions.length) content.mentions = mentions;
         const at = Math.min(payload.at, Date.now());
         // A disappearing message goes at this device's receipt time plus its timer (additions spec C).
         const expiresAt = payload.expiresAfter ? this.expiryNow(c) + payload.expiresAfter * 1000 : undefined;
         const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', content, expiresAt);
         if (!rec) return;
         const meta = c.chats.get(chatId) ?? { unread: 0 };
-        if (!fromSelf) meta.unread++;
+        if (!fromSelf) {
+          meta.unread++;
+          meta.unreadIds = [...(meta.unreadIds ?? []), payload.id].slice(-MAX_READ_IDS);
+          if (mentions.includes(hex(c.account.identity.pk))) meta.mentioned = true;
+        }
         meta.last = { messageId: payload.id, at, fromSelf };
         c.chats.set(chatId, meta);
         if (!fromSelf) this.queueDelivered(c, g, payload.id);
@@ -1273,6 +1427,31 @@ class NaishoClient implements Naisho {
         c.chats.set(chatId, meta2);
         if (rec) this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
         this.emit({ type: 'chats-changed' });
+        return;
+      }
+      case 'reaction':
+      case 'edit':
+      case 'delete':
+      case 'group-update':
+        return this.applyChange(c, g, payload, senderId, fromSelf);
+      case 'read': {
+        // Shown only to someone who sends read receipts too (0.2.0 spec §2): off means neither way.
+        if (fromSelf || !c.account.prefs?.readReceipts) return;
+        const chatId = this.chatIdOf(g);
+        for (const id of payload.ids) {
+          const rec = (await c.store.getMessage(id)) as MessageRecord | undefined;
+          if (!rec || rec.sender !== 'self' || rec.chatId !== chatId || rec.state === 'read' || rec.state === 'failed') continue;
+          rec.state = 'read';
+          await c.store.putMessages([rec]);
+          this.emit({ type: 'message-state', chatId: rec.chatId, messageId: id, state: 'read' });
+        }
+        return;
+      }
+      case 'typing': {
+        const chatId = this.chatIdOf(g);
+        if (fromSelf || !chatId || !c.account.prefs?.typing) return;
+        // Not stored anywhere: an event for the open chat, ending by itself after a few seconds.
+        this.emit({ type: 'typing', chatId, senderId, until: payload.on ? Date.now() + TYPING_SHOWN_MS : Date.now() });
         return;
       }
       case 'delivered': {
@@ -1388,17 +1567,54 @@ class NaishoClient implements Naisho {
     expiresAt?: number,
     ownBlobs?: string[],
   ): Promise<MessageRecord | null> {
-    const ct = sender === 'self' ? undefined : c.contacts.get(sender);
-    const gen = ct ? contactGen(ct) : c.account.sskKeys.length - 1;
-    const ssk = sender === 'self' ? c.account.ssk : await this.sskOf(c, sender, gen);
-    if (!ssk) return null;
-    const rec: MessageRecord = { id, chatId, at, sender, gen, state, body: await sealStored(ssk, id, encode(content, { ignoreUndefined: true })), expiresAt };
+    const sealed = await this.sealBy(c, sender, id, encode(content, { ignoreUndefined: true }));
+    if (!sealed) return null;
+    const rec: MessageRecord = { id, chatId, at, sender, gen: sealed.gen, state, body: sealed.body, expiresAt };
     await c.store.putMessages([rec]);
     if (expiresAt !== undefined) {
       c.expiring.set(id, { chatId, at: expiresAt, blobs: ownBlobs?.length ? ownBlobs : undefined });
       await this.save(c);
     }
     return rec;
+  }
+
+  /**
+   * Seals what `writer` wrote under the writer's current SSK (spec §9), bound to `id`: a message body, an edit, or a
+   * reaction to someone else's message (0.2.0 spec §1). A revoke by the writer takes it with it.
+   */
+  private async sealBy(c: Ctx, writer: string, id: string, plain: Bytes): Promise<SealedBy | null> {
+    const ct = writer === 'self' ? undefined : c.contacts.get(writer);
+    const gen = ct ? contactGen(ct) : c.account.sskKeys.length - 1;
+    const ssk = writer === 'self' ? c.account.ssk : await this.sskOf(c, writer, gen);
+    return ssk ? { gen, body: await sealStored(ssk, id, plain) } : null;
+  }
+
+  private async openBy(c: Ctx, writer: string, id: string, sealed: SealedBy): Promise<Bytes | null> {
+    const ssk = writer === 'self' ? c.account.sskKeys[sealed.gen] : (c.ssks.get(`${writer}:${sealed.gen}`) ?? (await this.sskOf(c, writer, sealed.gen)));
+    if (!ssk) return null;
+    try {
+      return await openStored(ssk, id, sealed.body);
+    } catch {
+      return null;
+    }
+  }
+
+  /** The mentioned contact ids that are members of the group (own account included). */
+  private mentionsIn(c: Ctx, g: GroupRec, ids: string[] | undefined): string[] {
+    if (!ids?.length || g.kind === 'self') return [];
+    const members = new Set([...this.memberAccounts(c, g), hex(c.account.identity.pk)]);
+    return [...new Set(ids)].filter((id) => members.has(id)).slice(0, MAX_MENTIONS);
+  }
+
+  /**
+   * Admin of a group (0.2.0 spec §3): on its admin list and still in it. A group from 0.1.0 has no list, and a group
+   * whose admins have all left has none in it: then every member is one, so a group never ends up ungoverned.
+   */
+  private isAdmin(c: Ctx, g: GroupRec, account: string): boolean {
+    if (g.kind !== 'group') return false;
+    const members = new Set([...this.memberAccounts(c, g), hex(c.account.identity.pk)]);
+    const current = (g.admins ?? []).filter((a) => members.has(a));
+    return current.length ? current.includes(account) : members.has(account);
   }
 
   private async sskOf(c: Ctx, cid: string, gen: number): Promise<Bytes | undefined> {
@@ -1423,9 +1639,41 @@ class NaishoClient implements Naisho {
     const content = await this.contentOf(c, rec);
     const msg: ChatMessage = { id: rec.id, chatId: rec.chatId, senderId: rec.sender, at: rec.at, state: rec.state };
     if (rec.expiresAt !== undefined) msg.expiresAt = rec.expiresAt;
+    if (rec.deleted) return { ...msg, deleted: true };
     if (!content) return { ...msg, unreadable: true };
+    const own = hex(c.account.identity.pk);
+    const who = (id: string): string => (id === own ? 'self' : id);
     if (content.system?.kind === 'timer') msg.system = { kind: 'timer', seconds: content.system.seconds, by: rec.sender };
+    if (content.system?.kind === 'group') {
+      const sys = content.system;
+      msg.system = { kind: 'group', change: sys.change, by: rec.sender, ...(sys.name !== undefined && { name: sys.name }), ...(sys.who !== undefined && { who: who(sys.who) }) };
+    }
     if (content.text !== undefined) msg.text = content.text;
+    if (content.mentions?.length) msg.mentions = content.mentions.map(who);
+    if (rec.editedAt !== undefined) msg.editedAt = rec.editedAt;
+    if (content.replyTo) {
+      const target = (await c.store.getMessage(content.replyTo)) as MessageRecord | undefined;
+      if (target && target.chatId === rec.chatId) {
+        const tc = target.deleted ? null : await this.contentOf(c, target);
+        msg.replyTo = { id: target.id, senderId: target.sender, preview: target.deleted ? 'Deleted message' : tc ? preview(tc) : '' };
+      }
+    }
+    if (rec.reactions) {
+      const by = new Map<string, string[]>();
+      for (const [writer, sealed] of Object.entries(rec.reactions)) {
+        const plain = await this.openBy(c, writer, `${rec.id}/reaction/${writer}`, sealed);
+        if (!plain) continue;
+        let emoji: unknown;
+        try {
+          emoji = decode(plain);
+        } catch {
+          continue;
+        }
+        if (typeof emoji !== 'string' || !emoji || !reactionOk(emoji)) continue;
+        by.set(emoji, [...(by.get(emoji) ?? []), writer]);
+      }
+      if (by.size) msg.reactions = [...by.entries()].map(([emoji, senderIds]) => ({ emoji, senderIds }));
+    }
     if (content.attachment) {
       const a = content.attachment;
       const att: Attachment = { blobId: a.blobId, name: a.name, mime: a.mime, size: a.size, isImage: /^image\//.test(a.mime) };
@@ -1453,11 +1701,13 @@ class NaishoClient implements Naisho {
       return;
     }
     c.mls.acceptWelcome(gid);
-    let meta: { kind: GroupRec['kind']; name: string } = { kind: 'group', name: '' };
+    let meta: { kind: GroupRec['kind']; name: string; admins?: string[]; avatar?: Bytes } = { kind: 'group', name: '' };
     try {
       const key = c.mls.exportSecret(gid, 'naisho/v1/group-meta', gid, 32);
-      const m = decode(open(key, env.m, gid)) as { kind: string; name?: string; lists?: unknown };
+      const m = decode(open(key, env.m, gid)) as { kind: string; name?: string; lists?: unknown; admins?: unknown; avatar?: unknown };
       if (m.kind === 'self' || m.kind === 'direct' || m.kind === 'group') meta = { kind: m.kind, name: String(m.name ?? '').slice(0, 200) };
+      if (meta.kind === 'group' && Array.isArray(m.admins) && m.admins.length <= 64 && m.admins.every((a) => typeof a === 'string' && /^[0-9a-f]{64}$/.test(a))) meta.admins = m.admins as string[];
+      if (meta.kind === 'group' && m.avatar instanceof Uint8Array && m.avatar.length <= MAX_AVATAR && avatarMime(m.avatar)) meta.avatar = m.avatar.slice();
       // The inviter passes on the members' signed device lists, so a joiner with an older copy can check the leaves.
       if (Array.isArray(m.lists)) for (const l of m.lists.slice(0, 64)) this.acceptContactList(c, l);
     } catch {
@@ -1486,7 +1736,7 @@ class NaishoClient implements Naisho {
       this.forgetMlsGroup(c, gid);
       return;
     }
-    const g: GroupRec = { groupId: gid, kind: meta.kind, name: meta.name, route: this.routeOf(c, gid), cursor: 0 };
+    const g: GroupRec = { groupId: gid, kind: meta.kind, name: meta.name, route: this.routeOf(c, gid), cursor: 0, admins: meta.admins, avatar: meta.avatar };
     if (resyncing) c.groups.delete(hex(gid));
     if (g.kind === 'direct') {
       g.peer = others[0];
@@ -1538,7 +1788,7 @@ class NaishoClient implements Naisho {
     }
   }
 
-  private async selfSync(c: Ctx, body: { contact?: SyncedContact; displayName?: string; hasDuress?: boolean; deviceList?: Bytes }): Promise<void> {
+  private async selfSync(c: Ctx, body: { contact?: SyncedContact; displayName?: string; hasDuress?: boolean; deviceList?: Bytes; prefs?: AccountState['prefs'] }): Promise<void> {
     const g = this.selfGroup(c);
     if (!g) return;
     await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'self-sync', ...body }).catch(() => undefined);
@@ -1548,6 +1798,12 @@ class NaishoClient implements Naisho {
     if (typeof p.displayName === 'string') c.account.displayName = p.displayName.slice(0, 200);
     // (the sender is one of this account's devices in the pinned self group; still, take nothing unchecked)
     if (typeof p.hasDuress === 'boolean') c.account.hasDuress = p.hasDuress;
+    if (p.prefs && typeof p.prefs === 'object') {
+      const prefs = { ...c.account.prefs };
+      if (typeof p.prefs.readReceipts === 'boolean') prefs.readReceipts = p.prefs.readReceipts;
+      if (typeof p.prefs.typing === 'boolean') prefs.typing = p.prefs.typing;
+      c.account.prefs = prefs;
+    }
     if (p.deviceList !== undefined) this.acceptOwnList(c, p.deviceList);
     const key32 = (x: unknown): x is Bytes => x instanceof Uint8Array && x.length === 32;
     if (p.ssk && key32(p.ssk.key) && key32(p.ssk.salt) && !c.account.sskSalts.some((x) => equal(x, p.ssk!.salt)) && c.account.sskSalts.length < 64) {
@@ -1909,13 +2165,26 @@ class NaishoClient implements Naisho {
         unread: meta.unread,
         compromised: g2.compromised || undefined,
         disappearAfter: meta.disappearAfter || undefined,
+        mentioned: (meta.unread > 0 && meta.mentioned) || undefined,
+        ...(g.kind === 'group' && this.groupRoles(c, g)),
       });
     }
     return [...out.values()].sort((a, b) => (b.lastMessage?.at ?? 0) - (a.lastMessage?.at ?? 0));
   }
 
+  private groupRoles(c: Ctx, g: GroupRec): Pick<ChatSummary, 'admins' | 'isAdmin' | 'avatarId'> {
+    const own = hex(c.account.identity.pk);
+    const members = [...this.memberAccounts(c, g), own];
+    return {
+      admins: members.filter((m) => this.isAdmin(c, g, m)).map((m) => (m === own ? 'self' : m)),
+      isAdmin: this.isAdmin(c, g, own),
+      avatarId: g.avatar ? hex(na().crypto_generichash(8, g.avatar, null)) : undefined,
+    };
+  }
+
   private async previewOf(c: Ctx, messageId: string): Promise<string> {
     const rec = (await c.store.getMessage(messageId)) as MessageRecord | undefined;
+    if (rec?.deleted) return 'Deleted message';
     const content = rec && (await this.contentOf(c, rec));
     return content ? preview(content) : '';
   }
@@ -1946,6 +2215,7 @@ class NaishoClient implements Naisho {
   private async createMlsGroup(c: Ctx, kind: GroupRec['kind'], name: string, peer?: ContactRec): Promise<GroupRec> {
     const gid = c.mls.createGroup();
     const g: GroupRec = { groupId: gid, kind, name, peer: peer?.id, route: this.routeOf(c, gid), cursor: 0 };
+    if (kind === 'group') g.admins = [hex(c.account.identity.pk)]; // whoever creates a group is its first admin
     c.groups.set(hex(gid), g);
     this.watch(c, g.route, { type: 'group', gid: hex(gid) });
     const theirs = peer ? await this.claimFor(c, peer.poolId, peer.poolSecret, peer.identityKey) : { kps: [], routes: [] };
@@ -2103,8 +2373,11 @@ class NaishoClient implements Naisho {
       const rec = (await this.storeMessage(c, chatId, id, at, 'self', 'sending', content, expiresAfter ? this.expiryNow(c) + expiresAfter * 1000 : undefined, blobs))!;
       this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
       const x = expiresAfter || undefined;
+      const thread = { replyTo: content.replyTo, mentions: content.mentions };
       const payload: Payload =
-        content.text !== undefined ? { v: 1, id, at, type: 'text', text: content.text, expiresAfter: x } : { v: 1, id, at, type: 'attachment', attachment: content.attachment!, expiresAfter: x };
+        content.text !== undefined
+          ? { v: 1, id, at, type: 'text', text: content.text, expiresAfter: x, ...thread }
+          : { v: 1, id, at, type: 'attachment', attachment: content.attachment!, expiresAfter: x, ...thread };
       try {
         await this.groupSend(c, g, payload, x);
         rec.state = 'sent';
@@ -2123,10 +2396,167 @@ class NaishoClient implements Naisho {
     });
   }
 
-  async sendText(chatId: string, markdown: string): Promise<ChatMessage> {
+  async sendText(chatId: string, markdown: string, options?: { replyTo?: string; mentions?: string[] }): Promise<ChatMessage> {
     if (utf8(markdown).length > MAX_TEXT) fail('text-too-long');
     if (!markdown.trim()) fail('empty-message');
-    return this.sendContent(chatId, { text: markdown });
+    const c = this.c;
+    const content: MessageContent = { text: markdown };
+    if (options?.replyTo) {
+      const target = (await c.store.getMessage(options.replyTo)) as MessageRecord | undefined;
+      if (!target || target.chatId !== chatId) fail('unknown-message');
+      content.replyTo = options.replyTo;
+    }
+    const mentions = this.mentionsIn(c, this.groupOfChat(c, chatId), options?.mentions);
+    if (mentions.length) content.mentions = mentions;
+    return this.sendContent(chatId, content);
+  }
+
+  /** Sends a change to the chat and applies it here (a device never receives its own MLS messages). */
+  private async sendChange(c: Ctx, g: GroupRec, payload: Payload, x?: number): Promise<void> {
+    await this.groupSend(c, g, payload, x);
+    await this.applyChange(c, g, payload, 'self', true);
+  }
+
+  /** A message of this chat that is still there (and, for `own`, this account's). */
+  private async ownedMessage(c: Ctx, chatId: string, messageId: string, own: boolean): Promise<MessageRecord> {
+    const rec = (await c.store.getMessage(messageId)) as MessageRecord | undefined;
+    if (!rec || rec.chatId !== chatId || rec.deleted) fail('unknown-message');
+    if (own && rec!.sender !== 'self') fail('not-own-message');
+    return rec!;
+  }
+
+  async react(chatId: string, messageId: string, emoji: string): Promise<void> {
+    if (!reactionOk(emoji)) fail('bad-reaction');
+    const c = this.c;
+    await this.ownedMessage(c, chatId, messageId, false);
+    await this.run(async () => {
+      const g = this.groupOfChat(c, chatId);
+      const x = this.timerOf(c, chatId) || undefined;
+      await this.sendChange(c, g, { v: 1, id: newId(), at: Date.now(), type: 'reaction', target: messageId, emoji, expiresAfter: x }, x);
+    });
+  }
+
+  async editMessage(chatId: string, messageId: string, markdown: string, mentions?: string[]): Promise<void> {
+    if (utf8(markdown).length > MAX_TEXT) fail('text-too-long');
+    if (!markdown.trim()) fail('empty-message');
+    const c = this.c;
+    const rec = await this.ownedMessage(c, chatId, messageId, true);
+    if ((await this.contentOf(c, rec))?.text === undefined) fail('not-editable');
+    await this.run(async () => {
+      const g = this.groupOfChat(c, chatId);
+      const m = this.mentionsIn(c, g, mentions);
+      const x = this.timerOf(c, chatId) || undefined;
+      await this.sendChange(c, g, { v: 1, id: newId(), at: Date.now(), type: 'edit', target: messageId, text: markdown, mentions: m.length ? m : undefined, expiresAfter: x }, x);
+    });
+  }
+
+  async deleteMessage(chatId: string, messageId: string, forMe = false): Promise<void> {
+    const c = this.c;
+    const rec = await this.ownedMessage(c, chatId, messageId, !forMe);
+    await this.run(async () => {
+      if (forMe) {
+        await c.store.deleteMessages([messageId]);
+        c.expiring.delete(messageId);
+        await this.save(c);
+        this.emit({ type: 'messages-removed', chatId, messageIds: [messageId] });
+        return;
+      }
+      const g = this.groupOfChat(c, chatId);
+      await this.sendChange(c, g, { v: 1, id: newId(), at: Date.now(), type: 'delete', target: messageId });
+      // Our own upload goes from the server at once (0.2.0 spec §1.4).
+      const a = (await this.contentOf(c, rec))?.attachment;
+      for (const blobId of a ? [a.blobId, ...(a.thumbnail ? [a.thumbnail.blobId] : [])] : []) await this.api.deleteBlob(blobId).catch(() => undefined);
+    });
+  }
+
+  typing(chatId: string): void {
+    const c = this.ctx;
+    if (!c || c.closed || !c.account.prefs?.typing) return;
+    const now = Date.now();
+    if (now - (c.typingSent.get(chatId) ?? 0) < TYPING_SEND_MS) return;
+    c.typingSent.set(chatId, now);
+    void this.run(async () => {
+      const g = this.groupOfChat(c, chatId);
+      // The server may drop it after a minute (its floor): nobody needs it later.
+      if (this.sendable(c, g)) await this.groupSend(c, g, { v: 1, id: newId(), at: now, type: 'typing', on: true }, 60);
+    }).catch(() => undefined);
+  }
+
+  async privacy(): Promise<{ readReceipts: boolean; typingIndicators: boolean }> {
+    const p = this.c.account.prefs;
+    return { readReceipts: !!p?.readReceipts, typingIndicators: !!p?.typing };
+  }
+
+  async setPrivacy(change: { readReceipts?: boolean; typingIndicators?: boolean }): Promise<void> {
+    const c = this.c;
+    await this.run(async () => {
+      const prefs = { ...c.account.prefs };
+      if (typeof change.readReceipts === 'boolean') prefs.readReceipts = change.readReceipts;
+      if (typeof change.typingIndicators === 'boolean') prefs.typing = change.typingIndicators;
+      c.account.prefs = prefs;
+      await this.save(c);
+      await this.selfSync(c, { prefs });
+    });
+  }
+
+  private adminGroup(c: Ctx, chatId: string): GroupRec {
+    const g = this.groupOfChat(c, chatId);
+    if (g.kind !== 'group') fail('not-a-group');
+    if (!this.isAdmin(c, g, hex(c.account.identity.pk))) fail('not-admin');
+    if (!this.sendable(c, g)) fail('chat-not-sendable');
+    return g;
+  }
+
+  async updateGroup(chatId: string, change: { name?: string; avatar?: Blob | null }): Promise<void> {
+    const c = this.c;
+    const name = change.name?.trim().slice(0, 200);
+    if (change.name !== undefined && !name) fail('empty-name');
+    let avatar: Bytes | null | undefined;
+    if (change.avatar === null) avatar = null;
+    else if (change.avatar) {
+      avatar = new Uint8Array(await change.avatar.arrayBuffer());
+      if (avatar.length > MAX_AVATAR || !avatarMime(avatar)) fail('bad-avatar');
+    }
+    if (name === undefined && avatar === undefined) return;
+    await this.run(async () => {
+      const g = this.adminGroup(c, chatId);
+      await this.sendChange(c, g, { v: 1, id: newId(), at: Date.now(), type: 'group-update', name, avatar });
+    });
+  }
+
+  async setAdmin(chatId: string, contactId: string, admin: boolean): Promise<void> {
+    const c = this.c;
+    await this.run(async () => {
+      const g = this.adminGroup(c, chatId);
+      const own = hex(c.account.identity.pk);
+      const id = contactId === 'self' ? own : contactId;
+      const members = [...this.memberAccounts(c, g), own];
+      if (!members.includes(id)) fail('not-a-member');
+      const current = members.filter((m) => this.isAdmin(c, g, m));
+      const admins = admin ? [...new Set([...current, id])] : current.filter((a) => a !== id);
+      if (!admins.length) fail('last-admin');
+      await this.sendChange(c, g, { v: 1, id: newId(), at: Date.now(), type: 'group-update', admins });
+    });
+  }
+
+  async removeFromGroup(chatId: string, contactId: string): Promise<void> {
+    const c = this.c;
+    await this.run(async () => {
+      const g = this.adminGroup(c, chatId);
+      const ct = c.contacts.get(contactId);
+      const leaves = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => hex(this.memberIdentity(m) ?? new Uint8Array()) === contactId);
+      if (!ct || !leaves.length) fail('not-a-member');
+      if (!(await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(leaves.map((l) => l.index))) as CommitOut))) fail('remove-failed');
+      const rec = await this.storeMessage(c, chatId, newId(), Date.now(), 'self', 'sent', { system: { kind: 'group', change: 'removed', who: contactId } });
+      if (rec) this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
+    });
+  }
+
+  async groupAvatar(chatId: string): Promise<string | null> {
+    const c = this.c;
+    const g = this.groupOfChat(c, chatId);
+    const mime = g.avatar && avatarMime(g.avatar);
+    return mime ? URL.createObjectURL(new Blob([g.avatar as BlobPart], { type: mime })) : null;
   }
 
   private async uploadBlob(c: Ctx, source: AsyncIterable<Bytes>, size: number, onProgress?: (f: number) => void, x?: number): Promise<{ blobId: string; key: Bytes; sha256: Bytes }> {
@@ -2297,10 +2727,18 @@ class NaishoClient implements Naisho {
     const c = this.c;
     await this.run(async () => {
       const meta = c.chats.get(chatId);
-      if (meta && meta.unread) {
+      if (meta && (meta.unread || meta.unreadIds?.length)) {
+        const ids = meta.unreadIds ?? [];
         meta.unread = 0;
+        meta.mentioned = undefined;
+        meta.unreadIds = undefined;
         await this.save(c);
         this.emit({ type: 'chats-changed' });
+        // Read receipts only while the user has them on (off by default, 0.2.0 spec §2).
+        if (c.account.prefs?.readReceipts && ids.length) {
+          const g = this.groupOfChat(c, chatId);
+          if (this.sendable(c, g)) await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'read', ids }).catch(() => undefined);
+        }
       }
     });
   }
@@ -3004,9 +3442,17 @@ function shuffle<T>(xs: T[]): T[] {
 }
 
 function preview(content: MessageContent): string {
+  if (content.system?.kind === 'group') return content.system.change === 'name' ? `Group renamed` : 'Group changed';
   if (content.text !== undefined) return content.text.replace(/\s+/g, ' ').slice(0, 100);
   if (content.attachment?.voice) return 'Voice message';
   return content.attachment ? `📎 ${content.attachment.name}`.slice(0, 100) : '';
+}
+
+/** The image type of a group avatar by its magic bytes (0.2.0 spec §3): JPEG or WebP, nothing else. */
+function avatarMime(b: Bytes): 'image/jpeg' | 'image/webp' | null {
+  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.length > 12 && String.fromCharCode(...b.subarray(0, 4)) === 'RIFF' && String.fromCharCode(...b.subarray(8, 12)) === 'WEBP') return 'image/webp';
+  return null;
 }
 
 /** A queue of incoming bodies that flows can wait on with a predicate. */
