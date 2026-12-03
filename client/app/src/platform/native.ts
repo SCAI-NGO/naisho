@@ -102,6 +102,33 @@ export async function openWithOs(url: string, name: string, mime: string): Promi
   await NaishoNative.openWith({ path, mime: type });
 }
 
+/**
+ * Saves a file the user keeps (a backup, 0.2.0 spec §5): a download in the browser; in the Android app, the public
+ * Documents/Naisho folder. Returns where it went in the app, or null for a browser download.
+ */
+export async function saveFile(blob: Blob, name: string): Promise<string | null> {
+  const safe = safeName(name);
+  if (!isNative()) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safe;
+    a.rel = 'noopener';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    return null;
+  }
+  const { Filesystem, Directory } = await import('@capacitor/filesystem');
+  const path = `Naisho/${safe}`;
+  for (let at = 0; at < blob.size || at === 0; at += WRITE_CHUNK) {
+    const data = toBase64(new Uint8Array(await blob.slice(at, at + WRITE_CHUNK).arrayBuffer()));
+    if (at === 0) await Filesystem.writeFile({ path, directory: Directory.Documents, data, recursive: true });
+    else await Filesystem.appendFile({ path, directory: Directory.Documents, data });
+    if (blob.size === 0) break;
+  }
+  return `Documents/${path}`;
+}
+
 export function onResume(run: () => void): () => void {
   if (!isNative()) return () => undefined;
   const h = App.addListener('resume', run);

@@ -4,9 +4,10 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Naisho, Session } from '@naisho/crypto/facade';
-import { connect as defaultConnect, instanceFromInvite, type Connect } from './naisho';
+import { connect as defaultConnect, instanceFromBackup, instanceFromInvite, type Connect } from './naisho';
 import { createSecureStore, withReliableClear, type PlatformSecureStore } from '../platform/secureStore';
 import { connectionsLocked, lockConnectionsTo } from '../platform/csp';
+import { codedError } from './errors';
 import { onResume, purgeOpenedFiles, wipeWebViewData } from '../platform/native';
 
 // rememberedLogin() reads only the secure store, so any client can answer it; this one never connects anywhere.
@@ -27,6 +28,8 @@ interface AppValue {
   register(inviteCode: string, loginName: string, password: string, displayName: string): Promise<void>;
   /** Resolves when the outcome is known; the phase changes accordingly. Rejects only for a failed login. */
   login(loginName: string, password: string, instanceUrl?: string): Promise<void>;
+  /** Restores a backup on this device (0.2.0 spec §5); rejects with the core's error code. */
+  restore(file: Blob, recoveryCode: string, loginName: string, password: string): Promise<void>;
   linked(session: Session): void;
   logout(): Promise<void>;
   /** After Jericho, here or elsewhere: forget everything and show the first run, exactly like a new install. */
@@ -165,6 +168,19 @@ export function AppProvider({
           }
           throw e;
         }
+        if (result.kind === 'fresh') return becomeFresh();
+        if (result.kind === 'link-required') return setPhase({ kind: 'link' });
+        setPhase({ kind: 'ready', session: result.session });
+      },
+      async restore(file, recoveryCode, loginName, password) {
+        let url: string;
+        try {
+          url = await instanceFromBackup(file, recoveryCode);
+        } catch (e) {
+          throw codedError(e instanceof Error && e.message === 'backup-bad-file' ? 'backup-bad-file' : 'backup-wrong-code');
+        }
+        const n = await clientFor(url);
+        const result = await n.restoreBackup(file, recoveryCode, loginName, password);
         if (result.kind === 'fresh') return becomeFresh();
         if (result.kind === 'link-required') return setPhase({ kind: 'link' });
         setPhase({ kind: 'ready', session: result.session });

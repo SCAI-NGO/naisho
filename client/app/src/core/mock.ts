@@ -8,6 +8,7 @@
 //   password "wrong"                  → failure (wrong-password where the current password is asked again)
 //   login name "taken" at registration → login-name-taken
 // Any invite or link code with the right prefix is accepted.
+// Backups: a file that starts with NAISHO-BACKUP-1 and any naisho-backup: code restore; a code with "WRONG" does not.
 
 import type {
   AdminAccount,
@@ -193,6 +194,30 @@ function seed(): State {
       maxGroupMembers: 64,
     },
   };
+}
+
+const BACKUP_MAGIC = 'NAISHO-BACKUP-1\n';
+
+/** FileReader rather than Blob.arrayBuffer: the test DOM has only the former. */
+function readHead(blob: Blob): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(new Uint8Array(r.result as ArrayBuffer));
+    r.onerror = () => reject(r.error);
+    r.readAsArrayBuffer(blob);
+  });
+}
+
+async function checkBackup(file: Blob | Uint8Array, recoveryCode: string): Promise<void> {
+  const head = file instanceof Uint8Array ? file.slice(0, BACKUP_MAGIC.length) : await readHead(file.slice(0, BACKUP_MAGIC.length));
+  if (new TextDecoder().decode(head) !== BACKUP_MAGIC) throw codedError('backup-bad-file');
+  if (!/^naisho-backup:/i.test(recoveryCode.trim()) || /WRONG/i.test(recoveryCode)) throw codedError('backup-wrong-code');
+}
+
+/** The mock's stand-in for `backupInstance`: every backup belongs to the mock instance. */
+export async function mockBackupInstance(file: Blob, recoveryCode: string): Promise<string> {
+  await checkBackup(file, recoveryCode);
+  return 'https://naisho.example.org';
 }
 
 export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {}): Naisho {
@@ -649,6 +674,32 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     },
 
     devices: async () => s.devices.map((d) => ({ ...d })),
+    async backupInfo() {
+      const b = s.devices.find((d) => d.backup);
+      return b ? { deviceId: b.deviceId, createdAt: b.createdAt } : null;
+    },
+    async createBackup(password) {
+      await checkPassword(password);
+      const info = { deviceId: 'b-' + digits(6), createdAt: Date.now() };
+      s.devices = [...s.devices.filter((d) => !d.backup), { ...info, current: false, pending: false, backup: true }];
+      const code = digits(32).replace(/(.{5})/g, '$1-').replace(/-$/, '');
+      return {
+        file: new Blob([BACKUP_MAGIC, 'mock'], { type: 'application/octet-stream' }),
+        fileName: `naisho-backup-${new Date().toISOString().slice(0, 10)}.naisho`,
+        recoveryCode: `naisho-backup:${code}`,
+        info,
+      };
+    },
+    async deleteBackup(password) {
+      await checkPassword(password);
+      s.devices = s.devices.filter((d) => !d.backup);
+    },
+    async restoreBackup(file, recoveryCode, loginName, password): Promise<LoginResult> {
+      await checkBackup(file, recoveryCode);
+      const r = await this.login(loginName, password);
+      if (r.kind === 'ok') s.devices = [{ deviceId: r.session.deviceId, createdAt: Date.now(), current: true, pending: false }];
+      return r.kind === 'link-required' ? { kind: 'ok', session: (s.session = newSession(loginName)) } : r;
+    },
     async removeDevice(deviceId, password) {
       await checkPassword(password);
       s.devices = s.devices.filter((d) => d.deviceId !== deviceId);
