@@ -652,6 +652,13 @@ function Composer({
             if (e.target.value) naisho.typing(chat.id);
           }}
           onSelect={(e) => setCursor(e.currentTarget.selectionStart ?? 0)}
+          onKeyDown={(e) => {
+            // With a mouse or trackpad (a desktop), Enter sends and Shift+Enter starts a new line. On a touch screen
+            // Enter keeps its line break: the send button is right there. Never while an IME is still composing.
+            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || !window.matchMedia?.('(pointer: fine)').matches) return;
+            e.preventDefault();
+            if (!sending) void send();
+          }}
           {...PRIVATE_INPUT}
           className="max-h-40 min-h-11 flex-1 resize-none rounded-md border border-sinew bg-oil-3 px-3 py-2.5 text-[0.95rem] text-bone placeholder:text-bone-faint focus:border-verdigris focus:outline-none"
           style={{ fieldSizing: 'content' } as React.CSSProperties}
