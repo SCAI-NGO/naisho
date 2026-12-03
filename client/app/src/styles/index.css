@@ -1,0 +1,283 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+@import 'tailwindcss';
+
+/* Biomechanical, quiet: oil-black and bone, muted flesh, verdigris; one signal red for Jericho and alerts. */
+@theme {
+  --color-oil: #0b0b0a;
+  --color-oil-2: #141311;
+  --color-oil-3: #1c1a17;
+  --color-sinew: #2e2924;
+  --color-bone: #e8e0cf;
+  --color-bone-dim: #b3aa98;
+  --color-bone-faint: #847c6e;
+  --color-flesh: #c19a88;
+  --color-flesh-dim: #7a5a4e;
+  --color-verdigris: #4f7f6f;
+  --color-verdigris-bright: #79a896;
+  --color-signal: #e3262d;
+
+  --font-sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --font-display: 'Syne Variable', 'IBM Plex Sans', sans-serif;
+}
+
+:root {
+  color-scheme: dark;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  background: var(--color-oil);
+  color: var(--color-bone);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  /* A faint organic grain behind everything: two soft radial bruises, no images. */
+  background-image:
+    radial-gradient(120% 60% at 0% 0%, rgb(193 154 136 / 0.05), transparent 60%),
+    radial-gradient(90% 50% at 100% 100%, rgb(79 127 111 / 0.06), transparent 60%);
+  background-attachment: fixed;
+}
+
+::selection {
+  background: rgb(79 127 111 / 0.45);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-verdigris-bright);
+  outline-offset: 2px;
+}
+
+@layer components {
+  /* Frames: a thin sinew border with bevelled, riveted corners. */
+  .frame {
+    position: relative;
+    border: 1px solid var(--color-sinew);
+    border-radius: 10px;
+    box-shadow:
+      inset 0 1px 0 rgb(232 224 207 / 0.04),
+      0 10px 30px -18px rgb(0 0 0 / 0.9);
+  }
+  .frame::before,
+  .frame::after {
+    content: '';
+    position: absolute;
+    top: 7px;
+    width: 4px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--color-sinew);
+    box-shadow: inset 0 0 0 1px rgb(232 224 207 / 0.08);
+  }
+  .frame::before {
+    left: 7px;
+  }
+  .frame::after {
+    right: 7px;
+  }
+  .frame-danger {
+    border-color: rgb(227 38 45 / 0.55);
+  }
+  .frame-danger::before,
+  .frame-danger::after {
+    background: var(--color-signal);
+  }
+
+  .bubble {
+    border-radius: 14px;
+    border: 1px solid var(--color-sinew);
+    overflow-wrap: anywhere;
+    /* Nothing a message contains may paint outside its bubble (no fake dialogs drawn over the app). */
+    overflow: hidden;
+    contain: paint;
+  }
+  .bubble-other {
+    background: var(--color-oil-2);
+    border-top-left-radius: 4px;
+  }
+  .bubble-self {
+    background: linear-gradient(180deg, rgb(79 127 111 / 0.16), rgb(79 127 111 / 0.09));
+    border-color: rgb(79 127 111 / 0.4);
+    border-top-right-radius: 4px;
+  }
+}
+
+/* Breathing: very slow, very slight. Off for reduced motion. */
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.82;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.025);
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.breathe {
+  animation: breathe 5.5s cubic-bezier(0.45, 0.05, 0.35, 1) infinite;
+  transform-origin: center;
+  transform-box: fill-box;
+}
+.spin {
+  animation: spin 2.4s linear infinite;
+  transform-origin: 24px 24px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .breathe,
+  .spin {
+    animation: none;
+  }
+  * {
+    transition: none !important;
+  }
+}
+
+/* Message Markdown. */
+.md {
+  font-size: 0.95rem;
+  line-height: 1.55;
+  color: var(--color-bone);
+}
+.md > * + * {
+  margin-top: 0.55em;
+}
+.md strong {
+  font-weight: 600;
+}
+.md em {
+  font-style: italic;
+}
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  font-weight: 600;
+  font-size: 1.05em;
+}
+.md ul {
+  list-style: disc;
+  padding-left: 1.3em;
+}
+.md ol {
+  list-style: decimal;
+  padding-left: 1.3em;
+}
+.md blockquote {
+  border-left: 2px solid var(--color-flesh-dim);
+  padding-left: 0.8em;
+  color: var(--color-bone-dim);
+}
+.md code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: rgb(11 11 10 / 0.6);
+  border: 1px solid var(--color-sinew);
+  border-radius: 4px;
+  padding: 0.05em 0.3em;
+}
+.md pre {
+  overflow-x: auto;
+  background: rgb(11 11 10 / 0.7);
+  border: 1px solid var(--color-sinew);
+  border-radius: 6px;
+  padding: 0.7em 0.8em;
+}
+.md pre code {
+  border: 0;
+  padding: 0;
+  background: none;
+}
+.md table {
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+}
+.md th,
+.md td {
+  border: 1px solid var(--color-sinew);
+  padding: 0.25em 0.6em;
+}
+.md hr {
+  border: 0;
+  height: 6px;
+  background: radial-gradient(circle, var(--color-sinew) 1.6px, transparent 2px) 0 0 / 12px 6px repeat-x;
+}
+.md .math-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  contain: paint;
+}
+/* Inline formulas are clipped to their own box too; `clip` (unlike `hidden`) keeps the text baseline. */
+.md .math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow: clip;
+  overflow-clip-margin: 0.15em;
+  contain: paint;
+  vertical-align: baseline;
+}
+.md .katex {
+  font-size: 1.08em;
+}
+.md-link {
+  color: var(--color-verdigris-bright);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-align: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.md-image-placeholder {
+  display: inline-block;
+  border: 1px dashed var(--color-sinew);
+  border-radius: 6px;
+  padding: 0.3em 0.7em;
+  color: var(--color-bone-faint);
+  font-size: 0.85em;
+}
+.md-image {
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+/* highlight.js tokens in the palette. */
+.hljs-keyword,
+.hljs-built_in,
+.hljs-selector-tag {
+  color: var(--color-verdigris-bright);
+}
+.hljs-string,
+.hljs-attr,
+.hljs-template-tag {
+  color: var(--color-flesh);
+}
+.hljs-number,
+.hljs-literal,
+.hljs-variable {
+  color: #d7b98e;
+}
+.hljs-comment,
+.hljs-meta {
+  color: var(--color-bone-faint);
+  font-style: italic;
+}
+.hljs-title,
+.hljs-function,
+.hljs-section {
+  color: var(--color-bone);
+  font-weight: 500;
+}

@@ -1,0 +1,37 @@
+# .NET
+[Bb]in/
+[Oo]bj/
+*.user
+.vs/
+TestResults/
+
+# Node
+node_modules/
+dist/
+coverage/
+
+# Rust
+target/
+crypto/naisho-mls/pkg/
+
+# Android build output (the project itself is tracked)
+client/app/android/app/build/
+client/app/android/build/
+client/app/android/.gradle/
+client/app/android/local.properties
+client/app/android/app/src/main/assets/public/
+
+# Local configuration and secrets
+.env
+deploy/.env
+*.keystore
+*.jks
+
+# Agent scratch
+.superpowers/
+.claude/worktrees/
+
+.DS_Store
+
+# Generated OpenMLS WASM (built by CI and the app build)
+client/packages/crypto/wasm/

@@ -1,0 +1,36 @@
+# Keeps what the build pulls in up to date, each pinned where it is used: actions to commit hashes, base images to
+# digests, NuGet packages to packages.lock.json, npm packages to pnpm-lock.yaml, crates to Cargo.lock.
+# Node and .NET only on their LTS lines (even majors), as in kumbukumbu.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: dotnet/*
+        versions: ["11.x", "13.x", "15.x"]
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly
+  - package-ecosystem: nuget
+    directory: /server
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /crypto/naisho-opaque
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /crypto/naisho-mls
+    schedule:
+      interval: weekly

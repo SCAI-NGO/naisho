@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    name: Server
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restart MongoDB as a replica set
+        run: |
+          docker run -d --name rs -p 27018:27017 mongo:8 --replSet rs0 --bind_ip_all
+          for i in $(seq 30); do
+            docker exec rs mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; quit(db.hello().isWritablePrimary ? 0 : 1)" && break
+            sleep 1
+          done
+          echo "NAISHO_TEST_MONGO=mongodb://localhost:27018/?directConnection=true" >> "$GITHUB_ENV"
+      - name: OPAQUE library
+        run: |
+          cargo test --locked --manifest-path crypto/naisho-opaque/Cargo.toml
+          cargo build --release --locked --manifest-path crypto/naisho-opaque/Cargo.toml
+          echo "NAISHO_OPAQUE_LIB=$GITHUB_WORKSPACE/crypto/naisho-opaque/target/release/libnaisho_opaque.so" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - run: dotnet restore server/Naisho.slnx --locked-mode
+      - run: dotnet build server/Naisho.slnx --configuration Release --no-restore
+      - run: dotnet test --solution server/Naisho.slnx --configuration Release --no-build
+      # The crypto core against this server and MongoDB, end to end (client/packages/crypto/test/integration).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm install -g pnpm@10.32.1
+      - name: MLS to WebAssembly
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --locked --version 0.15.1
+          pnpm install --frozen-lockfile
+          pnpm -C crypto/naisho-mls build
+      - name: Integration test
+        run: pnpm -C client/packages/crypto test:integration
+        env:
+          NAISHO_SKIP_BUILD: 'true'
+
+  client:
+    name: Client
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm install -g pnpm@10.32.1
+      - name: MLS to WebAssembly
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --locked --version 0.15.1
+          cargo test --locked --manifest-path crypto/naisho-mls/Cargo.toml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C crypto/naisho-mls build
+      - run: pnpm -r test
+      - run: pnpm -C client/app build
+      # The PWA builds on every pull request too; only version tags publish it (pwa.yml).
+      - run: pnpm -C client/app build:pwa
+      # The OPAQUE interop test: our server role against the client library the app uses.
+      - run: |
+          cargo build --release --locked --manifest-path crypto/naisho-opaque/Cargo.toml
+          cd crypto/naisho-opaque/tests && pnpm install --frozen-lockfile --ignore-workspace && node interop.mjs
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: client
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm install -g pnpm@10.32.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - name: Build the debug APK
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --locked --version 0.15.1
+          pnpm install --frozen-lockfile
+          pnpm -C crypto/naisho-mls build
+          pnpm -C client/app build
+          pnpm -C client/app exec cap sync android
+          cd client/app/android && ./gradlew --no-daemon assembleDebug
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: naisho-debug-apk
+          path: client/app/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14

@@ -1,0 +1,13 @@
+# The image needs only the server, the OPAQUE crate and the notices.
+**/node_modules
+**/target
+**/bin
+**/obj
+client
+docs
+deploy
+.git
+.github
+.claude
+.superpowers
+**/.env

@@ -1,0 +1,11 @@
+# The client: the crypto core (no React, no DOM UI) and the Capacitor app built on it.
+packages:
+  - client/packages/*
+  - client/app
+
+# @capacitor/cli (a build tool: it only syncs and unpacks templates, nothing of it ships) still depends on tar 7, which
+# has several path-traversal advisories; tar 8 keeps the extract() API the CLI uses.
+overrides:
+  "@capacitor/cli>tar": ^8.1.0
+  # Only its unused HTML extension calls KaTeX; one KaTeX, the patched one, for everything.
+  "micromark-extension-math>katex": ^0.19.1
