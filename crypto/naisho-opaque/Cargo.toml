@@ -24,7 +24,7 @@ test-client = []
 [dependencies]
 # The cipher suite must match @serenity-kit/opaque 1.x byte for byte: same opaque-ke major, same argon2 major.
 opaque-ke = { version = "4.0.1", features = ["argon2"] }
-argon2 = "0.5"
+argon2 = "0.6"
 sha2 = "0.10.9"
 generic-array = "=0.14.7"
 rand = "0.8.5"
