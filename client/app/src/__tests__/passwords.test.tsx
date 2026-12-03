@@ -52,6 +52,18 @@ describe('asking for the password again', () => {
     expect(screen.queryByRole('button', { name: 'Join with an invite code' })).toBeNull();
   });
 
+  it('shows the link code while it waits for the new device', async () => {
+    await readyAs('mara', '/settings/link', (n) => {
+      const start = n.startDeviceLink.bind(n);
+      n.startDeviceLink = () => {
+        const o = start();
+        o.waitForDevice = () => new Promise(() => {}); // the new device has not answered yet
+        return o;
+      };
+    });
+    expect(await screen.findByText('Valid for ten minutes, for one device.')).toBeInTheDocument();
+  });
+
   it('links a device only after the number shown there is typed here, with the password', async () => {
     let shown = '';
     await readyAs('mara', '/settings/link', (n) => {
