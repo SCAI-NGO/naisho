@@ -101,11 +101,11 @@ public sealed class CorsOptions
     /// <c>http://localhost</c>), e.g. a Vite dev server.</summary>
     public string[] Origins { get; set; } = [];
 
-    /// <summary>Origins of the PWA (additions spec A.1), comma-separated. The official one is <c>https://app.naisho.tidesson.net</c> (ADR 0002); a
+    /// <summary>Origins of the PWA (additions spec A.1), comma-separated. The official one is <c>https://naisho.tidesson.net</c> (ADR 0002); a
     /// self-hoster who serves the PWA from a host name of their own adds it here. Empty allows none.</summary>
     public string PwaOrigins { get; set; } = DefaultPwaOrigins;
 
-    public const string DefaultPwaOrigins = "https://app.naisho.tidesson.net";
+    public const string DefaultPwaOrigins = "https://naisho.tidesson.net";
 
     /// <summary>Every origin the API answers to: the app's own, the PWA's and the configured extras, normalised.</summary>
     public string[] AllowedOrigins() =>

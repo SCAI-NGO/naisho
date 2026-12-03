@@ -2,7 +2,7 @@
 #
 # The PWA of a release (additions spec A.1, ADR 0002), built from version tags only. The build and the SHA-256 of
 # every file (pwa-hashes.txt) are a workflow artifact, "naisho-pwa-vX.Y.Z": the maintainer serves exactly these files
-# on the official origin, https://app.naisho.tidesson.net (deploy/compose.pwa.yaml), and anyone can compare what an
+# on the official origin, https://naisho.tidesson.net (deploy/compose.pwa.yaml), and anyone can compare what an
 # origin serves with them or with a build of the same tag. Nothing is published from here.
 
 name: PWA

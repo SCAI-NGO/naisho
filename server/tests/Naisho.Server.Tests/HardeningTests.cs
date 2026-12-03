@@ -32,9 +32,10 @@ public sealed class HardeningTests(NaishoFactory factory) : IClassFixture<Naisho
     [InlineData("https://localhost", true)]
     [InlineData("http://localhost", true)]
     [InlineData("http://localhost:5173", true)]
-    [InlineData("https://app.naisho.tidesson.net", true)]
-    [InlineData("https://app.naisho.tidesson.net.evil.example", false)]
-    [InlineData("https://naisho.tidesson.net", false)]
+    [InlineData("https://naisho.tidesson.net", true)]
+    [InlineData("https://naisho.tidesson.net.evil.example", false)]
+    [InlineData("https://api.naisho.tidesson.net", false)]
+    [InlineData("https://app.naisho.tidesson.net", false)]
     [InlineData("https://scai-ngo.github.io", false)]
     [InlineData("https://evil.github.io", false)]
     [InlineData("https://evil.example", false)]
@@ -59,12 +60,12 @@ public sealed class HardeningTests(NaishoFactory factory) : IClassFixture<Naisho
     {
         using var client = api.Client();
         var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/v1/devices/abc");
-        preflight.Headers.Add("Origin", "https://app.naisho.tidesson.net");
+        preflight.Headers.Add("Origin", "https://naisho.tidesson.net");
         preflight.Headers.Add("Access-Control-Request-Method", "DELETE");
         preflight.Headers.Add("Access-Control-Request-Headers", "authorization,x-naisho-reauth,content-type");
         var response = await client.SendAsync(preflight);
         Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
-        Assert.Equal("https://app.naisho.tidesson.net", response.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        Assert.Equal("https://naisho.tidesson.net", response.Headers.GetValues("Access-Control-Allow-Origin").Single());
         var headers = string.Join(",", response.Headers.GetValues("Access-Control-Allow-Headers")).ToLowerInvariant();
         Assert.Contains("authorization", headers);
         Assert.Contains("x-naisho-reauth", headers);
@@ -73,7 +74,7 @@ public sealed class HardeningTests(NaishoFactory factory) : IClassFixture<Naisho
         Assert.False(response.Headers.Contains("Access-Control-Expose-Headers"));
 
         var other = new HttpRequestMessage(HttpMethod.Options, "/api/v1/devices/abc");
-        other.Headers.Add("Origin", "https://app.naisho.tidesson.net");
+        other.Headers.Add("Origin", "https://naisho.tidesson.net");
         other.Headers.Add("Access-Control-Request-Method", "DELETE");
         other.Headers.Add("Access-Control-Request-Headers", "x-something-else");
         var refused = await client.SendAsync(other);
@@ -82,9 +83,9 @@ public sealed class HardeningTests(NaishoFactory factory) : IClassFixture<Naisho
 
         // An actual request from the PWA's origin carries the allow-origin header and nothing to expose.
         var get = new HttpRequestMessage(HttpMethod.Get, "/api/v1/instance");
-        get.Headers.Add("Origin", "https://app.naisho.tidesson.net");
+        get.Headers.Add("Origin", "https://naisho.tidesson.net");
         var answer = await client.SendAsync(get);
-        Assert.Equal("https://app.naisho.tidesson.net", answer.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        Assert.Equal("https://naisho.tidesson.net", answer.Headers.GetValues("Access-Control-Allow-Origin").Single());
         Assert.False(answer.Headers.Contains("Access-Control-Expose-Headers"));
     }
 
