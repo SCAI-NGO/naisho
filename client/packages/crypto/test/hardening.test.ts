@@ -406,7 +406,7 @@ describe('M5: no burst of trust-revealing requests at login', () => {
       expect((await a.n.login('login-alice', 'pw-alice')).kind).toBe('ok');
       const sskGets = () => server.requests.slice(from).filter((r) => r.method === 'GET' && r.path.startsWith('/api/v1/ssk/'));
       expect(sskGets()).toHaveLength(0); // none on the login path itself
-      await until(() => sskGets().length >= 3, 'all three wraps fetched', 5_000);
+      await until(() => sskGets().length >= 3, 'all three wraps fetched', 20_000); // generous: a loaded machine is slow, the spread is what counts
       const at = sskGets().map((r) => r.at);
       expect(Math.max(...at) - Math.min(...at)).toBeGreaterThan(0);
     } finally {

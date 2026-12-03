@@ -98,6 +98,9 @@ const MAX_BLOB_TRASH = 1000;
 /** Invite and trust in one (additions spec B): a pending exchange lives at most as long as the longest invite. */
 const INVITE_TRUST_MAX_MS = 7 * DAY;
 const MAX_INVITE_TRUSTS = 50;
+/** Destroying the account: how long to wait for the own wipe signal's echo, and the grace after it (sendWipeSignal). */
+const WIPE_ECHO_MS = 2_000;
+const WIPE_GRACE_MS = 250;
 const SAFE_MIME = /^(image\/(jpeg|png|webp|gif|avif)|audio\/(mpeg|ogg|mp4|aac|webm|wav)|video\/(mp4|webm|ogg)|application\/pdf)$/;
 
 // ---- persisted state ----
@@ -241,6 +244,10 @@ interface Ctx {
   blobTrash: string[]; // own blobs whose deletion has to be retried
   closed: boolean;
   push: PushWake; // wake tokens (additions spec A.4)
+  /** Set while this device destroys the account: its own wipe signal must not wipe it before the server did. */
+  destroying?: boolean;
+  /** Called with every seq that arrives on the account signal route, before the queue (see destroyAccount). */
+  onSignalSeq?: (s: number) => void;
 }
 
 interface PendingLink {
@@ -636,6 +643,7 @@ class NaishoClient implements Naisho {
     c.socket = new RouteSocket(this.wsUrl, () => this.api.token, this.WS, {
       onMessage: (r, s, k, b) => {
         if (c.closed) return;
+        if (c.routes.get(r)?.type === 'signal') c.onSignalSeq?.(s);
         void this.run(() => this.onRouteMessage(c, r, s, k, b)).catch(() => undefined);
       },
       onRevoked: (w) => {
@@ -1256,10 +1264,13 @@ class NaishoClient implements Naisho {
         const at = Math.min(payload.at, Date.now());
         const meta = c.chats.get(chatId) ?? { unread: 0 };
         if (at < (meta.disappearSetAt ?? 0)) return;
-        meta.disappearAfter = payload.disappearAfter || undefined;
-        meta.disappearSetAt = at;
-        c.chats.set(chatId, meta);
+        // The system line first, then the setting: whoever sees the new timer also finds its line.
         const rec = await this.storeMessage(c, chatId, payload.id, at, senderId, fromSelf ? 'sent' : 'delivered', { system: { kind: 'timer', seconds: payload.disappearAfter } });
+        const meta2 = c.chats.get(chatId) ?? meta;
+        if (at < (meta2.disappearSetAt ?? 0)) return;
+        meta2.disappearAfter = payload.disappearAfter || undefined;
+        meta2.disappearSetAt = at;
+        c.chats.set(chatId, meta2);
         if (rec) this.emit({ type: 'message', message: await this.toChatMessage(c, rec) });
         this.emit({ type: 'chats-changed' });
         return;
@@ -2763,6 +2774,8 @@ class NaishoClient implements Naisho {
   async destroyAccount(password: string): Promise<void> {
     const { token, exportKey } = await this.reauth(password);
     wipe(exportKey);
+    const c = this.c;
+    c.destroying = true;
     await this.sendWipeSignal().catch(() => undefined);
     // While the session still exists: the registration goes too (bounded, best effort).
     await this.ctx?.push.disable(3_000).catch(() => undefined);
@@ -2770,10 +2783,26 @@ class NaishoClient implements Naisho {
     await this.wipeLocal();
   }
 
-  /** Posts the wipe signal to the account's other devices (best effort). */
+  /**
+   * Posts the wipe signal to the account's other devices (best effort), then waits until it came back on this
+   * device's own socket (at most 2 s) and a moment more. Reason: Jericho closes every socket of the account, and the
+   * server drops what is still queued on a closed socket, so destroying the account right after the post raced the
+   * signal to the other devices (it was lost about one time in four under load).
+   */
   private async sendWipeSignal(): Promise<void> {
     const c = this.c;
-    await this.api.postRoute(c.account.signalRoute, 'signal', seal(c.account.signalKey, encode({ t: 'wipe' }), c.account.signalRoute));
+    let seen: () => void = () => undefined;
+    let seq = Infinity;
+    const echoed = new Promise<void>((resolve) => (seen = resolve));
+    c.onSignalSeq = (s) => s >= seq && seen();
+    try {
+      seq = (await this.api.postRoute(c.account.signalRoute, 'signal', seal(c.account.signalKey, encode({ t: 'wipe' }), c.account.signalRoute))).s;
+      if (c.device.signalCursor >= seq) seen();
+      await bounded(echoed, WIPE_ECHO_MS).catch(() => undefined);
+      await sleep(WIPE_GRACE_MS);
+    } finally {
+      c.onSignalSeq = undefined;
+    }
   }
 
   private async handleSignal(c: Ctx, body: Bytes): Promise<void> {
@@ -2787,7 +2816,7 @@ class NaishoClient implements Naisho {
       if (m.groupId instanceof Uint8Array && typeof m.deviceId === 'string') await this.handleResync(c, m.groupId, m.deviceId);
       return;
     }
-    if (m.t !== 'wipe') return;
+    if (m.t !== 'wipe' || c.destroying) return;
     // Best effort and bounded: the account is being destroyed, the session may already be gone.
     await bounded(c.push.disable(2_000), 3_000).catch(() => undefined);
     await this.wipeLocal();
