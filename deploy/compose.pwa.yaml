@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # The Naisho PWA (additions spec A.1, ADR 0002): a static, read-only Caddy that serves one release's PWA on a host name
-# of its own, never the instance's. This is how the official origin, https://app.naisho.tidesson.net, is served, and
+# of its own, never the instance's. This is how the official origin, https://naisho.tidesson.net, is served, and
 # how a self-hoster serves their own. Use it with one of two overlays:
 #
 #   docker compose -f compose.pwa.yaml -f compose.pwa.caddy.yaml up -d      # Caddy takes ports 80/443 and TLS
