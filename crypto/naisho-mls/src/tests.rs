@@ -63,6 +63,7 @@ fn group_lifecycle() {
     assert!(!b.is_active(&g).unwrap());
     let p = c.process(&out.commit).unwrap();
     assert_eq!(p.removed[0].credential, b"bob");
+    assert!(p.left.is_empty(), "removed by alice, not left");
     c.merge_staged(&g).unwrap();
     let ct = c.encrypt(&g, b"after").unwrap();
     assert_eq!(a.process(&ct).unwrap().plaintext.unwrap(), b"after");
@@ -137,6 +138,29 @@ fn leaving_member_is_committed_by_another() {
 }
 
 #[test]
+fn a_third_member_sees_who_left_by_themselves() {
+    let mut a = client("alice");
+    let mut b = client("bob");
+    let mut c = client("carol");
+    let g = a.create_group().unwrap();
+    let mut kps = b.key_packages(1, false).unwrap();
+    kps.extend(c.key_packages(1, false).unwrap());
+    let out = a.add_members(&g, &kps).unwrap();
+    a.merge_pending(&g).unwrap();
+    join(&mut b, out.welcome.as_ref().unwrap());
+    join(&mut c, out.welcome.as_ref().unwrap());
+    let bob_index = a.members(&g).unwrap().iter().find(|m| m.credential == b"bob").unwrap().index;
+    let proposal = b.leave_proposal(&g).unwrap();
+    a.process(&proposal).unwrap();
+    c.process(&proposal).unwrap();
+    let out = a.commit_pending(&g).unwrap();
+    a.merge_pending(&g).unwrap();
+    let p = c.process(&out.commit).unwrap();
+    assert_eq!(p.removed[0].credential, b"bob");
+    assert_eq!(p.left, vec![bob_index]);
+}
+
+#[test]
 fn last_resort_key_package_survives_a_join() {
     let a = client("alice");
     let mut b = client("bob");
@@ -149,4 +173,30 @@ fn last_resort_key_package_survives_a_join() {
     a.merge_pending(&g2).unwrap();
     join(&mut b, out1.welcome.as_ref().unwrap());
     join(&mut b, out2.welcome.as_ref().unwrap());
+}
+
+#[test]
+fn replaces_a_member_in_one_commit() {
+    let a = client("alice");
+    let mut b = client("bob");
+    let mut c = client("carol");
+    let g = a.create_group().unwrap();
+    let mut kps = b.key_packages(1, false).unwrap();
+    kps.extend(c.key_packages(1, false).unwrap());
+    let out = a.add_members(&g, &kps).unwrap();
+    a.merge_pending(&g).unwrap();
+    join(&mut b, out.welcome.as_ref().unwrap());
+    join(&mut c, out.welcome.as_ref().unwrap());
+    // Bob's restored device: a new client with the same name; his old leaf goes in the same commit.
+    let mut b2 = client("bob");
+    let bob_index = a.members(&g).unwrap().iter().find(|m| m.credential == b"bob").unwrap().index;
+    let out = a.replace_members(&g, &[bob_index], &b2.key_packages(1, false).unwrap()).unwrap();
+    a.merge_pending(&g).unwrap();
+    let p = c.process(&out.commit).unwrap();
+    assert_eq!(p.removed.len(), 1);
+    assert_eq!(p.added.len(), 1);
+    c.merge_staged(&g).unwrap();
+    join(&mut b2, out.welcome.as_ref().unwrap());
+    assert_eq!(a.members(&g).unwrap().len(), 3);
+    assert!(a.replace_members(&g, &[], &[]).is_err());
 }

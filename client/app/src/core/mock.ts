@@ -8,6 +8,7 @@
 //   password "wrong"                  → failure (wrong-password where the current password is asked again)
 //   login name "taken" at registration → login-name-taken
 // Any invite or link code with the right prefix is accepted.
+// Backups: a file that starts with NAISHO-BACKUP-1 and any naisho-backup: code restore; a code with "WRONG" does not.
 
 import type {
   AdminAccount,
@@ -102,6 +103,8 @@ interface State {
   accounts: AdminAccount[];
   settings: AdminSettings;
   inviteeTrust: { contactId: string; code: string; safetyCode: string } | null;
+  privacy: { readReceipts: boolean; typingIndicators: boolean };
+  avatars: Map<string, Blob>;
 }
 
 function seed(): State {
@@ -141,7 +144,10 @@ function seed(): State {
   ];
   const group: ChatMessage[] = [
     { id: 'g1', chatId: 'chat-reading', senderId: 'c-ruth', at: now - 50 * HOUR, text: 'Next book: *The Rings of Saturn*.', state: 'delivered' },
-    { id: 'g2', chatId: 'chat-reading', senderId: 'c-tomasz', at: now - 49 * HOUR, text: 'Fine by me. Chapter 1–3 by Sunday?', state: 'delivered' },
+    {
+      id: 'g2', chatId: 'chat-reading', senderId: 'c-tomasz', at: now - 49 * HOUR, text: 'Fine by me. Chapter 1–3 by Sunday?', state: 'delivered',
+      replyTo: { id: 'g1', senderId: 'c-ruth', preview: 'Next book: *The Rings of Saturn*.' }, reactions: [{ emoji: '👍', senderIds: ['c-ruth', 'self'] }],
+    },
   ];
   const compromised: ChatMessage[] = [
     { id: 'x1', chatId: 'chat-allotment', senderId: 'c-tomasz', at: now - 80 * HOUR, text: 'Water rota for December attached soon.', state: 'delivered' },
@@ -154,8 +160,8 @@ function seed(): State {
     contacts,
     chats: [
       { id: 'chat-ines', kind: 'direct', title: 'Ines', memberIds: ['c-ines'], unread: 2, lastMessage: { preview: 'See you at the usual place.', at: now - 40 * 60_000, fromSelf: true } },
-      { id: 'chat-reading', kind: 'group', title: 'Reading circle', memberIds: ['c-ruth', 'c-tomasz'], unread: 0, lastMessage: { preview: 'Fine by me. Chapter 1–3 by Sunday?', at: now - 49 * HOUR, fromSelf: false } },
-      { id: 'chat-allotment', kind: 'group', title: 'Allotment', memberIds: ['c-tomasz'], unread: 0, compromised: true, lastMessage: { preview: 'Water rota for December attached soon.', at: now - 80 * HOUR, fromSelf: false } },
+      { id: 'chat-reading', kind: 'group', title: 'Reading circle', memberIds: ['c-ruth', 'c-tomasz'], unread: 0, admins: ['self', 'c-ruth'], isAdmin: true, lastMessage: { preview: 'Fine by me. Chapter 1–3 by Sunday?', at: now - 49 * HOUR, fromSelf: false } },
+      { id: 'chat-allotment', kind: 'group', title: 'Allotment', memberIds: ['c-tomasz'], unread: 0, compromised: true, admins: ['c-tomasz'], isAdmin: false, lastMessage: { preview: 'Water rota for December attached soon.', at: now - 80 * HOUR, fromSelf: false } },
     ],
     messages: new Map([
       ['chat-ines', ines],
@@ -176,6 +182,8 @@ function seed(): State {
       { accountId: 'c0e94a1d27f8b365', createdAt: now - 3 * 24 * HOUR, usageBytes: 0, quotaBytes: 512 * MiB, disabled: true, isAdmin: false, devices: 1 },
     ],
     inviteeTrust: null,
+    privacy: { readReceipts: false, typingIndicators: false },
+    avatars: new Map(),
     settings: {
       messageRetentionDays: 30,
       attachmentRetentionDays: 30,
@@ -186,6 +194,30 @@ function seed(): State {
       maxGroupMembers: 64,
     },
   };
+}
+
+const BACKUP_MAGIC = 'NAISHO-BACKUP-1\n';
+
+/** FileReader rather than Blob.arrayBuffer: the test DOM has only the former. */
+function readHead(blob: Blob): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(new Uint8Array(r.result as ArrayBuffer));
+    r.onerror = () => reject(r.error);
+    r.readAsArrayBuffer(blob);
+  });
+}
+
+async function checkBackup(file: Blob | Uint8Array, recoveryCode: string): Promise<void> {
+  const head = file instanceof Uint8Array ? file.slice(0, BACKUP_MAGIC.length) : await readHead(file.slice(0, BACKUP_MAGIC.length));
+  if (new TextDecoder().decode(head) !== BACKUP_MAGIC) throw codedError('backup-bad-file');
+  if (!/^naisho-backup:/i.test(recoveryCode.trim()) || /WRONG/i.test(recoveryCode)) throw codedError('backup-wrong-code');
+}
+
+/** The mock's stand-in for `backupInstance`: every backup belongs to the mock instance. */
+export async function mockBackupInstance(file: Blob, recoveryCode: string): Promise<string> {
+  await checkBackup(file, recoveryCode);
+  return 'https://naisho.example.org';
 }
 
 export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {}): Naisho {
@@ -234,6 +266,18 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
     emit({ type: 'message', message: m });
     emit({ type: 'chats-changed' });
   };
+  const find = (chatId: string, id: string) => {
+    const m = (s.messages.get(chatId) ?? []).find((x) => x.id === id && !x.deleted);
+    if (!m) throw codedError('unknown-message');
+    return m;
+  };
+  const system = (chatId: string, sys: NonNullable<ChatMessage['system']>) => {
+    const m: ChatMessage = { id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), state: 'sent', system: sys };
+    const list = s.messages.get(chatId) ?? [];
+    list.push(m);
+    s.messages.set(chatId, list);
+    emit({ type: 'message', message: m });
+  };
   const expiry = (chatId: string) => {
     const t = chat(chatId).disappearAfter;
     return t ? Date.now() + t * 1000 : undefined;
@@ -253,6 +297,12 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       m.state = 'delivered';
       emit({ type: 'message-state', chatId: m.chatId, messageId: m.id, state: 'delivered' });
     }, delayMs * 4);
+    // With read receipts on, the mock's contacts read everything a moment later.
+    if (s.privacy.readReceipts)
+      setTimeout(() => {
+        m.state = 'read';
+        emit({ type: 'message-state', chatId: m.chatId, messageId: m.id, state: 'read' });
+      }, delayMs * 8);
   };
 
   // One in-person exchange. Mock conventions: a code containing "WRONG" is not the answer to an invitation.
@@ -452,9 +502,14 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
 
     messages: async (chatId) => (s.messages.get(chatId) ?? []).map((m) => ({ ...m })),
 
-    async sendText(chatId, markdown) {
+    async sendText(chatId, markdown, opts) {
       if (chat(chatId).compromised) throw new Error('sending disabled');
       const m: ChatMessage = { id: 'm-' + digits(10), chatId, senderId: 'self', at: Date.now(), text: markdown, state: 'sending', expiresAt: expiry(chatId) };
+      if (opts?.replyTo) {
+        const t = find(chatId, opts.replyTo);
+        m.replyTo = { id: t.id, senderId: t.senderId, preview: t.deleted ? 'Deleted message' : (t.text ?? t.attachment?.name ?? '').slice(0, 100) };
+      }
+      if (opts?.mentions?.length) m.mentions = opts.mentions;
       push(m, markdown.slice(0, 80));
       deliver(m);
       return { ...m };
@@ -524,13 +579,127 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
 
     async markRead(chatId) {
       const c = s.chats.find((x) => x.id === chatId);
-      if (c && c.unread) {
+      if (c && (c.unread || c.mentioned)) {
         c.unread = 0;
+        c.mentioned = undefined;
         emit({ type: 'chats-changed' });
       }
     },
 
+    async react(chatId, messageId, emoji) {
+      const m = find(chatId, messageId);
+      const rest = (m.reactions ?? []).map((r) => ({ ...r, senderIds: r.senderIds.filter((x) => x !== 'self') })).filter((r) => r.senderIds.length);
+      if (emoji) {
+        const r = rest.find((x) => x.emoji === emoji);
+        if (r) r.senderIds.push('self');
+        else rest.push({ emoji, senderIds: ['self'] });
+      }
+      m.reactions = rest.length ? rest : undefined;
+      emit({ type: 'message-updated', message: { ...m } });
+    },
+
+    async editMessage(chatId, messageId, markdown) {
+      const m = find(chatId, messageId);
+      if (m.senderId !== 'self') throw codedError('not-own-message');
+      m.text = markdown;
+      m.editedAt = Date.now();
+      emit({ type: 'message-updated', message: { ...m } });
+    },
+
+    async deleteMessage(chatId, messageId, forMe) {
+      const m = find(chatId, messageId);
+      if (forMe) {
+        s.messages.set(chatId, (s.messages.get(chatId) ?? []).filter((x) => x.id !== messageId));
+        emit({ type: 'messages-removed', chatId, messageIds: [messageId] });
+        return;
+      }
+      if (m.senderId !== 'self') throw codedError('not-own-message');
+      for (const k of ['text', 'attachment', 'reactions', 'editedAt', 'replyTo', 'mentions'] as const) delete m[k];
+      m.deleted = true;
+      emit({ type: 'message-updated', message: { ...m } });
+    },
+
+    typing(chatId) {
+      // The mock's contacts answer in kind: someone in the chat "types" for a moment.
+      if (!s.privacy.typingIndicators) return;
+      const other = chat(chatId).memberIds[0];
+      if (other) setTimeout(() => emit({ type: 'typing', chatId, senderId: other, until: Date.now() + 3000 }), delayMs);
+    },
+
+    privacy: async () => ({ ...s.privacy }),
+    async setPrivacy(change) {
+      await wait(null, delayMs / 2);
+      s.privacy = { ...s.privacy, ...Object.fromEntries(Object.entries(change).filter(([, v]) => typeof v === 'boolean')) };
+    },
+
+    async updateGroup(chatId, change) {
+      const c = chat(chatId);
+      if (!c.isAdmin) throw codedError('not-admin');
+      await wait(null, delayMs / 2);
+      if (change.name !== undefined) {
+        c.title = change.name.trim();
+        system(chatId, { kind: 'group', change: 'name', name: c.title, by: 'self' });
+      }
+      if (change.avatar !== undefined) {
+        if (change.avatar) s.avatars.set(chatId, change.avatar);
+        else s.avatars.delete(chatId);
+        c.avatarId = change.avatar ? digits(8) : undefined;
+        system(chatId, { kind: 'group', change: 'avatar', by: 'self' });
+      }
+      emit({ type: 'chats-changed' });
+    },
+    async removeFromGroup(chatId, contactId) {
+      const c = chat(chatId);
+      if (!c.isAdmin) throw codedError('not-admin');
+      c.memberIds = c.memberIds.filter((x) => x !== contactId);
+      c.admins = c.admins?.filter((x) => x !== contactId);
+      system(chatId, { kind: 'group', change: 'removed', who: contactId, by: 'self' });
+      emit({ type: 'chats-changed' });
+    },
+    async setAdmin(chatId, contactId, admin) {
+      const c = chat(chatId);
+      if (!c.isAdmin) throw codedError('not-admin');
+      const admins = new Set(c.admins ?? []);
+      if (admin) admins.add(contactId);
+      else admins.delete(contactId);
+      if (!admins.size) throw codedError('last-admin');
+      c.admins = [...admins];
+      c.isAdmin = admins.has('self');
+      system(chatId, { kind: 'group', change: 'admins', by: 'self' });
+      emit({ type: 'chats-changed' });
+    },
+    async groupAvatar(chatId) {
+      const b = s.avatars.get(chatId);
+      return b && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(b) : null;
+    },
+
     devices: async () => s.devices.map((d) => ({ ...d })),
+    async backupInfo() {
+      const b = s.devices.find((d) => d.backup);
+      return b ? { deviceId: b.deviceId, createdAt: b.createdAt } : null;
+    },
+    async createBackup(password) {
+      await checkPassword(password);
+      const info = { deviceId: 'b-' + digits(6), createdAt: Date.now() };
+      s.devices = [...s.devices.filter((d) => !d.backup), { ...info, current: false, pending: false, backup: true }];
+      const code = digits(32).replace(/(.{5})/g, '$1-').replace(/-$/, '');
+      return {
+        file: new Blob([BACKUP_MAGIC, 'mock'], { type: 'application/octet-stream' }),
+        fileName: `backup-${new Date().toISOString().slice(0, 10)}.bin`,
+        recoveryCode: `naisho-backup:${code}`,
+        info,
+      };
+    },
+    async deleteBackup(password) {
+      await checkPassword(password);
+      s.devices = s.devices.filter((d) => !d.backup);
+    },
+    async restoreBackup(file, recoveryCode, loginName, password): Promise<LoginResult> {
+      await checkBackup(file, recoveryCode);
+      const r = await this.login(loginName, password);
+      if (r.kind === 'ok') s.devices = [{ deviceId: r.session.deviceId, createdAt: Date.now(), current: true, pending: false }];
+      return r.kind === 'link-required' ? { kind: 'ok', session: (s.session = newSession(loginName)) } : r;
+    },
     async removeDevice(deviceId, password) {
       await checkPassword(password);
       s.devices = s.devices.filter((d) => d.deviceId !== deviceId);

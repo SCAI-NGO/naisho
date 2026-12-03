@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Renders the PWA's PNG icons (client/app/pwa/icons) from SVG with Chromium. The artwork is the app's own eye
+// Renders the PWA's PNG icons (client/app/pwa/icons) from SVG with Chromium, and the iOS launch images
+// (pwa/splash.json: CSS width, height and pixel ratio of each portrait screen; iOS shows white without them). The artwork is the app's own eye
 // (public/icon.svg): oil-black, a bone outline, a muted flesh inner lid and a verdigris iris. The PNGs are committed;
 // run this again only when the artwork changes:
 //
@@ -8,6 +9,7 @@
 //
 // Needs the `playwright` package with Chromium (resolved from the working directory or NODE_PATH).
 
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,6 +47,16 @@ try {
     const page = await browser.newPage({ viewport: { width: size, height: size }, deviceScaleFactor: 1 });
     await page.setContent(`<html><body style="margin:0;background:transparent">${svg.replace('<svg ', `<svg width="${size}" height="${size}" `)}</body></html>`);
     await page.screenshot({ path: join(out, name), omitBackground: true, clip: { x: 0, y: 0, width: size, height: size } });
+    await page.close();
+    console.log(name);
+  }
+  const sizes = JSON.parse(readFileSync(fileURLToPath(new URL('../pwa/splash.json', import.meta.url)), 'utf8'));
+  for (const [w, h, dpr] of sizes) {
+    const name = `splash-${w * dpr}x${h * dpr}.png`;
+    const page = await browser.newPage({ viewport: { width: w, height: h }, deviceScaleFactor: dpr });
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="96" height="96">${eye()}</svg>`;
+    await page.setContent(`<html><body style="margin:0;background:#0b0b0a;display:grid;place-items:center;height:100vh">${svg}</body></html>`);
+    await page.screenshot({ path: join(out, name) });
     await page.close();
     console.log(name);
   }

@@ -234,16 +234,20 @@ describe('M1: a 1:1 chat cannot hide a third person', () => {
     const ab = await trust(a, b);
     await trust(a, c);
     const bc = await trust(b, c);
+    // The 1:1 chat that trust opens by itself (after a random pause) may race this one into a second MLS group; a
+    // clean second group rightly keeps the chat usable, so bob tampers with every direct group he shares with alice.
     const chat = await a.n.openDirectChat(ab.bId);
     await until(async () => (await b.n.chats()).find((x) => x.id === `d:${ab.aId}`), 'bob has the chat');
-    // Bob (modified client) adds carol to the A-B direct group without any vote.
+    await new Promise((r) => setTimeout(r, 300)); // past the automatic chat's pause (50 ms in tests) and its Welcome
+    // Bob (modified client) adds carol to the A-B direct groups without any vote.
     const B = b.n as Any;
     await B.run(async () => {
       const ctx = B.ctx;
-      const g = B.directGroup(ctx, ab.aId);
       const carol = ctx.contacts.get(bc.bId);
-      const { kps, routes } = await B.claimFor(ctx, carol.poolId, carol.poolSecret, carol.identityKey);
-      expect(await B.groupCommit(ctx, g, () => ctx.mls.addMembers(g.groupId, kps), routes)).toBe(true);
+      for (const g of [...ctx.groups.values()].filter((x: Any) => x.kind === 'direct' && x.peer === ab.aId)) {
+        const { kps, routes } = await B.claimFor(ctx, carol.poolId, carol.poolSecret, carol.identityKey);
+        expect(await B.groupCommit(ctx, g, () => ctx.mls.addMembers(g.groupId, kps), routes)).toBe(true);
+      }
     });
     await until(async () => (await a.n.chats()).find((x) => x.id === chat)?.compromised, 'alice flags the chat');
     await expect(a.n.sendText(chat, 'only for bob')).rejects.toThrow('chat-not-sendable');
@@ -405,8 +409,12 @@ describe('M5: no burst of trust-revealing requests at login', () => {
       const from = server.requests.length;
       expect((await a.n.login('login-alice', 'pw-alice')).kind).toBe('ok');
       const sskGets = () => server.requests.slice(from).filter((r) => r.method === 'GET' && r.path.startsWith('/api/v1/ssk/'));
-      expect(sskGets()).toHaveLength(0); // none on the login path itself
-      await until(() => sskGets().length >= 3, 'all three wraps fetched', 5_000);
+      // None on the login path itself: all after the login finished (not checked by time, which a loaded machine
+      // stretches: the first spread fetch may start before login() returns).
+      const finished = server.requests.slice(from).findIndex((r) => r.method === 'POST' && r.path === '/api/v1/login/finish');
+      expect(finished).toBeGreaterThanOrEqual(0);
+      expect(server.requests.slice(from, from + finished).filter((r) => r.path.startsWith('/api/v1/ssk/'))).toHaveLength(0);
+      await until(() => sskGets().length >= 3, 'all three wraps fetched', 20_000); // generous: a loaded machine is slow, the spread is what counts
       const at = sskGets().map((r) => r.at);
       expect(Math.max(...at) - Math.min(...at)).toBeGreaterThan(0);
     } finally {

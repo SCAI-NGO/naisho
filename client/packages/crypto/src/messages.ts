@@ -15,6 +15,31 @@ export const DISAPPEAR_OPTIONS = [0, 300, 3600, 86_400, 604_800] as const;
 export const MIN_EXPIRES_AFTER = 60;
 export const MAX_EXPIRES_AFTER = 365 * 86_400;
 
+const isId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 64;
+const isContactId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const threadOk = (p: Record<string, unknown>): boolean =>
+  (p.replyTo === undefined || isId(p.replyTo)) && (p.mentions === undefined || (Array.isArray(p.mentions) && p.mentions.length <= MAX_MENTIONS && p.mentions.every(isContactId)));
+
+const tagged = (code: string) => `\u{1F3F4}${Array.from(code, (ch) => String.fromCodePoint(0xe0000 + ch.charCodeAt(0))).join('')}\u{E007F}`;
+/** The only RGI emoji with tag characters: England, Scotland and Wales. */
+const RGI_SUBDIVISION_FLAGS = new Set(['gbeng', 'gbsct', 'gbwls'].map(tagged));
+
+/**
+ * One emoji (or sequence): every code point a pictograph, a skin tone or a flag letter, so a reaction cannot carry a
+ * message (no letters, digits, Braille or enclosed letters). Tag characters only as an RGI subdivision flag
+ * (England, Scotland, Wales): elsewhere they would be invisible text.
+ */
+export function reactionOk(e: unknown): e is string {
+  if (typeof e !== 'string') return false;
+  if (e === '') return true;
+  const cps = Array.from(e);
+  if (cps.length > MAX_REACTION_CODEPOINTS || new TextEncoder().encode(e).length > 32) return false;
+  if (/[\u{E0000}-\u{E007F}]/u.test(e)) return RGI_SUBDIVISION_FLAGS.has(e);
+  // Joiners, presentation selectors and the keycap mark aside.
+  const rest = Array.from(e.replace(/[\u200d\ufe0f\u20e3]/g, ''));
+  return rest.length > 0 && rest.every((cp) => /^[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}]$/u.test(cp));
+}
+
 const expiresAfterOk = (x: unknown): boolean => x === undefined || (Number.isSafeInteger(x) && (x as number) >= MIN_EXPIRES_AFTER && (x as number) <= MAX_EXPIRES_AFTER);
 
 export interface AttachmentRef {
@@ -56,9 +81,29 @@ export interface SyncedContact {
   sskSalts?: Bytes[]; // the contact's SSK wrap salts by generation (spec §9); absent = generation 0 only
 }
 
+/** 0.2.0 spec §1: what a text or attachment answers, and whom a text mentions. */
+export interface Thread {
+  replyTo?: string; // the message id it answers (quoted from the receiver's own copy)
+  mentions?: string[]; // contact ids (hex identity keys) of members the text names
+}
+
+export const MAX_MENTIONS = 64;
+/** A reaction is one emoji: at most 8 code points (a family or flag sequence), at most 32 bytes of UTF-8. */
+export const MAX_REACTION_CODEPOINTS = 8;
+/** At most 100 ids in one `read` receipt. */
+export const MAX_READ_IDS = 100;
+/** A group avatar travels inline (0.2.0 spec §3): a small JPEG or WebP, at most 48 KiB. */
+export const MAX_AVATAR = 48 * 1024;
+
 export type Body =
-  | { type: 'text'; text: string; expiresAfter?: number } // expiresAfter: seconds, the chat's timer when sent (spec C)
-  | { type: 'attachment'; attachment: AttachmentRef; expiresAfter?: number }
+  | ({ type: 'text'; text: string; expiresAfter?: number } & Thread) // expiresAfter: seconds, the chat's timer when sent (spec C)
+  | ({ type: 'attachment'; attachment: AttachmentRef; expiresAfter?: number } & Thread)
+  | { type: 'reaction'; target: string; emoji: string; expiresAfter?: number } // emoji '' removes the sender's reaction
+  | { type: 'edit'; target: string; text: string; mentions?: string[]; expiresAfter?: number }
+  | { type: 'delete'; target: string }
+  | { type: 'read'; ids: string[] } // read receipts: only sent when the reader has them on (off by default)
+  | { type: 'typing'; on: boolean } // typing indicator: only sent when the typist has it on (off by default)
+  | { type: 'group-update'; name?: string; avatar?: Bytes | null; admins?: string[] }
   | { type: 'chat-settings'; disappearAfter: number } // seconds, 0 = off
   | { type: 'delivered'; ids: string[] }
   | { type: 'add-proposal'; candidateIdentityKey: Bytes; proposalId: string }
@@ -76,6 +121,8 @@ export type Body =
       deviceList?: Bytes;
       ssk?: { key: Bytes; salt: Bytes };
       signal?: { route: Bytes; key: Bytes };
+      prefs?: { readReceipts?: boolean; typing?: boolean }; // 0.2.0 spec §2: the account's privacy settings
+      backup?: string | null; // 0.2.0 spec §5: the device id of the current backup's dormant device
     };
 
 export type Payload = { v: 1; id: string; at: number } & Body;
@@ -115,7 +162,24 @@ export function decodePayload(bytes: Bytes): Payload | null {
   if (!p || typeof p !== 'object' || p.v !== 1 || !str(p.id, 64) || typeof p.at !== 'number') return null;
   switch (p.type) {
     case 'text':
-      return str(p.text, MAX_TEXT) && expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
+      return str(p.text, MAX_TEXT) && expiresAfterOk(p.expiresAfter) && threadOk(p) ? (p as Payload) : null;
+    case 'reaction':
+      return isId(p.target) && reactionOk(p.emoji) && expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
+    case 'edit':
+      return isId(p.target) && str(p.text, MAX_TEXT) && p.text.trim() !== '' && threadOk({ mentions: p.mentions }) && expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
+    case 'delete':
+      return isId(p.target) ? (p as Payload) : null;
+    case 'read':
+      return Array.isArray(p.ids) && p.ids.length > 0 && p.ids.length <= MAX_READ_IDS && p.ids.every(isId) ? (p as Payload) : null;
+    case 'typing':
+      return typeof p.on === 'boolean' ? (p as Payload) : null;
+    case 'group-update': {
+      if (p.name === undefined && p.avatar === undefined && p.admins === undefined) return null;
+      if (p.name !== undefined && (!str(p.name, 200) || !p.name.trim())) return null;
+      if (p.avatar !== undefined && p.avatar !== null && (!bin(p.avatar) || p.avatar.length === 0 || p.avatar.length > MAX_AVATAR)) return null;
+      if (p.admins !== undefined && (!Array.isArray(p.admins) || p.admins.length === 0 || p.admins.length > 64 || !p.admins.every(isContactId))) return null;
+      return p as Payload;
+    }
     case 'chat-settings':
       return p.disappearAfter === 0 || (expiresAfterOk(p.disappearAfter) && p.disappearAfter !== undefined) ? (p as Payload) : null;
     case 'attachment': {
@@ -125,7 +189,7 @@ export function decodePayload(bytes: Bytes): Payload | null {
       if (t !== undefined && (!str(t.blobId, 128) || !bin(t.key, 32) || !Number.isSafeInteger(t.size) || (t.size as number) < 0 || (t.size as number) > MAX_THUMBNAIL)) return null;
       const v = a.voice as Record<string, unknown> | undefined;
       if (v !== undefined && (!/^audio\//.test(a.mime) || (a.size as number) > MAX_VOICE_BYTES_RECEIVED ||!Number.isSafeInteger(v.durationMs) || (v.durationMs as number) <= 0 || (v.durationMs as number) > MAX_VOICE_MS_RECEIVED || !bin(v.waveform, VOICE_WAVEFORM))) return null;
-      return expiresAfterOk(p.expiresAfter) ? (p as Payload) : null;
+      return expiresAfterOk(p.expiresAfter) && threadOk(p) ? (p as Payload) : null;
     }
     case 'delivered':
       return Array.isArray(p.ids) && p.ids.length <= 1000 && p.ids.every((i) => str(i, 64)) ? (p as Payload) : null;

@@ -118,6 +118,9 @@ pub struct Processed {
     /// Leaves the commit adds (index 0: the final index is only known after merging).
     pub added: Vec<MemberInfo>,
     pub removed: Vec<MemberInfo>,
+    /// Indices of removed leaves that proposed their own removal (a member leaving), as opposed to being removed by
+    /// someone else; the TypeScript layer lets only group admins remove others (0.2.0 spec §3).
+    pub left: Vec<u32>,
     /// Leaves whose content the commit replaces (update proposals and the committer's path).
     pub updated: Vec<MemberInfo>,
     #[serde(rename = "selfRemoved")]
@@ -289,6 +292,33 @@ impl Client {
         Ok(CommitOut { commit: to_bytes(&commit)?, welcome: welcome.map(|w| to_bytes(&w)).transpose()? })
     }
 
+    /// Removes some leaves and adds new members in one commit (a restored account's devices, 0.2.0 spec §5): the
+    /// account is never out of the group in between.
+    pub fn replace_members(&self, group_id: &[u8], leaves: &[u32], key_packages: &[Vec<u8>]) -> Result<CommitOut> {
+        let mut group = self.group(group_id)?;
+        let mut kps = Vec::with_capacity(key_packages.len());
+        for kp in key_packages {
+            kps.push(validate_key_package(&self.provider, kp)?);
+        }
+        if kps.is_empty() {
+            return Err("replace: no key packages".to_string());
+        }
+        let idx: Vec<_> = leaves.iter().map(|&i| LeafNodeIndex::new(i)).collect();
+        let bundle = group
+            .commit_builder()
+            .propose_removals(idx)
+            .propose_adds(kps)
+            .load_psks(self.provider.storage())
+            .map_err(err("replace"))?
+            .build(self.provider.rand(), self.provider.crypto(), &self.signer, |_| true)
+            .map_err(err("replace"))?
+            .stage_commit(&self.provider)
+            .map_err(err("replace"))?;
+        let welcome = bundle.to_welcome_msg();
+        let (commit, _, _) = bundle.into_contents();
+        Ok(CommitOut { commit: to_bytes(&commit)?, welcome: welcome.map(|w| to_bytes(&w)).transpose()? })
+    }
+
     pub fn self_update(&self, group_id: &[u8]) -> Result<CommitOut> {
         let mut group = self.group(group_id)?;
         let bundle = group
@@ -352,6 +382,7 @@ impl Client {
             plaintext: None,
             added: vec![],
             removed: vec![],
+            left: vec![],
             updated: vec![],
             self_removed: false,
             staged: false,
@@ -385,8 +416,14 @@ impl Client {
                     out.added.push(MemberInfo::from_leaf(0, add.add_proposal().key_package().leaf_node()));
                 }
                 for rem in staged.remove_proposals() {
-                    if let Some(m) = group.member_at(rem.remove_proposal().removed()) {
+                    let removed = rem.remove_proposal().removed();
+                    if let Some(m) = group.member_at(removed) {
                         out.removed.push(MemberInfo::from_member(&m));
+                    }
+                    if let Sender::Member(s) = rem.sender() {
+                        if *s == removed {
+                            out.left.push(removed.u32());
+                        }
                     }
                 }
                 for upd in staged.update_proposals() {
@@ -589,6 +626,11 @@ impl MlsClient {
     #[wasm_bindgen(js_name = removeMembers)]
     pub fn remove_members(&self, group_id: &[u8], leaves: Vec<u32>) -> std::result::Result<JsValue, JsError> {
         to_js(&self.inner.remove_members(group_id, &leaves).map_err(js_err)?)
+    }
+
+    #[wasm_bindgen(js_name = replaceMembers)]
+    pub fn replace_members(&self, group_id: &[u8], leaves: Vec<u32>, key_packages: js_sys::Array) -> std::result::Result<JsValue, JsError> {
+        to_js(&self.inner.replace_members(group_id, &leaves, &from_bytes_list(&key_packages)?).map_err(js_err)?)
     }
 
     #[wasm_bindgen(js_name = selfUpdate)]

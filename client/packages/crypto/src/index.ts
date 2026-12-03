@@ -5,4 +5,5 @@
 export * from './facade.js';
 export { createNaisho, NaishoError } from './naisho.js';
 export { parseInviteCode } from './codes.js';
+export { backupInstance } from './backup.js';
 export { initMls } from './mls.js';

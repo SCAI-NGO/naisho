@@ -52,7 +52,11 @@ export async function trustKeysFrom(trustSecret: Bytes): Promise<TrustKeys> {
   return { trustSecret, route: await hkdf(trustSecret, 'naisho/v1/trust-route'), key: await hkdf(trustSecret, 'naisho/v1/trust-key') };
 }
 
-export type TrustMessage = { type: 'confirm'; displayName: string; deviceList?: Bytes; sskSalt?: Bytes; kc?: Bytes } | { type: 'revoke' };
+export type TrustMessage =
+  | { type: 'confirm'; displayName: string; deviceList?: Bytes; sskSalt?: Bytes; kc?: Bytes }
+  | { type: 'revoke' }
+  // 0.2.0 spec §5: a restored backup's new device list; the contact's apps put the new device into the shared chats.
+  | { type: 'rejoin'; deviceList: Bytes };
 
 const codeBytes = (c: TrustCode): Bytes => concat(Uint8Array.of(VERSION), c.identityKey, c.eph, c.nonce, c.poolId, c.poolSecret);
 
@@ -89,6 +93,7 @@ export function openTrustMessage(keys: TrustKeys, body: Bytes): { from: Bytes; m
       return { from: o.from, msg: out };
     }
     if (msg.type === 'revoke') return { from: o.from, msg };
+    if (msg.type === 'rejoin' && msg.deviceList instanceof Uint8Array && msg.deviceList.length <= 8192) return { from: o.from, msg: { type: 'rejoin', deviceList: msg.deviceList } };
     return null;
   } catch {
     return null;

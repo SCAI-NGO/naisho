@@ -44,6 +44,7 @@ const CANARY = {
     `carol's own canary ${run}`,
     `dave says thanks canary ${run}`,
     `wake canary ${run}`,
+    `restored phone canary ${run}`,
   ],
   files: [`holiday-canary-${run}.bin`, `carols-canary-${run}.txt`],
   group: `Group canary ${run}`,
@@ -403,6 +404,22 @@ describe('crypto core against the real server', () => {
     }
     await until(async () => (await bob.n.contacts()).find((c) => c.id === ids.adaBob.aId)?.state === 'revoked', 'bob sees the revoke', 30_000);
     await expect(bob.n.openAttachment(attachmentId)).rejects.toThrow();
+  });
+
+  it('restores ada from an encrypted backup on a new phone, and carol talks to it (0.2.0 spec §5)', async () => {
+    const backup = await ada.n.createBackup(ada.password);
+    expect((await ada.n.devices()).filter((d) => d.backup)).toHaveLength(1);
+    const file = new Uint8Array(await backup.file.arrayBuffer());
+    const phone = person(0);
+    const r = await phone.n.restoreBackup(file, backup.recoveryCode, ada.loginName, ada.password);
+    expect(r.kind).toBe('ok');
+    expect((await phone.n.devices()).map((d) => d.current)).toEqual([true]); // the old phone and the backup device are gone
+    expect((await phone.n.contacts()).find((c) => c.id === ids.adaCarol.bId)?.state).toBe('trusted');
+    const chat = await until(async () => (await phone.n.chats()).find((c) => c.kind === 'direct' && c.memberIds.includes(ids.adaCarol.bId))?.id, 'carol re-added the phone', 60_000);
+    await phone.n.sendText(chat, CANARY.texts[8]!);
+    await received(carol, `d:${ids.adaCarol.aId}`, CANARY.texts[8]!);
+    await ada.n.logout().catch(() => undefined);
+    Object.assign(ada, phone, { deviceId: r.kind === 'ok' ? r.session.deviceId : undefined });
   });
 
   it('wipes carol completely with her duress password (Jericho)', async () => {

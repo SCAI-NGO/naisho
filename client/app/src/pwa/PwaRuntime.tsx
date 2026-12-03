@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useApp } from '../core/app';
 import { UpdateBanner } from '../components/UpdateBanner';
-import { clearWakeNotifications, currentSubscription, registerServiceWorker, unsubscribe } from './client';
+import { clearWakeNotifications, currentSubscription, persistStorage, registerServiceWorker, unsubscribe } from './client';
 
 const UPDATE_CHECK_MS = 3_600_000;
 
@@ -47,6 +47,8 @@ export function PwaRuntime() {
     const was = previous.current;
     previous.current = phase.kind;
     if (phase.kind === 'ready' && naisho) {
+      // Keys and history live in this origin's storage: ask the browser not to evict it.
+      void persistStorage();
       // The browser may have renewed its subscription meanwhile: the core renews or rotates as needed.
       void currentSubscription()
         .then((sub) => sub && naisho.enableNotifications(sub))

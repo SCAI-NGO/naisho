@@ -36,6 +36,8 @@ export interface Processed {
   plaintext: Uint8Array | null;
   added: MemberInfo[];
   removed: MemberInfo[];
+  /** Indices of removed leaves that proposed their own removal (they left). */
+  left: number[];
   updated: MemberInfo[];
   selfRemoved: boolean;
   staged: boolean;

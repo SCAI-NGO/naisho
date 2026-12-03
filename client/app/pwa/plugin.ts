@@ -21,6 +21,10 @@ export function pwaBase(env: string | undefined): string {
   return base;
 }
 
+/** iOS launch images (scripts/pwa-icons.mjs): CSS width, height and pixel ratio of each portrait screen. */
+const SPLASH = JSON.parse(readFileSync(here('./splash.json'), 'utf8')) as [number, number, number][];
+const splashName = ([w, h, r]: [number, number, number]) => `splash-${w * r}x${h * r}.png`;
+
 const ICONS = ['icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png', 'badge-96.png'];
 
 export const manifest = {
@@ -74,18 +78,23 @@ export function pwa(appVersion: string): Plugin {
         '<meta name="apple-mobile-web-app-capable" content="yes" />',
         '<meta name="apple-mobile-web-app-status-bar-style" content="black" />',
         '<meta name="apple-mobile-web-app-title" content="Naisho" />',
+        ...SPLASH.map(
+          (d) =>
+            `<link rel="apple-touch-startup-image" media="(device-width: ${d[0]}px) and (device-height: ${d[1]}px) and (-webkit-device-pixel-ratio: ${d[2]}) and (orientation: portrait)" href="${base}icons/${splashName(d)}" />`,
+        ),
       ].join('\n    ');
       return pwaCsp(html).replace('</title>', `</title>\n    ${head}`);
     },
     generateBundle() {
       this.emitFile({ type: 'asset', fileName: 'manifest.webmanifest', source: `${JSON.stringify(manifest, null, 2)}\n` });
-      for (const name of ICONS) this.emitFile({ type: 'asset', fileName: `icons/${name}`, source: readFileSync(here(`./icons/${name}`)) });
+      for (const name of [...ICONS, ...SPLASH.map(splashName)]) this.emitFile({ type: 'asset', fileName: `icons/${name}`, source: readFileSync(here(`./icons/${name}`)) });
     },
     async closeBundle() {
       const outDir = resolve(config.root, config.build.outDir);
       const entries = files(outDir)
         .map((p) => relative(outDir, p).split(sep).join('/'))
-        .filter((u) => u !== 'sw.js')
+        // Launch images are read by iOS once, when the app is added to the home screen: not worth precaching.
+        .filter((u) => u !== 'sw.js' && !/^icons\/splash-/.test(u))
         .sort()
         .map((url) => ({ url, sha256: createHash('sha256').update(readFileSync(join(outDir, url))).digest('hex') }));
       // The version names the build by its content: any changed file is a new worker and a new cache.

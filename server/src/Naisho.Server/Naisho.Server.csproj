@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <Version>0.1.1</Version>
+    <Version>0.2.0</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- The P/Invoke layer of the OPAQUE library (Crypto/Opaque.cs) passes pinned buffers. -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

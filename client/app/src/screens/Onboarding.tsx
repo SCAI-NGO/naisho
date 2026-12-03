@@ -9,7 +9,7 @@ import { errorCode } from '../core/errors';
 import { instanceFromInvite } from '../core/naisho';
 import { CodeInput } from '../components/Codes';
 import { Mark, Sinew } from '../components/Ornaments';
-import { Button, ErrorLine, Field, Spinner } from '../components/ui';
+import { Button, ErrorLine, Field, Spinner, TextArea } from '../components/ui';
 
 export const MIN_PASSWORD = 10;
 
@@ -26,7 +26,7 @@ function Shell({ children, title, lead }: { children: ReactNode; title: string; 
   );
 }
 
-type Step = 'start' | 'invite' | 'account' | 'existing';
+type Step = 'start' | 'invite' | 'account' | 'existing' | 'restore';
 
 export function FirstRun() {
   const [step, setStep] = useState<Step>('start');
@@ -50,6 +50,7 @@ export function FirstRun() {
     );
   if (step === 'account') return <CreateAccount invite={invite} onBack={() => setStep('invite')} />;
   if (step === 'existing') return <ExistingAccount onBack={() => setStep('start')} />;
+  if (step === 'restore') return <RestoreBackup onBack={() => setStep('start')} />;
 
   return (
     <Shell title="Naisho" lead="A conversation just between us. Invitation only, end-to-end encrypted, and nothing is kept for long.">
@@ -58,6 +59,9 @@ export function FirstRun() {
         <Button onClick={() => setStep('invite')}>Join with an invite code</Button>
         <Button variant="ghost" onClick={() => setStep('existing')}>
           I already have an account
+        </Button>
+        <Button variant="quiet" onClick={() => setStep('restore')}>
+          Restore from a backup
         </Button>
       </div>
     </Shell>
@@ -195,6 +199,72 @@ function ExistingAccount({ onBack }: { onBack: () => void }) {
   return (
     <Shell title="Log in" lead="On a new device you also need one of your other devices to link this one.">
       <PasswordLogin initialName="" askInstance onBack={onBack} />
+    </Shell>
+  );
+}
+
+const RESTORE_ERRORS: Record<string, string> = {
+  'backup-bad-file': 'This is not a Naisho backup file.',
+  'backup-wrong-code': 'The recovery code does not open this file. Check the code, and that this is your Naisho backup file (it is named backup-…bin).',
+  'backup-device-gone': 'This backup no longer works: a newer backup replaced it, or it was deleted.',
+  'backup-for-another-instance': 'This backup belongs to another instance.',
+};
+
+/** A new phone takes over the account from a backup (0.2.0 spec §5). */
+function RestoreBackup({ onBack }: { onBack: () => void }) {
+  const { restore } = useApp();
+  const [file, setFile] = useState<File | null>(null);
+  const [code, setCode] = useState('');
+  const [loginName, setLoginName] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+  useEffect(() => () => void (alive.current = false), []);
+
+  const ready = file && code.trim() && loginName.trim() && password;
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ready) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await restore(file, code.trim(), loginName.trim(), password);
+    } catch (err) {
+      if (!alive.current) return;
+      setPassword('');
+      setError(RESTORE_ERRORS[errorCode(err) ?? ''] ?? 'That did not work. Check the login name and password.');
+    } finally {
+      if (alive.current) setBusy(false);
+    }
+  };
+
+  if (busy) return <Spinner label="Restoring" />;
+  return (
+    <Shell
+      title="Restore"
+      lead="For when all your devices are gone. Every other device of the account is signed out. Your chats come back as your contacts' apps add this device again."
+    >
+      <form className="flex flex-col gap-4" onSubmit={submit}>
+        <label className="flex flex-col gap-1.5 text-sm text-bone-dim">
+          Backup file
+          <input
+            type="file"
+            className="text-sm text-bone file:mr-3 file:min-h-11 file:rounded-md file:border file:border-sinew file:bg-oil-2 file:px-4 file:text-bone"
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+          />
+        </label>
+        <TextArea label="Recovery code" placeholder="naisho-backup:…" value={code} onChange={(e) => setCode(e.target.value)} />
+        <Field label="Login name" value={loginName} onChange={(e) => setLoginName(e.target.value)} />
+        <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        {error && <ErrorLine>{error}</ErrorLine>}
+        <Button type="submit" disabled={!ready}>
+          Restore
+        </Button>
+        <Button variant="quiet" onClick={onBack}>
+          Back
+        </Button>
+      </form>
     </Shell>
   );
 }

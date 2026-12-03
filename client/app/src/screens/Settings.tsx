@@ -11,18 +11,24 @@ import { errorCode, WRONG_PASSWORD } from '../core/errors';
 import { Button, ErrorLine, Field, formatBytes, Section, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
 import { NotificationsSettings } from '../components/NotificationsSettings';
+import { PrivacySettings } from '../components/PrivacySettings';
+import { BackupSettings } from '../components/BackupSettings';
+import { InstallSettings } from '../components/InstallSettings';
 import { MIN_PASSWORD } from './Onboarding';
 import pkg from '../../package.json';
 
 export function Settings() {
   const session = useSession();
   const { logout, hardwareBackedStore } = useApp();
+  const [devicesRev, setDevicesRev] = useState(0);
   return (
     <>
       <TopBar title="Settings" />
       <div className="mx-auto flex max-w-xl flex-col gap-4 p-4">
+        <InstallSettings />
         <Profile />
-        <Devices />
+        <Devices key={devicesRev} />
+        <BackupSettings onChange={() => setDevicesRev((r) => r + 1)} />
         <Section title="Security">
           <div className="flex flex-col gap-3">
             <ChangePassword />
@@ -37,6 +43,7 @@ export function Settings() {
             )}
           </div>
         </Section>
+        <PrivacySettings />
         <NotificationsSettings />
         <Storage />
         {session.isAdmin && (
@@ -96,10 +103,11 @@ function Devices() {
               <span className="block font-mono text-sm text-bone">{d.deviceId.slice(0, 12)}</span>
               <span className="text-xs text-bone-faint">
                 {d.current ? 'This device · ' : ''}
+                {d.backup ? 'Backup · ' : ''}
                 {d.pending ? 'Waiting to be linked' : `added ${new Date(d.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`}
               </span>
             </span>
-            {!d.current && (
+            {!d.current && !d.backup && (
               <Button variant="quiet" className="min-h-9 px-2 text-sm" onClick={() => setRemoving(d)}>
                 Remove
               </Button>
@@ -110,7 +118,7 @@ function Devices() {
       <Link to="/settings/link" className="mt-3 flex min-h-11 items-center justify-center rounded-md bg-verdigris px-4 font-medium text-oil">
         Link a new device
       </Link>
-      <p className="mt-2 text-xs leading-relaxed text-bone-faint">If you lose your only device, the account is lost with it. A second device keeps it alive.</p>
+      <p className="mt-2 text-xs leading-relaxed text-bone-faint">If you lose your only device, the account is lost with it, unless you have a backup. A second device keeps it alive.</p>
       {removing && (
         <PasswordDialog
           title="Remove this device?"

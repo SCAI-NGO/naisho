@@ -24,6 +24,9 @@ Licence: [AGPL-3.0-or-later](LICENSE). Part of the Tidesson anti-Leviathan line.
 - **Jericho Option** (optional): a second password that, entered at login, **destroys** your account, on every device and on the server. No decoy, no undo.
 - **Everything expires:** messages and attachments are deleted after the admin's retention period, on the server and on the phones.
 - **Voice messages:** recorded in memory (up to 5 minutes), encrypted on the phone and sent like any attachment; a received one is downloaded only when you play it.
+- **Replies, reactions, edits and "delete for everyone"**, @mentions, and groups with admins (rename, avatar, remove members). An admin role is enforced by every member's app, not only by the UI.
+- **Read receipts and typing indicator**, both off by default and reciprocal: whoever switches them off neither sends nor sees them.
+- **Encrypted backup:** a file plus a recovery code you write down, which together with your password let a new phone take over your account when all your devices are gone.
 - **Disappearing messages:** any member of a chat can set a timer (5 minutes to 1 week); new messages are then deleted on every device and on the server when it runs out. A device that is switched off deletes them when it next runs, and someone can still keep a copy, for example with a screenshot.
 
 ## Threat model
@@ -57,11 +60,12 @@ What the server **does** see: random account and device ids, when an account was
 
 ## Security level
 
-Naisho 0.1.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission Protocol: zero-knowledge server, OPAQUE, client-side encryption, retention by default, knowledge-based unlock, the Jericho Option via a remote key share (the server deletes your wrapped keys; a pre-event copy of the server database is useless without the device secret that your phone wipes). **C3Leviathan** additionally needs hardware-bound Jericho keys (Android StrongBox) and an external audit; both are on the roadmap, not promised for this release.
+Naisho 0.2.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission Protocol: zero-knowledge server, OPAQUE, client-side encryption, retention by default, knowledge-based unlock, the Jericho Option via a remote key share (the server deletes your wrapped keys; a pre-event copy of the server database is useless without the device secret that your phone wipes). **C3Leviathan** additionally needs hardware-bound Jericho keys (Android StrongBox) and an external audit; both are on the roadmap, not promised for this release.
 
 ## Known limits
 
-- **No account recovery.** Lose your password, or lose your only device, and the account is gone; the admin can invite you again. Link a second device if that matters to you.
+- **Recovery only from a backup.** Lose your password and the account is gone; the admin can invite you again. Lose every device and only a backup (Settings → Backup: a file, a recovery code and your password) brings the account back, as it was when the backup was made: contacts you trusted later must be trusted again, and your chats return as your contacts' apps add the new phone. A second linked device keeps everything.
+- **Read receipts and typing are visible as traffic.** When they are on, the server sees an extra message on the chat's route when someone reads or types, posted with that account's session: which account and when, never what.
 - **No offline history.** Opening the app and reading history needs the server: that is what makes revoking trust and the Jericho Option work.
 - **Session ↔ mailbox correlation in RAM** (above). Unlinkable access tokens (RFC 9474 blind signatures) are planned.
 - **Who trusts whom is observable at request time.** The database never stores a trust relationship, but every request is made with a session: a server operator who watches live traffic can see which account fetches whose storage-key wrap, watches it, or claims whose key pool (that happens when a chat is created or someone is added). The app spreads these requests out (random order and delay after login, a random pause before the first chat), which blunts timing correlation but does not hide the requests. Blind-signature tokens would.

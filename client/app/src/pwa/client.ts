@@ -76,6 +76,65 @@ export async function clearWakeNotifications(reg: ServiceWorkerRegistration | nu
 
 export type PushSupport = 'supported' | 'needs-install' | 'unsupported';
 
+// ---- installing ----
+
+/** Chromium's install offer, kept from the moment it fires (early, before any screen asks for it). */
+interface InstallPrompt extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+let installPrompt: InstallPrompt | null = null;
+const installListeners = new Set<() => void>();
+if (isPwa && typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault(); // offered from Settings instead of the browser's own bar
+    installPrompt = e as InstallPrompt;
+    installListeners.forEach((l) => l());
+  });
+  window.addEventListener('appinstalled', () => {
+    installPrompt = null;
+    installListeners.forEach((l) => l());
+  });
+}
+
+export type InstallWay = 'installed' | 'prompt' | 'ios-share' | 'browser-menu';
+
+/** How this browser installs the PWA: already done, a button (Chromium), the Share menu (iOS), or its own menu. */
+export function installWay(w: Window = window): InstallWay {
+  if (isStandalone(w)) return 'installed';
+  if (installPrompt) return 'prompt';
+  if (isIos(w.navigator)) return 'ios-share';
+  return 'browser-menu';
+}
+
+export function onInstallChange(l: () => void): () => void {
+  installListeners.add(l);
+  return () => installListeners.delete(l);
+}
+
+/** Shows Chromium's install dialog (from a tap only). True if the user installed. */
+export async function promptInstall(): Promise<boolean> {
+  const p = installPrompt;
+  if (!p) return false;
+  installPrompt = null;
+  await p.prompt();
+  return (await p.userChoice).outcome === 'accepted';
+}
+
+/**
+ * Asks the browser to keep this origin's storage (the sealed device secret, the local database) rather than evict it
+ * under pressure; Safari otherwise clears a site's data after weeks without a visit. Best effort, never asks the user
+ * in Safari or Chromium (granted by engagement or installation).
+ */
+export async function persistStorage(nav: Navigator = navigator): Promise<boolean> {
+  try {
+    if (!nav.storage?.persist) return false;
+    return (await nav.storage.persisted?.()) || (await nav.storage.persist());
+  } catch {
+    return false;
+  }
+}
+
 const isIos = (nav: Navigator): boolean => /iPhone|iPad|iPod/.test(nav.userAgent) || (/Macintosh/.test(nav.userAgent) && nav.maxTouchPoints > 1);
 
 export function isStandalone(w: Window = window): boolean {

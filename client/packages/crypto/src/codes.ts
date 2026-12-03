@@ -5,7 +5,7 @@
 
 import { type Bytes, concat, fromB64url, u32be, utf8 } from './bytes.js';
 
-export type CodePrefix = 'naisho-trust' | 'naisho-link';
+export type CodePrefix = 'naisho-trust' | 'naisho-link' | 'naisho-backup';
 
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const REV = new Map([...ALPHABET].map((c, i) => [c, i]));
