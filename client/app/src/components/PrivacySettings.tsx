@@ -45,7 +45,7 @@ export function PrivacySettings() {
           onChange={(v) => void set({ typingIndicators: v })}
         />
         <p className="text-xs leading-relaxed text-bone-faint">
-          Both are sent end-to-end encrypted, like messages. The server still sees that something was sent to the chat when you read or type, not who or what.
+          Both are sent end-to-end encrypted, like messages. The server still sees that your account sent something to the chat when you read or type, never what.
           The setting applies on all your devices.
         </p>
         {error && <ErrorLine>{error}</ErrorLine>}

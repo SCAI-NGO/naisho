@@ -65,7 +65,7 @@ Naisho 0.2.0 targets **C2Duress+J** of the Tidesson Privacy & Security Mission P
 ## Known limits
 
 - **Recovery only from a backup.** Lose your password and the account is gone; the admin can invite you again. Lose every device and only a backup (Settings → Backup: a file, a recovery code and your password) brings the account back, as it was when the backup was made: contacts you trusted later must be trusted again, and your chats return as your contacts' apps add the new phone. A second linked device keeps everything.
-- **Read receipts and typing are visible as traffic.** When they are on, the server sees an extra message on the chat's route when someone reads or types (not who, not what).
+- **Read receipts and typing are visible as traffic.** When they are on, the server sees an extra message on the chat's route when someone reads or types, posted with that account's session: which account and when, never what.
 - **No offline history.** Opening the app and reading history needs the server: that is what makes revoking trust and the Jericho Option work.
 - **Session ↔ mailbox correlation in RAM** (above). Unlinkable access tokens (RFC 9474 blind signatures) are planned.
 - **Who trusts whom is observable at request time.** The database never stores a trust relationship, but every request is made with a session: a server operator who watches live traffic can see which account fetches whose storage-key wrap, watches it, or claims whose key pool (that happens when a chat is created or someone is added). The app spreads these requests out (random order and delay after login, a random pause before the first chat), which blunts timing correlation but does not hide the requests. Blind-signature tokens would.
