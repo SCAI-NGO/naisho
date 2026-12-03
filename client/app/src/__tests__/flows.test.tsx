@@ -4,7 +4,7 @@
 // group adds and chat states.
 
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { AppProvider } from '../core/app';
 import { createMockNaisho } from '../core/mock';
@@ -338,6 +338,39 @@ describe('groups and chats', () => {
     fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'On my way, **now**.' } });
     await act(async () => click('Send'));
     expect(await screen.findByText('now')).toBeInTheDocument();
+  });
+
+  describe('the Enter key', () => {
+    // jsdom has no matchMedia; each test says whether the device has a fine pointer (mouse or trackpad).
+    const pointer = (fine: boolean) =>
+      vi.stubGlobal('matchMedia', (query: string) => ({ matches: fine && query === '(pointer: fine)', media: query, addEventListener() {}, removeEventListener() {} }));
+    afterEach(() => vi.unstubAllGlobals());
+
+    const draft = async (text: string) => {
+      await readyAs('mara', '/chat/chat-ines');
+      await screen.findByText('See you at the usual place.');
+      fireEvent.change(screen.getByLabelText('Message'), { target: { value: text } });
+      return screen.getByLabelText('Message');
+    };
+
+    it('sends on a desktop; Shift+Enter and an IME composition do not', async () => {
+      pointer(true);
+      const box = await draft('Typed at the desk');
+      fireEvent.keyDown(box, { key: 'Enter', shiftKey: true });
+      fireEvent.keyDown(box, { key: 'Enter', isComposing: true });
+      expect(box).toHaveValue('Typed at the desk');
+      await act(async () => void fireEvent.keyDown(box, { key: 'Enter' }));
+      expect(await screen.findByText('Typed at the desk')).toBeInTheDocument();
+      expect(box).toHaveValue('');
+    });
+
+    it('starts a new line on a touch screen', async () => {
+      pointer(false);
+      const box = await draft('Typed on the phone');
+      expect(fireEvent.keyDown(box, { key: 'Enter' })).toBe(true); // not prevented: the textarea adds the line break
+      expect(box).toHaveValue('Typed on the phone');
+      expect(screen.queryByText('Typed on the phone', { ignore: 'textarea' })).toBeNull(); // not sent
+    });
   });
 
   it('never sends an unlabelled image as a document, with its metadata', async () => {
