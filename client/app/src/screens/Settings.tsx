@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router';
 import type { DeviceInfo, DeviceLinkOffer } from '@naisho/crypto/facade';
 import { useApp, useNaisho, useSession } from '../core/app';
@@ -138,7 +138,8 @@ function Devices() {
 
 export function LinkDevice() {
   const naisho = useNaisho();
-  const offer = useRef<DeviceLinkOffer | null>(null);
+  // State, not a ref: the offer is made in the effect, after the first render, and showing its code needs a render.
+  const [offer, setOffer] = useState<DeviceLinkOffer | null>(null);
   const [stage, setStage] = useState<'show' | 'compare' | 'transfer' | 'done' | 'failed'>('show');
   const [typed, setTyped] = useState('');
   const [password, setPassword] = useState('');
@@ -148,7 +149,7 @@ export function LinkDevice() {
 
   useEffect(() => {
     const o = naisho.startDeviceLink();
-    offer.current = o;
+    setOffer(o);
     setStage('show');
     setTyped('');
     setPassword('');
@@ -170,7 +171,7 @@ export function LinkDevice() {
     setProgress(0);
     setError(null);
     try {
-      await offer.current!.approve(password, digits, setProgress);
+      await offer!.approve(password, digits, setProgress);
       setStage('done');
     } catch (err) {
       const code = errorCode(err);
@@ -187,10 +188,10 @@ export function LinkDevice() {
     <>
       <TopBar title="Link a new device" back="/settings" />
       <div className="mx-auto flex max-w-xl flex-col gap-4 p-4">
-        {stage === 'show' && offer.current && (
+        {stage === 'show' && offer && (
           <Section title="On the new device">
             <p className="mb-4 text-[0.95rem] leading-relaxed text-bone-dim">Install Naisho there, choose “I already have an account” and log in. Then scan this code or paste it.</p>
-            <CodeShare code={offer.current.code} label="Valid for ten minutes, for one device." />
+            <CodeShare code={offer.code} label="Valid for ten minutes, for one device." />
           </Section>
         )}
         {stage === 'compare' && (
