@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 (2026-12-03)
+
+### Fixed
+
+- **Linking a new device** showed an empty screen instead of the code to scan.
+
 ## 0.1.0 (2026-12-03)
 
 The first version of Naisho: a self-hostable, invitation-only messenger for closed groups, end-to-end encrypted.
