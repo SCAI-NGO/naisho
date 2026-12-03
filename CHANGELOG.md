@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-03)
 
 ### New
 
@@ -20,6 +20,12 @@
 
 - A blue-team audit of the new code; its findings are fixed or written up ([docs/security/](docs/security/)).
 
+## 0.1.1 (2026-12-03)
+
+### Fixed
+
+- **Linking a new device** showed an empty screen instead of the code to scan.
+
 ## 0.1.0 (2026-12-03)
 
 The first version of Naisho: a self-hostable, invitation-only messenger for closed groups, end-to-end encrypted.
@@ -34,7 +40,7 @@ The first version of Naisho: a self-hostable, invitation-only messenger for clos
 - **Invite and trust in one:** an admin's invitation can carry the admin's trust code, so the new person registers, shows their answer, both compare one safety code and land in a shared chat.
 - **Disappearing messages:** a timer per chat (5 minutes to 1 week), deleted on every device and on the server when it runs out.
 - **Voice messages:** recorded in memory (up to 5 minutes), encrypted on the phone, downloaded only when played.
-- **The PWA:** the same app in the browser, installable, with content-free notifications through Web Push. It lives at **https://app.naisho.tidesson.net**, a host name of its own, built from version tags only and never served by an instance, and its service worker checks every file against the hashes of its build and asks before it updates.
+- **The PWA:** the same app in the browser, installable, with content-free notifications through Web Push. It lives at **https://naisho.tidesson.net**, a host name of its own, built from version tags only and never served by an instance, and its service worker checks every file against the hashes of its build and asks before it updates.
 - **Self-hosting** with Docker Compose, behind Caddy or Traefik; optionally a self-served PWA on a separate host name, with the same compose stack as the official one.
 
 ### Security
