@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { manifest, pwaBase, pwaCsp } from '../../../pwa/plugin';
 import { type CacheLike, type CachesLike, cacheName, dropOldCaches, focusOrOpen, parseMessage, precache, precacheUrls, routeRequest, showWake } from '../sw-logic';
 
-const SCOPE = 'https://scai-ngo.github.io/naisho/';
+const SCOPE = 'https://app.example.org/naisho/';
 const entries = [
   { url: 'index.html', sha256: '' },
   { url: 'assets/index-abc.js', sha256: '' },
@@ -32,12 +32,12 @@ describe('fetch routing', () => {
     expect(routeRequest(get('https://naisho.example.org/', 'navigate'), SCOPE, urls)).toBeNull();
     // Same origin but outside the scope (another project on the same Pages host), not precached, with a query,
     // or not a GET: left alone.
-    expect(routeRequest(get('https://scai-ngo.github.io/other/app.js'), SCOPE, urls)).toBeNull();
-    expect(routeRequest(get('https://scai-ngo.github.io/other/', 'navigate'), SCOPE, urls)).toBeNull();
+    expect(routeRequest(get('https://app.example.org/other/app.js'), SCOPE, urls)).toBeNull();
+    expect(routeRequest(get('https://app.example.org/other/', 'navigate'), SCOPE, urls)).toBeNull();
     expect(routeRequest(get(`${SCOPE}assets/unknown.js`), SCOPE, urls)).toBeNull();
     expect(routeRequest(get(`${SCOPE}assets/index-abc.js?v=2`), SCOPE, urls)).toBeNull();
     expect(routeRequest({ url: `${SCOPE}assets/index-abc.js`, method: 'HEAD', mode: 'no-cors' }, SCOPE, urls)).toBeNull();
-    expect(routeRequest(get('blob:https://scai-ngo.github.io/1234'), SCOPE, urls)).toBeNull();
+    expect(routeRequest(get('blob:https://app.example.org/1234'), SCOPE, urls)).toBeNull();
     expect(routeRequest(get('not a url'), SCOPE, urls)).toBeNull();
   });
 });
@@ -119,7 +119,7 @@ describe('push and messages', () => {
   it('focuses an open window of the app on a tap, or opens one', async () => {
     const focus = vi.fn(async () => undefined);
     const open = vi.fn(async () => undefined);
-    await focusOrOpen([{ url: 'https://scai-ngo.github.io/other/', focus: vi.fn() }, { url: `${SCOPE}`, focus }], SCOPE, open);
+    await focusOrOpen([{ url: 'https://app.example.org/other/', focus: vi.fn() }, { url: `${SCOPE}`, focus }], SCOPE, open);
     expect(focus).toHaveBeenCalled();
     expect(open).not.toHaveBeenCalled();
     await focusOrOpen([], SCOPE, open);
@@ -135,7 +135,7 @@ describe('PWA build settings', () => {
   });
 
   it('takes only a clean base path', () => {
-    expect(pwaBase(undefined)).toBe('/naisho/');
+    expect(pwaBase(undefined)).toBe('/');
     expect(pwaBase('/')).toBe('/');
     expect(pwaBase('/a/b-c/')).toBe('/a/b-c/');
     for (const bad of ['naisho/', '/naisho', '/../', '//evil.example/', '/a b/', 'https://x/']) expect(() => pwaBase(bad)).toThrow();

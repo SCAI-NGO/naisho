@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The PWA behind an existing Traefik, the shape of the official origin (a Komodo stack on a VPS):
+#
+#   docker compose -f compose.pwa.yaml -f compose.pwa.traefik.yaml up -d
+#
+# In Komodo: a stack from this repository with run directory `deploy`, file paths `compose.pwa.yaml` and
+# `compose.pwa.traefik.yaml`, NAISHO_PWA_HOST in the stack's Environment, and the release's files in deploy/naisho-pwa
+# on the host. Same Traefik assumptions as compose.traefik.yaml: entry point `websecure`, certificate resolver
+# `letsencrypt`, external network `traefik-proxy`. Caddy listens on plain HTTP inside that network; Traefik
+# terminates TLS. Keep the access log off for this router too.
+
+services:
+  pwa:
+    environment:
+      NAISHO_PWA_SITE: ":8080"
+    networks:
+      - traefik-proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=traefik-proxy
+      - traefik.http.routers.${NAISHO_PWA_ROUTER:-naisho-pwa}.rule=Host(`${NAISHO_PWA_HOST}`)
+      - traefik.http.routers.${NAISHO_PWA_ROUTER:-naisho-pwa}.entrypoints=websecure
+      - traefik.http.routers.${NAISHO_PWA_ROUTER:-naisho-pwa}.tls.certresolver=letsencrypt
+      - traefik.http.services.${NAISHO_PWA_ROUTER:-naisho-pwa}.loadbalancer.server.port=8080
+
+networks:
+  traefik-proxy:
+    external: true

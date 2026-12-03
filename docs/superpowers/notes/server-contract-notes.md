@@ -45,7 +45,7 @@ something open, and the places where it deviates. Each wants either a line in th
   non-integer → `bad-request`. Lowering a retention clamps stored `expireAt` values (no more `collMod` on
   `createdAt`); expired content is not served before the TTL monitor removes it.
 - **CORS** (additions spec A.1): the app's origins, `Naisho__Cors__PwaOrigins` (comma-separated, default
-  `https://scai-ngo.github.io`) and `Naisho__Cors__Origins__N`; request headers `Authorization`, `Content-Type`,
+  `https://app.naisho.tidesson.net`) and `Naisho__Cors__Origins__N`; request headers `Authorization`, `Content-Type`,
   `X-Naisho-Reauth`; no credentials, nothing exposed.
 - **`GET /api/v1/instance`** → `{ version, retention: { messagesDays, attachmentsDays }, maxFileBytes, maxGroupMembers }`.
 - **`GET /api/v1/account`** → `{ usageBytes, quotaBytes }` exactly as specified (no `isAdmin`: the login answer has it).

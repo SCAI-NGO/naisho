@@ -12,11 +12,11 @@ import { build, type Plugin, type ResolvedConfig } from 'vite';
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
-/** The base path of the PWA: `NAISHO_PWA_BASE`, default `/naisho/` (GitHub Pages of this repository). */
+/** The base path of the PWA: `NAISHO_PWA_BASE`, default `/` (the PWA has a host name of its own, ADR 0002). */
 export function pwaBase(env: string | undefined): string {
-  const base = env ?? '/naisho/';
+  const base = env ?? '/';
   if (!/^\/([A-Za-z0-9._-]+\/)*$/.test(base) || base.split('/').some((p) => p === '..' || p === '.')) {
-    throw new Error('NAISHO_PWA_BASE must be an absolute path that starts and ends with "/", e.g. /naisho/');
+    throw new Error('NAISHO_PWA_BASE must be an absolute path that starts and ends with "/", e.g. / or /naisho/');
   }
   return base;
 }
