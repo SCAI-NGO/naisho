@@ -24,7 +24,8 @@ Options considered:
 Option 3. Restoring needs the file, the recovery code and the password; MK still only ever comes from the server
 after an OPAQUE login (the rate limit and Jericho apply), the recovery code has 160 bits and needs no stretching, and
 deleting the dormant device on the server revokes every copy of the file at once. Only the newest backup works.
-After a restore the account starts over everything that can change without the identity key (MLS client, self group,
+A restore does not keep the dormant device's credentials: the phone becomes a device of its own and the dormant
+device is deleted, so a restored file is useless afterwards (audit 3, H1). After a restore the account starts over everything that can change without the identity key (MLS client, self group,
 signal route, SSK generation, device list) and contacts' apps put the new device back into shared chats (`rejoin`).
 
 ## Consequences
@@ -33,4 +34,6 @@ signal route, SSK generation, device list) and contacts' apps put the new device
 - A new trust message (`rejoin`) and one relaxed group rule: anyone may remove a member's device that its own account
   no longer lists. Both are in the 0.2.0 spec §5.
 - The backup is a snapshot; contacts trusted later must trust again. The app says so.
-- The dormant device shows in the device list (marked "Backup"); it counts towards the 64 devices.
+- The dormant device shows in the device list (marked "Backup"); it counts towards the 64 devices. The account
+  remembers its id and syncs it to its own devices.
+- Disappearing messages stay out of the file. The file has no header in the clear and a neutral name.

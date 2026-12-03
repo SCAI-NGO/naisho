@@ -60,6 +60,9 @@ describe('§5 backup', () => {
     await until(async () => (await texts(phone, group)).includes('all here?'), 'the phone reads the group');
     await phone.n.sendText(group, 'yes');
     await until(async () => (await texts(b, group)).includes('yes') && (await texts(c, group)).includes('yes'), 'the group reads the phone');
+    // Alice created the group and is still its admin, for herself and for the others (audit M3: one commit).
+    expect((await phone.n.chats()).find((x) => x.id === group)?.isAdmin).toBe(true);
+    expect((await b.n.chats()).find((x) => x.id === group)?.admins).toEqual([ids.a]);
     // Nobody flagged anything: the stale devices left by the rules.
     for (const x of [b, c]) expect((await x.n.chats()).some((ch) => ch.compromised)).toBe(false);
     expect(ids.c).toBeTruthy();
@@ -73,14 +76,49 @@ describe('§5 backup', () => {
     const phone = device(server);
     const f2 = await bytesOf(second.file);
     await expect(phone.n.restoreBackup(f2, first.recoveryCode, 'login-alice', 'pw-alice')).rejects.toThrow('backup-wrong-code');
-    // A damaged file looks like a wrong code (the AEAD cannot tell them apart); something else is no backup at all.
+    // A damaged file, or no backup at all, looks like a wrong code: the file has no header in the clear.
     await expect(phone.n.restoreBackup(f2.slice(0, 100), second.recoveryCode, 'login-alice', 'pw-alice')).rejects.toThrow('backup-wrong-code');
-    await expect(phone.n.restoreBackup(new TextEncoder().encode('%PDF-1.7'), second.recoveryCode, 'login-alice', 'pw-alice')).rejects.toThrow('backup-bad-file');
+    await expect(phone.n.restoreBackup(new TextEncoder().encode('%PDF-1.7'), second.recoveryCode, 'login-alice', 'pw-alice')).rejects.toThrow('backup-wrong-code');
+    expect(new TextDecoder().decode(f2.slice(0, 64))).not.toMatch(/NAISHO|naisho/);
+    expect(second.fileName).toMatch(/^backup-\d{4}-\d{2}-\d{2}\.bin$/);
     await expect(phone.n.restoreBackup(f2, second.recoveryCode, 'login-alice', 'wrong')).rejects.toThrow('login-failed');
     await expect(phone.n.restoreBackup(await bytesOf(first.file), first.recoveryCode, 'login-alice', 'pw-alice')).rejects.toThrow('backup-device-gone');
     await a.n.deleteBackup('pw-alice');
     expect(await a.n.backupInfo()).toBeNull();
     await expect(phone.n.restoreBackup(f2, second.recoveryCode, 'login-alice', 'pw-alice')).rejects.toThrow('backup-device-gone');
+  });
+
+  it('makes the restored file useless once the phone is restored, and a new backup replaces the old (audit H1)', async () => {
+    const { server, a } = await setup();
+    const backup = await a.n.createBackup('pw-alice');
+    const file = await bytesOf(backup.file);
+    const phone = device(server);
+    const r = await phone.n.restoreBackup(file, backup.recoveryCode, 'login-alice', 'pw-alice');
+    expect(r.kind === 'ok' && r.session.deviceId).not.toBe(backup.info.deviceId); // a device of its own
+    expect(await phone.secure.get('device-id')).not.toEqual(new TextEncoder().encode(backup.info.deviceId));
+    const thief = device(server);
+    await expect(thief.n.restoreBackup(file, backup.recoveryCode, 'login-alice', 'pw-alice')).rejects.toThrow('backup-device-gone');
+    expect(await thief.n.rememberedLogin()).toBeNull(); // a failed restore leaves nothing behind
+    const next = await phone.n.createBackup('pw-alice');
+    expect((await phone.n.backupInfo())?.deviceId).toBe(next.info.deviceId);
+    await phone.n.deleteBackup('pw-alice');
+    expect(await phone.n.backupInfo()).toBeNull();
+    // (the thief's attempt left a pending device, which expires on its own and can do nothing)
+    expect((await phone.n.devices()).filter((d) => !d.pending)).toHaveLength(1);
+  });
+
+  it('leaves disappearing messages out of the file (audit M1)', async () => {
+    const { server, a, b, ids, direct } = await setup();
+    await a.n.sendText(direct, 'kept');
+    await a.n.setDisappearing(direct, 3600);
+    await a.n.sendText(direct, 'gone in an hour');
+    await until(async () => (await texts(b, `d:${ids.a}`)).includes('gone in an hour'), 'bob has it');
+    const backup = await a.n.createBackup('pw-alice');
+    const phone = device(server);
+    await phone.n.restoreBackup(await bytesOf(backup.file), backup.recoveryCode, 'login-alice', 'pw-alice');
+    const restored = await texts(phone, direct);
+    expect(restored).toContain('kept');
+    expect(restored).not.toContain('gone in an hour');
   });
 
   it('survives a password change', async () => {

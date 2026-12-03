@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { decodePayload, encodePayload, reactionOk } from '../src/messages.js';
+import { imageSize } from '../src/naisho.js';
 import { FakeServer } from './fake-server.js';
 import { type TestDevice, blobUrlBytes, registered, sleep, trust, until } from './helpers.js';
 
@@ -35,11 +36,17 @@ async function trio() {
   return { server, a, b, c, chat, ids: { a: ab.aId, b: ab.bId, c: ac.bId }, bc, groupOf };
 }
 
+/** A JPEG header up to its frame header (SOF0), as an avatar check reads it. */
+const jpegOf = (w: number, h: number) =>
+  new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46, 0xff, 0xc0, 0x00, 0x11, 0x08, h >> 8, h & 255, w >> 8, w & 255, 0x03, ...new Array(200).fill(1)]);
+
 const message = async (d: TestDevice, chat: string, id: string) => (await d.n.messages(chat)).find((m) => m.id === id);
 
 describe('wire format', () => {
   it('accepts one emoji as a reaction and nothing that could carry a message', () => {
-    for (const ok of ['👍', '❤️', '🏳️‍🌈', '👨‍👩‍👧', '🇦🇹', '']) expect(reactionOk(ok)).toBe(true);
+    for (const ok of ['👍', '👍🏽', '❤️', '🏳️‍🌈', '👨‍👩‍👧', '🇦🇹', '🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}', '']) expect(reactionOk(ok)).toBe(true);
+    // Audit 0.2.0 L2: enclosed letters, Braille and invisible tag characters spelt words.
+    for (const bad of ['👍ⒽⒺⓁⓁⓄ', '👍⠓⠑⠇⠇⠕', '🏴\u{E0068}\u{E0065}\u{E006C}\u{E006C}\u{E006F}', '🏴\u{E0068}\u{E0065}\u{E006C}\u{E006C}\u{E006F}\u{E007F}', '👍\u{E0068}\u{E0069}']) expect(reactionOk(bad)).toBe(false);
     for (const bad of ['a', 'ok', '👍 yes', '1', '!', '‮👍', '👍👍👍👍👍👍👍👍👍', 7 as unknown as string]) expect(reactionOk(bad)).toBe(false);
   });
 
@@ -60,6 +67,28 @@ describe('wire format', () => {
     expect(back({ v: 1, id: 'x', at, type: 'group-update', admins: [] })).toBeNull();
     expect(back({ v: 1, id: 'x', at, type: 'group-update', avatar: new Uint8Array(48 * 1024 + 1) })).toBeNull();
     expect(back({ v: 1, id: 'x', at, type: 'group-update', name: 'new', avatar: null })).not.toBeNull();
+  });
+});
+
+describe('avatar sizes', () => {
+  it('reads width and height from JPEG and WebP headers', () => {
+    expect(imageSize(jpegOf(300, 200))).toEqual({ mime: 'image/jpeg', w: 300, h: 200 });
+    const riff = (chunk: string, body: number[]) => new Uint8Array([...new TextEncoder().encode(`RIFF\0\0\0\0WEBP${chunk}`), 0, 0, 0, 0, ...body, ...new Array(20).fill(0)]);
+    // VP8X: canvas width-1 and height-1 as 24-bit little endian at bytes 24 and 27.
+    expect(imageSize(riff('VP8X', [0, 0, 0, 0, 0xff, 0xff, 0x00, 0x0f, 0x27, 0x00]))).toEqual({ mime: 'image/webp', w: 65536, h: 10000 });
+    expect(imageSize(new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0, 2]))).toBeNull();
+  });
+});
+
+describe('system lines', () => {
+  it('cannot be deleted for everyone or reacted to (audit L5)', async () => {
+    const { a, b, chatA, chatB } = await pair();
+    await a.n.setDisappearing(chatA, 3600);
+    const line = await until(async () => (await a.n.messages(chatA)).find((m) => m.system), 'the timer line');
+    await until(async () => (await b.n.messages(chatB)).find((m) => m.id === line.id), 'bob has it');
+    await expect(a.n.deleteMessage(chatA, line.id)).rejects.toThrow('system-message');
+    await expect(a.n.react(chatA, line.id, '👍')).rejects.toThrow('system-message');
+    await a.n.deleteMessage(chatA, line.id, true); // on this device only: fine
   });
 });
 
@@ -218,8 +247,10 @@ describe('§3 groups: admins, avatar, mentions', () => {
 
   it('carries the avatar to everyone and to whoever joins later', async () => {
     const { server, a, b, c, chat, ids, groupOf } = await trio();
-    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...new Array(200).fill(1)]);
+    const jpeg = jpegOf(256, 256);
     await expect(a.n.updateGroup(chat, { avatar: new Blob([new Uint8Array(100)]) })).rejects.toThrow('bad-avatar');
+    // Audit 0.2.0 L3: a small file that declares a huge bitmap is refused.
+    await expect(a.n.updateGroup(chat, { avatar: new Blob([jpegOf(65535, 65535)]) })).rejects.toThrow('bad-avatar');
     await a.n.updateGroup(chat, { avatar: new Blob([jpeg], { type: 'image/jpeg' }) });
     await until(async () => (await groupOf(b))?.avatarId, 'bob has the avatar');
     expect(await blobUrlBytes((await b.n.groupAvatar(chat))!)).toEqual(jpeg);

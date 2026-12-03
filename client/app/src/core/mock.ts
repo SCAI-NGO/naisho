@@ -685,7 +685,7 @@ export function createMockNaisho(options: NaishoOptions, mock: MockOptions = {})
       const code = digits(32).replace(/(.{5})/g, '$1-').replace(/-$/, '');
       return {
         file: new Blob([BACKUP_MAGIC, 'mock'], { type: 'application/octet-stream' }),
-        fileName: `naisho-backup-${new Date().toISOString().slice(0, 10)}.naisho`,
+        fileName: `backup-${new Date().toISOString().slice(0, 10)}.bin`,
         recoveryCode: `naisho-backup:${code}`,
         info,
       };

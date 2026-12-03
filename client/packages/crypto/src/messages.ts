@@ -20,15 +20,24 @@ const isContactId = (v: unknown): v is string => typeof v === 'string' && /^[0-9
 const threadOk = (p: Record<string, unknown>): boolean =>
   (p.replyTo === undefined || isId(p.replyTo)) && (p.mentions === undefined || (Array.isArray(p.mentions) && p.mentions.length <= MAX_MENTIONS && p.mentions.every(isContactId)));
 
-/** One emoji (or sequence): no letters, digits, punctuation or controls, so a reaction cannot carry a message. */
+const tagged = (code: string) => `\u{1F3F4}${Array.from(code, (ch) => String.fromCodePoint(0xe0000 + ch.charCodeAt(0))).join('')}\u{E007F}`;
+/** The only RGI emoji with tag characters: England, Scotland and Wales. */
+const RGI_SUBDIVISION_FLAGS = new Set(['gbeng', 'gbsct', 'gbwls'].map(tagged));
+
+/**
+ * One emoji (or sequence): every code point a pictograph, a skin tone or a flag letter, so a reaction cannot carry a
+ * message (no letters, digits, Braille or enclosed letters). Tag characters only as an RGI subdivision flag
+ * (England, Scotland, Wales): elsewhere they would be invisible text.
+ */
 export function reactionOk(e: unknown): e is string {
   if (typeof e !== 'string') return false;
   if (e === '') return true;
   const cps = Array.from(e);
   if (cps.length > MAX_REACTION_CODEPOINTS || new TextEncoder().encode(e).length > 32) return false;
-  // Joiners and presentation selectors aside, every code point must be a symbol (or a flag's tag character).
+  if (/[\u{E0000}-\u{E007F}]/u.test(e)) return RGI_SUBDIVISION_FLAGS.has(e);
+  // Joiners, presentation selectors and the keycap mark aside.
   const rest = Array.from(e.replace(/[\u200d\ufe0f\u20e3]/g, ''));
-  return rest.length > 0 && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(e) && rest.every((cp) => /^[\p{So}\p{Sk}\u{E0020}-\u{E007F}]$/u.test(cp));
+  return rest.length > 0 && rest.every((cp) => /^[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}]$/u.test(cp));
 }
 
 const expiresAfterOk = (x: unknown): boolean => x === undefined || (Number.isSafeInteger(x) && (x as number) >= MIN_EXPIRES_AFTER && (x as number) <= MAX_EXPIRES_AFTER);
@@ -113,6 +122,7 @@ export type Body =
       ssk?: { key: Bytes; salt: Bytes };
       signal?: { route: Bytes; key: Bytes };
       prefs?: { readReceipts?: boolean; typing?: boolean }; // 0.2.0 spec §2: the account's privacy settings
+      backup?: string | null; // 0.2.0 spec §5: the device id of the current backup's dormant device
     };
 
 export type Payload = { v: 1; id: string; at: number } & Body;

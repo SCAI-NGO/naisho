@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Encrypted backup file (0.2.0 spec §5). Two layers:
-//   outer: AEAD under HKDF(recovery code), so the file is unreadable without the code the user wrote down;
+//   outer: AEAD under HKDF(recovery code), so the file is unreadable (and unrecognisable) without the code;
 //   inner: AEAD under HKDF(MK, salt), so even file and code together reveal nothing without the password: MK comes
 //          only from the server, as the MK wrap of the backup's own dormant device (OPAQUE login).
 // The outer layer carries the dormant device's credentials, which is what lets a new phone log in as it.
 
 import { decode, encode } from '@msgpack/msgpack';
 import { open, seal } from './aead.js';
-import { type Bytes, concat, equal, utf8 } from './bytes.js';
+import { type Bytes, utf8 } from './bytes.js';
 import { decodeCode, encodeCode } from './codes.js';
 import { hkdf } from './kdf.js';
 import { na, ready } from './sodium.js';
@@ -52,15 +52,20 @@ export async function openInner(mk: Bytes, salt: Bytes, sealed: Bytes): Promise<
 
 export async function sealBackupFile(code: Bytes, s: BackupSecrets, inner: Bytes): Promise<Bytes> {
   const body = encode({ ...s, inner });
-  return concat(MAGIC, seal(await fileKey(code), body, MAGIC));
+  // No header in the clear: the file is random bytes to anyone without the code (audit 0.2.0 I2). The magic is bound
+  // in as associated data instead.
+  return seal(await fileKey(code), body, MAGIC);
 }
 
-/** Opens the outer layer; throws `backup-bad-file` (not a backup) or `backup-wrong-code` (wrong code, or a damaged file). */
+/**
+ * Opens the outer layer; throws `backup-wrong-code` (a wrong code, a damaged file or no backup at all: without a
+ * header in the clear they look alike) or `backup-bad-file` (opens, but is not a backup this version understands).
+ */
 export async function openBackupFile(code: Bytes, file: Bytes): Promise<{ secrets: BackupSecrets; inner: Bytes }> {
-  if (file.length > MAX_BACKUP_BYTES || file.length < MAGIC.length || !equal(file.subarray(0, MAGIC.length), MAGIC)) throw new Error('backup-bad-file');
+  if (file.length > MAX_BACKUP_BYTES) throw new Error('backup-bad-file');
   let o: Record<string, unknown>;
   try {
-    o = decode(open(await fileKey(code), file.subarray(MAGIC.length), MAGIC)) as Record<string, unknown>;
+    o = decode(open(await fileKey(code), file, MAGIC)) as Record<string, unknown>;
   } catch {
     throw new Error('backup-wrong-code');
   }

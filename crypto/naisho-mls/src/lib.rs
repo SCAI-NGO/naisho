@@ -292,6 +292,33 @@ impl Client {
         Ok(CommitOut { commit: to_bytes(&commit)?, welcome: welcome.map(|w| to_bytes(&w)).transpose()? })
     }
 
+    /// Removes some leaves and adds new members in one commit (a restored account's devices, 0.2.0 spec §5): the
+    /// account is never out of the group in between.
+    pub fn replace_members(&self, group_id: &[u8], leaves: &[u32], key_packages: &[Vec<u8>]) -> Result<CommitOut> {
+        let mut group = self.group(group_id)?;
+        let mut kps = Vec::with_capacity(key_packages.len());
+        for kp in key_packages {
+            kps.push(validate_key_package(&self.provider, kp)?);
+        }
+        if kps.is_empty() {
+            return Err("replace: no key packages".to_string());
+        }
+        let idx: Vec<_> = leaves.iter().map(|&i| LeafNodeIndex::new(i)).collect();
+        let bundle = group
+            .commit_builder()
+            .propose_removals(idx)
+            .propose_adds(kps)
+            .load_psks(self.provider.storage())
+            .map_err(err("replace"))?
+            .build(self.provider.rand(), self.provider.crypto(), &self.signer, |_| true)
+            .map_err(err("replace"))?
+            .stage_commit(&self.provider)
+            .map_err(err("replace"))?;
+        let welcome = bundle.to_welcome_msg();
+        let (commit, _, _) = bundle.into_contents();
+        Ok(CommitOut { commit: to_bytes(&commit)?, welcome: welcome.map(|w| to_bytes(&w)).transpose()? })
+    }
+
     pub fn self_update(&self, group_id: &[u8]) -> Result<CommitOut> {
         let mut group = self.group(group_id)?;
         let bundle = group
@@ -599,6 +626,11 @@ impl MlsClient {
     #[wasm_bindgen(js_name = removeMembers)]
     pub fn remove_members(&self, group_id: &[u8], leaves: Vec<u32>) -> std::result::Result<JsValue, JsError> {
         to_js(&self.inner.remove_members(group_id, &leaves).map_err(js_err)?)
+    }
+
+    #[wasm_bindgen(js_name = replaceMembers)]
+    pub fn replace_members(&self, group_id: &[u8], leaves: Vec<u32>, key_packages: js_sys::Array) -> std::result::Result<JsValue, JsError> {
+        to_js(&self.inner.replace_members(group_id, &leaves, &from_bytes_list(&key_packages)?).map_err(js_err)?)
     }
 
     #[wasm_bindgen(js_name = selfUpdate)]

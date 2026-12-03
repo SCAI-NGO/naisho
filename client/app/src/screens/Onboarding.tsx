@@ -205,7 +205,7 @@ function ExistingAccount({ onBack }: { onBack: () => void }) {
 
 const RESTORE_ERRORS: Record<string, string> = {
   'backup-bad-file': 'This is not a Naisho backup file.',
-  'backup-wrong-code': 'The recovery code does not open this file. Check the code; if it is right, the file is damaged.',
+  'backup-wrong-code': 'The recovery code does not open this file. Check the code, and that this is your Naisho backup file (it is named backup-…bin).',
   'backup-device-gone': 'This backup no longer works: a newer backup replaced it, or it was deleted.',
   'backup-for-another-instance': 'This backup belongs to another instance.',
 };
