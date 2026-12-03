@@ -35,3 +35,6 @@ deploy/.env
 
 # Generated OpenMLS WASM (built by CI and the app build)
 client/packages/crypto/wasm/
+
+# A release's PWA files, served by deploy/compose.pwa.yaml
+deploy/naisho-pwa/

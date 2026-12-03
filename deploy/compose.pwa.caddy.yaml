@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The PWA with Caddy in front: Caddy takes ports 80 and 443 and gets the certificate for NAISHO_PWA_HOST itself.
+#
+#   docker compose -f compose.pwa.yaml -f compose.pwa.caddy.yaml up -d
+
+services:
+  pwa:
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      NAISHO_PWA_SITE: ${NAISHO_PWA_HOST}

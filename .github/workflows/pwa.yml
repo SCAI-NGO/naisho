@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# The official PWA origin (additions spec A.1): GitHub Pages of this repository, published from version tags only.
-# The SHA-256 of every published file goes into pwa-hashes.txt (a workflow artifact, with the build itself), so anyone
-# can compare what the origin serves with a reproducible build of the same tag.
+# The PWA of a release (additions spec A.1, ADR 0002), built from version tags only. The build and the SHA-256 of
+# every file (pwa-hashes.txt) are a workflow artifact, "naisho-pwa-vX.Y.Z": the maintainer serves exactly these files
+# on the official origin, https://app.naisho.tidesson.net (deploy/compose.pwa.yaml), and anyone can compare what an
+# origin serves with them or with a build of the same tag. Nothing is published from here.
 
 name: PWA
 
@@ -12,10 +13,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: pages
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -37,7 +34,7 @@ jobs:
       - name: Build
         run: pnpm -C client/app build:pwa
         env:
-          NAISHO_PWA_BASE: /naisho/
+          NAISHO_PWA_BASE: /
           NAISHO_RELEASE: "true"
       - name: Hashes
         working-directory: client/app/dist-pwa
@@ -51,22 +48,3 @@ jobs:
             client/app/dist-pwa
             client/app/pwa-hashes.txt
           retention-days: 90
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: client/app/dist-pwa
-
-  deploy:
-    name: Publish to GitHub Pages
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      - id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

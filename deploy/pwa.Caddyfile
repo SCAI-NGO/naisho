@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The PWA's Caddyfile, mounted read-only by compose.pwa.yaml. NAISHO_PWA_SITE comes from the overlay.
+{
+  admin off
+}
+{$NAISHO_PWA_SITE} {
+  # The same CSP as the page's own, as a header too (a header can also forbid framing).
+  header {
+    Content-Security-Policy "default-src 'self'; connect-src 'self' blob: https: wss:; img-src 'self' blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    X-Content-Type-Options nosniff
+    Referrer-Policy no-referrer
+    Cross-Origin-Opener-Policy same-origin
+    Strict-Transport-Security "max-age=31536000"
+    -Server
+  }
+  # Hashed files never change; sw.js and the page are checked on every visit.
+  @hashed path /assets/*
+  header @hashed Cache-Control "public, max-age=31536000, immutable"
+  @fresh path / /index.html /sw.js /manifest.webmanifest
+  header @fresh Cache-Control "no-cache"
+  root * /srv
+  file_server
+}

@@ -125,9 +125,9 @@ services:
       Naisho__PublicUrl: ${NAISHO_PUBLIC_URL:-}
       # Only behind a reverse proxy that is the only way in: rate limits then use the proxy's X-Forwarded-For.
       Naisho__Proxy__Trusted: ${NAISHO_TRUSTED_PROXY:-false}
-      # Origins of the PWA allowed to call the API (comma-separated): the official one on GitHub Pages by default;
+      # Origins of the PWA allowed to call the API (comma-separated): the official one (https://app.naisho.tidesson.net) by default;
       # add your own PWA host name if you serve the PWA yourself (docs/self-hosting.md), or set it empty for none.
-      Naisho__Cors__PwaOrigins: ${NAISHO_PWA_ORIGINS:-https://scai-ngo.github.io}
+      Naisho__Cors__PwaOrigins: ${NAISHO_PWA_ORIGINS:-https://app.naisho.tidesson.net}
       # The contact push services see in Web Push requests (mailto: or https:); unset, the public URL.
       Naisho__Push__Subject: ${NAISHO_PUSH_SUBJECT:-}
       # Logging: warnings and errors only, never request bodies, identifiers or addresses.
