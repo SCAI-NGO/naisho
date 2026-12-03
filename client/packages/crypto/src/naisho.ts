@@ -9,11 +9,13 @@ import { open, seal } from './aead.js';
 import { Api, ApiError, toTime } from './api.js';
 import { decryptBlob, encryptBlob, encryptedSize, rechunk, streamOf } from './blobstream.js';
 import { type Bytes, b64url, compare, concat, equal, fromB64url, hex, idBytes, utf8 } from './bytes.js';
+import { type BackupSecrets, decodeRecoveryCode, newRecoveryCode, openBackupFile, openInner, sealBackupFile, sealInner } from './backup.js';
 import { parseInviteCode } from './codes.js';
 import { type IdentityKeys, makeCredential, verifyCredential } from './credential.js';
 import type {
   AdminInvite,
   Attachment,
+  BackupInfo,
   ChatMessage,
   ChatSummary,
   Contact,
@@ -26,6 +28,7 @@ import type {
   Naisho,
   NaishoEvent,
   NaishoOptions,
+  NewBackup,
   PushSubscriptionInfo,
   SecureStore,
   Session,
@@ -140,6 +143,8 @@ interface DeviceState {
   welcomeRoute: Bytes;
   welcomeCursor: number;
   signalCursor: number;
+  /** Restored from a backup (0.2.0 spec §5): every group this device joins learns the new SSK salt from it. */
+  announceSalt?: boolean;
 }
 
 interface ContactRec extends SyncedContact {
@@ -290,6 +295,14 @@ interface PendingLink {
   exportKey: Bytes;
 }
 
+/** The inner layer of a backup file (0.2.0 spec §5). */
+interface BackupContent {
+  account: AccountState;
+  contacts: ContactRec[];
+  chats: [string, ChatMeta][];
+  history: MessageRecord[];
+}
+
 interface LinkTransfer {
   mk: Bytes;
   accountId: string;
@@ -316,6 +329,7 @@ export function createNaisho(options: NaishoOptions): Naisho {
 
 class NaishoClient implements Naisho {
   private readonly api: Api;
+  private readonly fetchFn: NaishoOptions['fetch'];
   private readonly secure: SecureStore;
   private readonly dbName: string;
   private readonly wsUrl: string;
@@ -329,6 +343,7 @@ class NaishoClient implements Naisho {
     const u = new URL(base);
     if (u.protocol !== 'https:' && u.hostname !== 'localhost' && u.hostname !== '127.0.0.1') fail('instance-must-use-https');
     this.api = new Api(base, options.fetch);
+    this.fetchFn = options.fetch;
     this.secure = options.secureStore;
     this.dbName = options.dbName ?? 'naisho';
     this.wsUrl = `${base.replace(/^http/, 'ws')}/api/v1/ws`;
@@ -452,6 +467,32 @@ class NaishoClient implements Naisho {
   }
 
   async login(loginName: string, password: string): Promise<LoginResult> {
+    const a = await this.authenticate(loginName, password);
+    if (a.kind === 'fresh') return a;
+    if (a.kind === 'ok') {
+      await this.startSession(a.session, a.mk, a.accountId, a.deviceId);
+      return { kind: 'ok', session: { accountId: a.accountId, deviceId: a.deviceId, isAdmin: a.isAdmin } };
+    }
+    // The server says this device is not (or no longer) active. That could be a lie, so nothing is deleted here:
+    // the old local data is replaced only when the user completes a new device link (audit L1).
+    this.pendingLink = { token: a.session, accountId: a.accountId, pendingDeviceId: a.pendingDeviceId, exportKey: a.exportKey };
+    return { kind: 'link-required' };
+  }
+
+  /**
+   * The OPAQUE login and the device's part of it. With `device`, logs in as that device (a restored backup, 0.2.0
+   * spec §5) and stores its credentials only once the server accepted them; otherwise as the device in the secure
+   * store, or as a new (pending) one. The duress password runs Jericho and wipes this device (spec §8).
+   */
+  private async authenticate(
+    loginName: string,
+    password: string,
+    device?: { deviceId: string; authSk: Bytes; authPk: Bytes; deviceSecret: Bytes },
+  ): Promise<
+    | { kind: 'fresh' }
+    | { kind: 'ok'; session: string; mk: Bytes; accountId: string; deviceId: string; isAdmin: boolean }
+    | { kind: 'pending'; session: string; accountId: string; pendingDeviceId: string; exportKey: Bytes }
+  > {
     await NaishoClient.init();
     if (this.ctx) await this.logout();
     const l = opaqueLogin(password);
@@ -470,9 +511,9 @@ class NaishoClient implements Naisho {
     }
 
     const s = na();
-    let deviceIdRaw = await this.secure.get('device-id');
-    let authSk = await this.secure.get('device-auth-sk');
-    let authPk = await this.secure.get('device-auth-pk');
+    let deviceIdRaw = device ? utf8(device.deviceId) : await this.secure.get('device-id');
+    let authSk = device ? device.authSk : await this.secure.get('device-auth-sk');
+    let authPk = device ? device.authPk : await this.secure.get('device-auth-pk');
     if (!authSk || !authPk) {
       const kp = s.crypto_sign_keypair();
       authSk = kp.privateKey;
@@ -491,21 +532,39 @@ class NaishoClient implements Naisho {
       deviceSignature: deviceId ? s.crypto_sign_detached(concat(utf8('naisho/v1/login'), fromB64url(start.loginId)), authSk) : undefined,
       devicePublicKey: authPk,
     });
-    await this.secure.set('login', utf8(JSON.stringify({ instanceUrl: this.api.base, loginName: loginName.trim() })));
 
     if (res.wrappedMk && res.session && res.accountId && res.deviceId) {
-      const deviceSecret = (await this.secure.get('device-secret')) ?? fail('device-secret-missing');
+      if (device && res.deviceId !== device.deviceId) {
+        wipe(hit!.exportKey);
+        fail('backup-device-gone');
+      }
+      const deviceSecret = device ? device.deviceSecret : ((await this.secure.get('device-secret')) ?? fail('device-secret-missing'));
       const mk = await unwrapMk(fromB64url(res.wrappedMk), deviceSecret!, hit!.exportKey, res.accountId, authPk);
       wipe(hit!.exportKey);
-      await this.startSession(res.session, mk, res.accountId, res.deviceId);
-      return { kind: 'ok', session: { accountId: res.accountId, deviceId: res.deviceId, isAdmin: !!res.isAdmin } };
+      if (device) {
+        await this.secure.set('device-secret', device.deviceSecret);
+        await this.secure.set('device-auth-sk', device.authSk);
+        await this.secure.set('device-auth-pk', device.authPk);
+        await this.secure.set('device-id', utf8(device.deviceId));
+      }
+      await this.secure.set('login', utf8(JSON.stringify({ instanceUrl: this.api.base, loginName: loginName.trim() })));
+      return { kind: 'ok', session: res.session, mk, accountId: res.accountId, deviceId: res.deviceId, isAdmin: !!res.isAdmin };
     }
+    if (device) {
+      // The backup's dormant device is no longer active (a newer backup, or a removed device): nothing to restore.
+      wipe(hit!.exportKey);
+      if (res.session) {
+        this.api.token = res.session;
+        await this.api.logout().catch(() => undefined);
+        this.api.token = undefined;
+      }
+      return fail('backup-device-gone');
+    }
+    await this.secure.set('login', utf8(JSON.stringify({ instanceUrl: this.api.base, loginName: loginName.trim() })));
     if (res.session && res.pendingDeviceId && res.accountId) {
-      // The server says this device is not (or no longer) active. That could be a lie, so nothing is deleted here:
-      // the old local data is replaced only when the user completes a new device link (audit L1).
-      this.pendingLink = { token: res.session, accountId: res.accountId, pendingDeviceId: res.pendingDeviceId, exportKey: hit!.exportKey };
-      return { kind: 'link-required' };
+      return { kind: 'pending', session: res.session, accountId: res.accountId, pendingDeviceId: res.pendingDeviceId, exportKey: hit!.exportKey };
     }
+    wipe(hit!.exportKey);
     return fail('login-failed');
   }
 
@@ -1233,6 +1292,9 @@ class NaishoClient implements Naisho {
       for (const m of p.removed) {
         const id = this.memberIdentity(m);
         if (p.left.includes(m.index) || (id && committer && equal(id, committer))) continue;
+        // A device its own account no longer lists (a restored backup, 0.2.0 spec §5) may go by anyone's hand.
+        const cred = verifyCredential(m.credential, m.sigKey);
+        if (id && cred && !listed(this.deviceListOf(c, id), cred.deviceId, cred.deviceSigKey)) continue;
         if (!committer || !this.isAdmin(c, g, hex(committer))) ok = false;
       }
     }
@@ -1747,6 +1809,10 @@ class NaishoClient implements Naisho {
     if (!g.awaitingTrust && !g.compromised) {
       this.watch(c, g.route, { type: 'group', gid: hex(gid) });
       c.push.joined(hex(gid));
+      // Restored from a backup: the group's members learn the new SSK salt (over MLS only, spec §9).
+      if (c.device.announceSalt && g.kind !== 'self') {
+        await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'ssk-rekey', salt: ownSalt(c.account) }).catch(() => undefined);
+      }
     }
     this.emit({ type: 'chats-changed' });
   }
@@ -2031,7 +2097,59 @@ class NaishoClient implements Naisho {
       if (ct.myConfirmed && ct.theirConfirmed && ct.state === 'pending') await this.finishTrust(c, ct);
     } else if (r.msg.type === 'revoke' && !fromMe && ct.state !== 'revoked') {
       await this.revokeLocal(c, ct, false);
+    } else if (r.msg.type === 'rejoin' && !fromMe && ct.state === 'trusted') {
+      // A restored backup (0.2.0 spec §5): only a strictly newer list, signed with the contact's identity key.
+      const l = openDeviceList(r.msg.deviceList, ct.identityKey);
+      const cur = ct.deviceList ? cachedList(ct.deviceList, ct.identityKey) : null;
+      if (!l || (cur && l.version <= cur.version)) return;
+      ct.deviceList = r.msg.deviceList.slice();
+      await this.save(c);
+      for (const g of [...c.groups.values()]) {
+        if (g.kind === 'self' || !this.memberAccounts(c, g).has(ct.id)) continue;
+        await this.readmit(c, g, ct).catch(() => undefined);
+      }
     }
+  }
+
+  /**
+   * After a contact restored a backup (0.2.0 spec §5): the member with the lowest leaf among the other accounts
+   * relays the contact's new device list, removes the contact's devices that are no longer on it and adds the new
+   * ones. In a 1:1 chat it then sends this account's current SSK salt, which the backup may not know yet.
+   */
+  private async readmit(c: Ctx, g: GroupRec, ct: ContactRec): Promise<void> {
+    if (g.compromised || g.resyncing || g.awaitingTrust || !this.sendable(c, g)) return;
+    const isTheirs = (m: MemberInfo) => {
+      const id = this.memberIdentity(m);
+      return !!id && equal(id, ct.identityKey);
+    };
+    const helpers = (c.mls.members(g.groupId) as MemberInfo[]).filter((m) => !isTheirs(m)).map((m) => m.index);
+    if (!helpers.length || Math.min(...helpers) !== c.mls.ownIndex(g.groupId)) return;
+    await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'device-list', list: ct.deviceList! });
+    const stale = () =>
+      (c.mls.members(g.groupId) as MemberInfo[])
+        .filter((m) => {
+          if (!isTheirs(m)) return false;
+          const cred = verifyCredential(m.credential, m.sigKey);
+          return !cred || !listed(this.deviceListOf(c, ct.identityKey), cred.deviceId, cred.deviceSigKey);
+        })
+        .map((m) => m.index);
+    if (stale().length) await this.groupCommit(c, g, () => c.mls.removeMembers(g.groupId, Uint32Array.from(stale())) as CommitOut);
+    const present = new Set(
+      (c.mls.members(g.groupId) as MemberInfo[]).filter(isTheirs).map((m) => verifyCredential(m.credential, m.sigKey)?.deviceId),
+    );
+    const claimed = await this.claimFor(c, ct.poolId, ct.poolSecret, ct.identityKey);
+    const kps: Bytes[] = [];
+    const routes: Bytes[] = [];
+    claimed.kps.forEach((kp, i) => {
+      const info = c.mls.keyPackageInfo(kp) as MemberInfo;
+      if (present.has(verifyCredential(info.credential, info.sigKey)?.deviceId)) return;
+      kps.push(kp);
+      routes.push(claimed.routes[i]!);
+    });
+    if (!kps.length) return;
+    if (!(await this.groupCommit(c, g, () => c.mls.addMembers(g.groupId, kps) as CommitOut, routes))) return;
+    const salt = ownSalt(c.account);
+    if (g.kind === 'direct' && salt.length) await this.groupSend(c, g, { v: 1, id: newId(), at: Date.now(), type: 'ssk-rekey', salt });
   }
 
   private acceptContactListFor(_c: Ctx, ct: ContactRec, raw: Bytes): void {
@@ -2776,7 +2894,166 @@ class NaishoClient implements Naisho {
 
   async devices(): Promise<DeviceInfo[]> {
     const c = this.c;
-    return (await this.api.devices()).map((d) => ({ deviceId: d.deviceId, createdAt: d.createdAt, current: d.deviceId === c.deviceId, pending: d.pending }));
+    const server = await this.api.devices();
+    const backups = this.backupDevices(c, server);
+    return server.map((d) => ({
+      deviceId: d.deviceId,
+      createdAt: d.createdAt,
+      current: d.deviceId === c.deviceId,
+      pending: d.pending,
+      backup: backups.some((b) => b.deviceId === d.deviceId) || undefined,
+    }));
+  }
+
+  // ---- backup (0.2.0 spec §5) ----
+
+  /**
+   * A backup's dormant device is an active server device without an MLS key, so it is never on the signed device
+   * list: that is how every device of the account recognises it, with nothing to sync. Newest first.
+   */
+  private backupDevices<T extends { deviceId: string; pending: boolean; createdAt: number }>(c: Ctx, server: T[]): T[] {
+    const list = cachedList(c.account.deviceList, c.account.identity.pk);
+    const onList = new Set(list?.devices.map((d) => d.deviceId));
+    return server.filter((d) => !d.pending && d.deviceId !== c.deviceId && !onList.has(d.deviceId)).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  async backupInfo(): Promise<BackupInfo | null> {
+    const c = this.c;
+    const b = this.backupDevices(c, await this.api.devices())[0];
+    return b ? { deviceId: b.deviceId, createdAt: b.createdAt } : null;
+  }
+
+  async createBackup(password: string): Promise<NewBackup> {
+    const c = this.c;
+    const remembered = (await this.rememberedLogin()) ?? fail('no-login-name');
+    const { token, exportKey } = await this.reauth(password);
+    const before = this.backupDevices(c, await this.api.devices());
+    const s = na();
+    const auth = s.crypto_sign_keypair();
+    const deviceSecret = randomBytes(32);
+    let deviceId: string;
+    try {
+      // 1. The dormant device: a login as a new device gives a pending session, which stores the device's MK wrap;
+      //    this device approves it with the reauth token, exactly as for a linked device (spec §7).
+      const side = new Api(this.api.base, this.fetchFn);
+      const l = opaqueLogin(password);
+      const start = await side.loginStart(remembered!.loginName, l.startLoginRequests);
+      const hit = l.finish(start.loginResponses);
+      if (!hit || hit.slot !== 0) fail('wrong-password');
+      wipe(hit!.exportKey);
+      const res = await side.loginFinish({ loginId: start.loginId, slot: 0, finishLoginRequest: hit!.finishLoginRequest, devicePublicKey: auth.publicKey });
+      if (!res.session || !res.pendingDeviceId) fail('backup-failed');
+      side.token = res.session;
+      await side.putOwnWrap(await wrapMk(c.mk, deviceSecret, exportKey, c.accountId, auth.publicKey));
+      await this.api.approveDevice(res.pendingDeviceId!, token);
+      await side.logout().catch(() => undefined);
+      deviceId = res.pendingDeviceId!;
+    } finally {
+      wipe(exportKey);
+    }
+    // 2. The file: the state, sealed under MK, inside the dormant device's credentials, sealed under the code.
+    const salt = randomBytes(32);
+    const inner = await this.run(async () => {
+      const content: BackupContent = {
+        account: c.account,
+        contacts: [...c.contacts.values()].map((x) => ({ ...x, myConfirmed: undefined, theirConfirmed: undefined })),
+        chats: [...c.chats.entries()],
+        history: (await c.store.allMessages()) as MessageRecord[],
+      };
+      const plain = encode(content, { ignoreUndefined: true });
+      try {
+        return await sealInner(c.mk, salt, plain);
+      } finally {
+        plain.fill(0);
+      }
+    });
+    const code = newRecoveryCode();
+    const secrets: BackupSecrets = { instance: this.api.base, accountId: c.accountId, deviceId, authSk: auth.privateKey, authPk: auth.publicKey, deviceSecret, salt };
+    const file = await sealBackupFile(code.key, secrets, inner);
+    wipe(code.key);
+    wipe(auth.privateKey);
+    wipe(deviceSecret);
+    // 3. Only one backup works at a time: the previous one's device goes (its file stops working).
+    for (const b of before) await this.deleteWithReauth(b.deviceId, password).catch(() => undefined);
+    const createdAt = (await this.api.devices()).find((d) => d.deviceId === deviceId)?.createdAt ?? Date.now();
+    const day = new Date(createdAt).toISOString().slice(0, 10);
+    return {
+      file: new Blob([file as BlobPart], { type: 'application/octet-stream' }),
+      fileName: `naisho-backup-${day}.naisho`,
+      recoveryCode: code.text,
+      info: { deviceId, createdAt },
+    };
+  }
+
+  async deleteBackup(password: string): Promise<void> {
+    const c = this.c;
+    for (const b of this.backupDevices(c, await this.api.devices())) await this.deleteWithReauth(b.deviceId, password);
+  }
+
+  /** A fresh reauth token for each deletion: the server may treat them as single use (spec §4.5). */
+  private async deleteWithReauth(deviceId: string, password: string): Promise<void> {
+    const { token, exportKey } = await this.reauth(password);
+    wipe(exportKey);
+    await this.api.deleteDevice(deviceId, token);
+  }
+
+  async restoreBackup(file: Blob | Uint8Array, recoveryCode: string, loginName: string, password: string): Promise<LoginResult> {
+    await NaishoClient.init();
+    let code: Bytes;
+    try {
+      code = decodeRecoveryCode(recoveryCode);
+    } catch {
+      return fail('backup-wrong-code');
+    }
+    const bytes = file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer());
+    const { secrets, inner } = await openBackupFile(code, bytes).catch((e: Error) => fail(e.message === 'backup-wrong-code' ? 'backup-wrong-code' : 'backup-bad-file'));
+    wipe(code);
+    if (secrets.instance !== this.api.base) fail('backup-for-another-instance');
+    const a = await this.authenticate(loginName, password, secrets);
+    if (a.kind === 'fresh') return a;
+    if (a.kind !== 'ok' || a.accountId !== secrets.accountId) return fail('backup-device-gone');
+    let t: BackupContent;
+    try {
+      t = decode(await openInner(a.mk, secrets.salt, inner)) as BackupContent;
+      if (t.account?.accountId !== a.accountId || !Array.isArray(t.contacts) || !Array.isArray(t.chats) || !Array.isArray(t.history)) throw new Error();
+    } catch {
+      return fail('backup-bad-file');
+    }
+    const deviceId = a.deviceId;
+    const account = t.account;
+    // A new start for everything a lost device knew and that can change without the identity key: MLS client and
+    // groups, self group, signal route, SSK generation, and a device list naming only this device. The version jumps
+    // to the current time in seconds, so it beats any list the account published after the backup was made.
+    const mls = MlsClient.generate();
+    mls.setCredential(makeCredential(account.identity, deviceId, mls.signaturePublicKey()));
+    const selfGid = mls.createGroup();
+    account.selfGroupId = selfGid;
+    const prev = openDeviceList(account.deviceList, account.identity.pk);
+    account.deviceList = signDeviceList(account.identity, Math.max((prev?.version ?? 0) + 1, Math.floor(Date.now() / 1000)), [{ deviceId, sigKey: mls.signaturePublicKey() }]);
+    if (account.sskSalts.length >= 64) fail('backup-bad-file');
+    account.ssk = randomBytes(32);
+    account.sskKeys = [...account.sskKeys, account.ssk];
+    account.sskSalts = [...account.sskSalts, randomBytes(32)];
+    account.signalRoute = randomBytes(32);
+    account.signalKey = randomBytes(32);
+    const device: DeviceState = { welcomeRoute: randomBytes(32), welcomeCursor: 0, signalCursor: 0, announceSalt: true };
+    const selfGroup: GroupRec = { groupId: selfGid, kind: 'self', name: '', route: mls.exportSecret(selfGid, 'naisho/v1/route', selfGid, 32), cursor: 0 };
+    // Trusted contacts get the new SSK wrap at the session start; pending trust exchanges cannot be finished.
+    const contacts = t.contacts.filter((x) => x.state !== 'pending').map((x) => (x.state === 'trusted' ? { ...x, wrapPending: true } : x));
+    await Store.destroy(this.dbName);
+    await this.startSession(a.session, a.mk, a.accountId, deviceId, { account, device, mls, groups: [selfGroup], contacts, chats: t.chats, history: t.history });
+    const c = this.c;
+    // Every other device of the account goes: the lost phone first of all.
+    for (const d of await this.api.devices()) if (d.deviceId !== deviceId) await this.deleteWithReauth(d.deviceId, password).catch(() => undefined);
+    // The contacts' apps put this device into the chats they share with it.
+    await this.run(async () => {
+      for (const ct of c.contacts.values()) {
+        if (ct.state !== 'trusted') continue;
+        const keys = await this.trustKeysOf(c, ct);
+        await this.publish(c, keys.route, 'signal', sealTrustMessage(keys, account.identity, { type: 'rejoin', deviceList: account.deviceList })).catch(() => undefined);
+      }
+    });
+    return { kind: 'ok', session: { accountId: a.accountId, deviceId, isAdmin: a.isAdmin } };
   }
 
   async removeDevice(deviceId: string, password: string): Promise<void> {

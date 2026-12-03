@@ -95,6 +95,22 @@ export interface DeviceInfo {
   createdAt: number;
   current: boolean;
   pending: boolean;
+  /** The dormant device of the current backup (0.2.0 spec §5): it only ever logs in when a backup is restored. */
+  backup?: boolean;
+}
+
+/** The current backup (0.2.0 spec §5), as this account's devices know it. */
+export interface BackupInfo {
+  createdAt: number;
+  deviceId: string;
+}
+
+/** A freshly made backup: the file to keep somewhere safe, and the recovery code, shown once, to write down. */
+export interface NewBackup {
+  file: Blob;
+  fileName: string;
+  recoveryCode: string;
+  info: BackupInfo;
 }
 
 /** A push subscription: Web Push (the PWA) or UnifiedPush (the Android app). */
@@ -284,6 +300,19 @@ export interface Naisho {
   devices(): Promise<DeviceInfo[]>;
   /** Sensitive calls take the current password (server re-authentication, spec §4.4); the duress password wipes. */
   removeDevice(deviceId: string, password: string): Promise<void>;
+  /**
+   * Encrypted backup (0.2.0 spec §5): keys, contacts, chats and history, sealed under a new recovery code and the
+   * master key. Replaces the previous backup (its file stops working). Needs the password.
+   */
+  createBackup(password: string): Promise<NewBackup>;
+  backupInfo(): Promise<BackupInfo | null>;
+  /** Makes the current backup file useless (its dormant device is removed on the server). */
+  deleteBackup(password: string): Promise<void>;
+  /**
+   * Restores a backup on this device (0.2.0 spec §5): every other device of the account is removed, and the chats
+   * come back as the contacts' apps add this device again. The duress password works here as at the login.
+   */
+  restoreBackup(file: Blob | Uint8Array, recoveryCode: string, loginName: string, password: string): Promise<LoginResult>;
   changePassword(oldPassword: string, newPassword: string): Promise<void>;
   hasDuressPassword(): Promise<boolean>;
   setDuressPassword(currentPassword: string, duressPassword: string): Promise<void>;
