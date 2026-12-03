@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ChatMessage, ChatSummary, Contact } from '@naisho/crypto/facade';
 import { useNaisho } from '../core/app';
 import { cleanName } from '../core/text';
+import { copyText } from '../platform/native';
 import { prepareAvatar } from '../media/image';
 import { ConfirmDialog, Dialog } from './Dialog';
 import { Button, ErrorLine, Field, PRIVATE_INPUT } from './ui';
@@ -135,6 +136,10 @@ export function MessageActions({
       )}
       <ul className="mt-3 flex flex-col">
         {canAct && <Action label="Reply" onClick={onReply} />}
+        {canAct && message.text && (
+          // Touch screens: a long press opens this sheet instead of the text selection, so copying lives here.
+          <Action label="Copy text" onClick={() => void copyText(message.text!).finally(onClose)} />
+        )}
         {canAct && own && message.text !== undefined && <Action label="Edit" onClick={onEdit} />}
         {canAct && own && <Action label="Delete for everyone" danger onClick={() => setConfirm('everyone')} />}
         <Action label="Delete on this device" danger onClick={() => setConfirm('me')} />

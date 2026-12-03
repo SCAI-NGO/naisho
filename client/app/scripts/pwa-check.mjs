@@ -73,7 +73,7 @@ try {
     const c = await caches.open(names.find((n) => n.startsWith('naisho-')));
     return { names, count: (await c.keys()).length };
   });
-  const precacheCount = readdirSync(dist, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !(e.parentPath === dist && e.name === 'sw.js')).length;
+  const precacheCount = readdirSync(dist, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !(e.parentPath === dist && e.name === 'sw.js') && !e.name.startsWith('splash-')).length; // launch images: iOS only, not precached
   check(cached.names.length === 1 && cached.count === precacheCount && precacheCount > 10, `service worker installed and precached ${cached.count}/${precacheCount} files`);
 
   // 2. Offline: the app shell still loads, from the cache alone.

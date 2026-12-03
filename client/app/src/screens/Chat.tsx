@@ -310,7 +310,7 @@ function MessageBubble({
   return (
     <li className={`group flex items-center gap-1 ${self ? 'justify-end' : 'justify-start'}`} id={`m-${m.id}`}>
       {self && <ActionsButton onClick={onActions} />}
-      <div className={`bubble max-w-[86%] px-3.5 py-2.5 ${self ? 'bubble-self' : 'bubble-other'} ${m.mentions?.includes('self') ? 'ring-1 ring-flesh/70' : ''}`} {...press}>
+      <div className={`bubble max-w-[86%] px-3.5 py-2.5 [-webkit-touch-callout:none] [@media(pointer:coarse)]:select-none ${self ? 'bubble-self' : 'bubble-other'} ${m.mentions?.includes('self') ? 'ring-1 ring-flesh/70' : ''}`} {...press}>
         {senderName && <div className="mb-1 text-xs font-semibold text-flesh">{senderName}</div>}
         {m.deleted ? (
           <p className="text-sm italic text-bone-faint">Deleted message</p>

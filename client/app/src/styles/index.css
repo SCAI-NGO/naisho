@@ -24,6 +24,20 @@
 :root {
   color-scheme: dark;
   -webkit-tap-highlight-color: transparent;
+  /* No rubber band past the edges and no pull-to-refresh: an installed app does not reload itself by a swipe. */
+  overscroll-behavior: none;
+  /* iOS enlarges text on rotation unless told not to. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* iOS Safari zooms into any field whose text is smaller than 16px when it gets focus, and stays zoomed. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: max(16px, 1em) !important;
+  }
 }
 
 html,

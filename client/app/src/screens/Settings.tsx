@@ -13,6 +13,7 @@ import { Markdown } from '../markdown/Markdown';
 import { NotificationsSettings } from '../components/NotificationsSettings';
 import { PrivacySettings } from '../components/PrivacySettings';
 import { BackupSettings } from '../components/BackupSettings';
+import { InstallSettings } from '../components/InstallSettings';
 import { MIN_PASSWORD } from './Onboarding';
 import pkg from '../../package.json';
 
@@ -24,6 +25,7 @@ export function Settings() {
     <>
       <TopBar title="Settings" />
       <div className="mx-auto flex max-w-xl flex-col gap-4 p-4">
+        <InstallSettings />
         <Profile />
         <Devices key={devicesRev} />
         <BackupSettings onChange={() => setDevicesRev((r) => r + 1)} />
