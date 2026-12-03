@@ -102,6 +102,34 @@ export async function prepareImage(file: Blob, codec: ImageCodec = browserCodec)
   }
 }
 
+/** A group avatar (0.2.0 spec §3): a centre square, 256 px, re-encoded (no metadata), at most 48 KiB. */
+export const AVATAR_EDGE = 256;
+export const MAX_AVATAR_BYTES = 48 * 1024;
+
+export async function prepareAvatar(file: Blob, codec: ImageCodec = browserCodec): Promise<Blob> {
+  const decoded = await codec.decode(file);
+  try {
+    const side = Math.min(decoded.width, decoded.height);
+    // The centre square first (on a canvas of its own), then the codec scales and re-encodes it.
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = AVATAR_EDGE;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('no canvas');
+    ctx.drawImage(decoded.source, (decoded.width - side) / 2, (decoded.height - side) / 2, side, side, 0, 0, AVATAR_EDGE, AVATAR_EDGE);
+    try {
+      for (const quality of [0.82, 0.7, 0.55, 0.4]) {
+        const out = await codec.encode(canvas, AVATAR_EDGE, AVATAR_EDGE, quality).then(clean);
+        if (out.size <= MAX_AVATAR_BYTES) return out;
+      }
+      throw new Error('avatar too large');
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
+  } finally {
+    decoded.close();
+  }
+}
+
 const IMAGE_EXTENSION = /\.(jpe?g|jfif|png|apng|gif|webp|bmp|dib|heic|heics|heif|heifs|hif|avif|avifs|tiff?|dng|cr2|cr3|nef|nrw|arw|orf|rw2|raf|srw|pef|raw|svgz?|ico|jxl|jp2)$/i;
 const FTYP_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'mif2', 'avif', 'avis', 'crx ']);
 

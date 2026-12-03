@@ -17,6 +17,20 @@ import { CameraCapture } from '../components/Camera';
 import { shortTimer, timerLine, TimerIcon, TimerPicker, formatTimer } from '../components/Disappearing';
 import { RecorderPanel, WavePlayer } from '../components/Voice';
 import { browserEnv, type RecorderState, VoiceRecorder } from '../media/voice';
+import {
+  GroupAvatar,
+  GroupInfo,
+  MentionPicker,
+  MessageActions,
+  Quote,
+  Reactions,
+  TypingLine,
+  groupLine,
+  mentionQuery,
+  mentionsIn,
+  name,
+  useLongPress,
+} from '../components/Messaging';
 
 const MAX_TEXT_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
@@ -31,6 +45,8 @@ function useMessages(chatId: string) {
       if (e.type === 'message' && e.message.chatId === chatId) {
         setMessages((ms) => (ms && !ms.some((m) => m.id === e.message.id) ? [...ms, e.message] : ms));
         void naisho.markRead(chatId);
+      } else if (e.type === 'message-updated' && e.message.chatId === chatId) {
+        setMessages((ms) => ms?.map((m) => (m.id === e.message.id ? e.message : m)) ?? ms);
       } else if (e.type === 'message-state' && e.chatId === chatId) {
         setMessages((ms) => ms?.map((m) => (m.id === e.messageId ? { ...m, state: e.state } : m)) ?? ms);
       } else if (e.type === 'messages-removed' && e.chatId === chatId) {
@@ -48,6 +64,29 @@ function useMessages(chatId: string) {
   return messages;
 }
 
+/** Who is typing in this chat now (only while typing indicators are on, 0.2.0 spec §2). */
+function useTyping(chatId: string): string[] {
+  const naisho = useNaisho();
+  const [until, setUntil] = useState<Map<string, number>>(new Map());
+  const [, tick] = useState(0);
+  useEffect(() => {
+    setUntil(new Map());
+    return naisho.on((e) => {
+      if (e.type === 'typing' && e.chatId === chatId) setUntil((m) => new Map(m).set(e.senderId, e.until));
+      // A message from someone ends their typing.
+      if (e.type === 'message' && e.message.chatId === chatId) setUntil((m) => (m.has(e.message.senderId) ? new Map([...m].filter(([k]) => k !== e.message.senderId)) : m));
+    });
+  }, [naisho, chatId]);
+  const now = Date.now();
+  const active = [...until].filter(([, t]) => t > now).map(([id]) => id);
+  useEffect(() => {
+    if (!active.length) return;
+    const t = setTimeout(() => tick((x) => x + 1), 1000);
+    return () => clearTimeout(t);
+  });
+  return active;
+}
+
 export function Chat() {
   const { id = '' } = useParams();
   const chatId = decodeURIComponent(id);
@@ -61,6 +100,11 @@ export function Chat() {
   const [adding, setAdding] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [timer, setTimer] = useState(false);
+  const [info, setInfo] = useState(false);
+  const [acting, setActing] = useState<ChatMessage | null>(null);
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [editing, setEditing] = useState<ChatMessage | null>(null);
+  const typing = useTyping(chatId);
   const bottom = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -68,6 +112,7 @@ export function Chat() {
   }, [messages?.length]);
 
   const names = useMemo(() => contactLabels(contacts ?? []), [contacts]);
+  const react = (m: ChatMessage, emoji: string) => void naisho.react(chatId, m.id, emoji).catch(() => toast('The reaction was not sent.', 'alert'));
 
   if (chats && !chat) {
     return (
@@ -81,7 +126,18 @@ export function Chat() {
   return (
     <div className="flex h-dvh flex-col">
       <TopBar
-        title={chat ? cleanName(chat.title) : ''}
+        title={
+          chat?.kind === 'group' ? (
+            <button type="button" className="flex min-w-0 items-center gap-2 text-left" onClick={() => setInfo(true)} aria-label={`Group details: ${cleanName(chat.title)}`}>
+              <GroupAvatar chat={chat} className="h-8 w-8" />
+              <span className="truncate">{cleanName(chat.title)}</span>
+            </button>
+          ) : chat ? (
+            cleanName(chat.title)
+          ) : (
+            ''
+          )
+        }
         back="/"
         right={
           chat && (
@@ -112,8 +168,8 @@ export function Chat() {
       />
       {chat?.compromised && (
         <div role="alert" className="border-b border-signal/60 bg-signal/10 px-4 py-3 text-sm leading-relaxed text-bone">
-          <strong className="font-semibold text-signal">Someone you have not trusted was added to this group.</strong> Sending is switched off. Anything you
-          write here could be read by them.
+          <strong className="font-semibold text-signal">This conversation broke its rules.</strong> Someone you have not trusted was added, or someone
+          who is no admin removed a member. Sending is switched off: anything you write here could be read by people you did not choose.
         </div>
       )}
       <div className="flex-1 overflow-y-auto px-3 py-4">
@@ -121,15 +177,65 @@ export function Chat() {
         <ol className="flex flex-col gap-2.5">
           {messages?.map((m) =>
             m.system ? (
-              <SystemLine key={m.id} text={timerLine(m.system.by === 'self' ? 'You' : (names.get(m.system.by) ?? 'Someone'), m.system.seconds)} />
+              <SystemLine
+                key={m.id}
+                timer={m.system.kind === 'timer'}
+                text={m.system.kind === 'timer' ? timerLine(name(m.system.by, names), m.system.seconds) : groupLine(m.system, names)}
+              />
             ) : (
-              <MessageBubble key={m.id} message={m} senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null} />
+              <MessageBubble
+                key={m.id}
+                message={m}
+                names={names}
+                senderName={chat?.kind === 'group' && m.senderId !== 'self' ? (names.get(m.senderId) ?? 'Someone') : null}
+                onActions={() => setActing(m)}
+                onReact={(e) => react(m, e)}
+              />
             ),
           )}
         </ol>
         <div ref={bottom} />
       </div>
-      {chat && <Composer chat={chat} onError={(t) => toast(t, 'alert')} />}
+      <TypingLine ids={typing} names={names} />
+      {chat && (
+        <Composer
+          chat={chat}
+          names={names}
+          replyTo={replyTo}
+          editing={editing}
+          onDone={() => {
+            setReplyTo(null);
+            setEditing(null);
+          }}
+          onError={(t) => toast(t, 'alert')}
+        />
+      )}
+      {acting && (
+        <MessageActions
+          message={acting}
+          onClose={() => setActing(null)}
+          onReply={() => {
+            setEditing(null);
+            setReplyTo(acting);
+            setActing(null);
+          }}
+          onEdit={() => {
+            setReplyTo(null);
+            setEditing(acting);
+            setActing(null);
+          }}
+          onReact={(e) => {
+            react(acting, e);
+            setActing(null);
+          }}
+          onDelete={(forMe) => {
+            const m = acting;
+            setActing(null);
+            void naisho.deleteMessage(chatId, m.id, forMe).catch(() => toast('The message was not deleted.', 'alert'));
+          }}
+        />
+      )}
+      {info && chat && contacts && <GroupInfo chat={chat} contacts={contacts} names={names} onClose={() => setInfo(false)} />}
       {adding && chat && contacts && (
         <AddMember
           chat={chat}
@@ -160,11 +266,11 @@ export function Chat() {
   );
 }
 
-function SystemLine({ text }: { text: string }) {
+function SystemLine({ text, timer }: { text: string; timer: boolean }) {
   return (
     <li className="flex justify-center">
-      <p className="flex items-center gap-1.5 rounded-full border border-sinew px-3 py-1 text-xs text-bone-faint">
-        <TimerIcon className="h-3.5 w-3.5" />
+      <p className="flex items-center gap-1.5 rounded-full border border-sinew px-3 py-1 text-center text-xs text-bone-faint">
+        {timer && <TimerIcon className="h-3.5 w-3.5" />}
         {text}
       </p>
     </li>
@@ -172,35 +278,54 @@ function SystemLine({ text }: { text: string }) {
 }
 
 function StateMark({ state }: { state: ChatMessage['state'] }) {
-  const label = { sending: 'Sending', sent: 'Sent', delivered: 'Delivered', failed: 'Not sent' }[state];
+  const label = { sending: 'Sending', sent: 'Sent', delivered: 'Delivered', read: 'Read', failed: 'Not sent' }[state];
   if (state === 'failed') return <span className="text-xs text-signal">{label}</span>;
   return (
-    <span className="inline-flex items-center gap-1 text-[0.7rem] text-bone-faint" title={label}>
+    <span className={`inline-flex items-center gap-1 text-[0.7rem] ${state === 'read' ? 'text-verdigris-bright' : 'text-bone-faint'}`} title={label}>
       <svg viewBox="0 0 20 12" className="h-3 w-5" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
         {state === 'sending' && <circle cx="10" cy="6" r="4" strokeDasharray="2 2" />}
         {state !== 'sending' && <path d="M2 6.5 L5.5 10 L12 2" />}
-        {state === 'delivered' && <path d="M8 6.5 L11.5 10 L18 2" />}
+        {(state === 'delivered' || state === 'read') && <path d="M8 6.5 L11.5 10 L18 2" />}
       </svg>
       <span className="sr-only">{label}</span>
     </span>
   );
 }
 
-function MessageBubble({ message: m, senderName }: { message: ChatMessage; senderName: string | null }) {
+function MessageBubble({
+  message: m,
+  senderName,
+  names,
+  onActions,
+  onReact,
+}: {
+  message: ChatMessage;
+  senderName: string | null;
+  names: Map<string, string>;
+  onActions: () => void;
+  onReact: (emoji: string) => void;
+}) {
   const self = m.senderId === 'self';
+  const press = useLongPress(onActions);
   return (
-    <li className={`flex ${self ? 'justify-end' : 'justify-start'}`}>
-      <div className={`bubble max-w-[86%] px-3.5 py-2.5 ${self ? 'bubble-self' : 'bubble-other'}`}>
+    <li className={`group flex items-center gap-1 ${self ? 'justify-end' : 'justify-start'}`} id={`m-${m.id}`}>
+      {self && <ActionsButton onClick={onActions} />}
+      <div className={`bubble max-w-[86%] px-3.5 py-2.5 ${self ? 'bubble-self' : 'bubble-other'} ${m.mentions?.includes('self') ? 'ring-1 ring-flesh/70' : ''}`} {...press}>
         {senderName && <div className="mb-1 text-xs font-semibold text-flesh">{senderName}</div>}
-        {m.unreadable ? (
+        {m.deleted ? (
+          <p className="text-sm italic text-bone-faint">Deleted message</p>
+        ) : m.unreadable ? (
           <p className="text-sm italic text-bone-faint">This message is no longer readable.</p>
         ) : (
           <>
+            {m.replyTo && <Quote replyTo={m.replyTo} names={names} onClick={() => document.getElementById(`m-${m.replyTo!.id}`)?.scrollIntoView?.({ block: 'center' })} />}
             {m.attachment && (m.attachment.voice ? <VoiceMessage message={m} /> : <AttachmentView message={m} />)}
             {m.text && <Markdown text={m.text} />}
           </>
         )}
+        <Reactions message={m} names={names} onToggle={onReact} />
         <div className="mt-1 flex items-center justify-end gap-2 text-[0.7rem] text-bone-faint">
+          {m.editedAt !== undefined && !m.deleted && <span>edited</span>}
           {m.expiresAt !== undefined && (
             <span title="Disappears" className="inline-flex">
               <TimerIcon className="h-3 w-3" />
@@ -211,7 +336,26 @@ function MessageBubble({ message: m, senderName }: { message: ChatMessage; sende
           {self && <StateMark state={m.state} />}
         </div>
       </div>
+      {!self && <ActionsButton onClick={onActions} />}
     </li>
+  );
+}
+
+/** Always reachable by keyboard and screen readers; shown on hover for the mouse; touch uses press and hold. */
+function ActionsButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="Message actions"
+      className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-bone-faint opacity-0 focus:opacity-100 group-hover:opacity-100 hover:text-bone [@media(hover:none)]:sr-only"
+    >
+      <svg viewBox="0 0 24 24" className="h-4 w-4" fill="currentColor" aria-hidden="true">
+        <circle cx="5" cy="12" r="1.8" />
+        <circle cx="12" cy="12" r="1.8" />
+        <circle cx="19" cy="12" r="1.8" />
+      </svg>
+    </button>
   );
 }
 
@@ -326,9 +470,47 @@ function AttachmentView({ message }: { message: ChatMessage }) {
   );
 }
 
-function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string) => void }) {
+function Composer({
+  chat,
+  names,
+  replyTo,
+  editing,
+  onDone,
+  onError,
+}: {
+  chat: ChatSummary;
+  names: Map<string, string>;
+  replyTo: ChatMessage | null;
+  editing: ChatMessage | null;
+  onDone: () => void;
+  onError: (text: string) => void;
+}) {
   const naisho = useNaisho();
   const [text, setText] = useState('');
+  const [cursor, setCursor] = useState(0);
+  const mentionPicks = useRef(new Map<string, string>());
+  const input = useRef<HTMLTextAreaElement>(null);
+  const draft = useRef('');
+  useEffect(() => {
+    if (editing) {
+      draft.current = text;
+      setText(editing.text ?? '');
+      mentionPicks.current = new Map((editing.mentions ?? []).filter((id) => id !== 'self').map((id) => [id, names.get(id) ?? '']));
+    }
+    if (editing || replyTo) input.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, replyTo]);
+  const mention = chat.kind === 'group' ? mentionQuery(text, cursor) : null;
+  const pickMention = (id: string) => {
+    if (!mention) return;
+    const label = names.get(id) ?? '';
+    mentionPicks.current.set(id, label);
+    const next = `${text.slice(0, mention.start)}@${label} ${text.slice(cursor)}`;
+    setText(next);
+    const at = mention.start + label.length + 2;
+    setCursor(at);
+    requestAnimationFrame(() => input.current?.setSelectionRange(at, at));
+  };
   const [sending, setSending] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [pendingDoc, setPendingDoc] = useState<File | null>(null);
@@ -366,11 +548,15 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
     const t = text.trim();
     if (!t || bytes > MAX_TEXT_BYTES || disabled) return;
     setSending(true);
+    const mentions = mentionsIn(t, mentionPicks.current);
     try {
-      await naisho.sendText(chat.id, t);
-      setText('');
+      if (editing) await naisho.editMessage(chat.id, editing.id, t, mentions);
+      else await naisho.sendText(chat.id, t, { replyTo: replyTo?.id, mentions: mentions.length ? mentions : undefined });
+      setText(editing ? draft.current : '');
+      mentionPicks.current = new Map();
+      onDone();
     } catch {
-      onError('The message was not sent.');
+      onError(editing ? 'The message was not changed.' : 'The message was not sent.');
     } finally {
       setSending(false);
     }
@@ -418,6 +604,26 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
     <div className="border-t border-sinew bg-oil-2 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
       {progress !== null && <progress className="mb-2 h-1 w-full accent-verdigris" value={progress} max={1} aria-label="Uploading" />}
       {bytes > MAX_TEXT_BYTES * 0.9 && <p className="mb-1 text-xs text-flesh">{`${Math.round(bytes / 1024)} of 64 KiB`}</p>}
+      {(replyTo || editing) && (
+        <div className="mb-2 flex items-center gap-2 rounded-md border-l-2 border-verdigris bg-oil-3 px-2 py-1.5">
+          <span className="min-w-0 flex-1">
+            <span className="block text-xs font-semibold text-verdigris-bright">{editing ? 'Editing your message' : `Replying to ${name(replyTo!.senderId, names)}`}</span>
+            <span className="block truncate text-xs text-bone-dim">{(editing ?? replyTo)!.text ?? (editing ?? replyTo)!.attachment?.name ?? ''}</span>
+          </span>
+          <button
+            type="button"
+            aria-label={editing ? 'Cancel editing' : 'Cancel reply'}
+            className="grid h-8 w-8 place-items-center text-bone-dim hover:text-bone"
+            onClick={() => {
+              if (editing) setText(draft.current);
+              onDone();
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {mention && <MentionPicker members={chat.memberIds} names={names} query={mention.query} onPick={pickMention} />}
       {voice.kind !== 'idle' ? (
         <RecorderPanel
           state={voice}
@@ -439,13 +645,19 @@ function Composer({ chat, onError }: { chat: ChatSummary; onError: (text: string
           value={text}
           disabled={disabled}
           placeholder={disabled ? 'Sending is switched off' : 'Message'}
-          onChange={(e) => setText(e.target.value)}
+          ref={input}
+          onChange={(e) => {
+            setText(e.target.value);
+            setCursor(e.target.selectionStart ?? e.target.value.length);
+            if (e.target.value) naisho.typing(chat.id);
+          }}
+          onSelect={(e) => setCursor(e.currentTarget.selectionStart ?? 0)}
           {...PRIVATE_INPUT}
           className="max-h-40 min-h-11 flex-1 resize-none rounded-md border border-sinew bg-oil-3 px-3 py-2.5 text-[0.95rem] text-bone placeholder:text-bone-faint focus:border-verdigris focus:outline-none"
           style={{ fieldSizing: 'content' } as React.CSSProperties}
         />
-        {text.trim() ? (
-          <IconButton label="Send" onClick={send} disabled={disabled || sending || bytes > MAX_TEXT_BYTES} primary d="M4 12l16-8-6 16-2.5-6.5z" />
+        {text.trim() || editing ? (
+          <IconButton label={editing ? 'Save' : 'Send'} onClick={send} disabled={disabled || sending || bytes > MAX_TEXT_BYTES} primary d="M4 12l16-8-6 16-2.5-6.5z" />
         ) : (
           <IconButton label="Record voice message" onClick={record} disabled={disabled} d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z M5 11a7 7 0 0 0 14 0 M12 18v3" />
         )}

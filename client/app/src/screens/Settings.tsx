@@ -11,6 +11,7 @@ import { errorCode, WRONG_PASSWORD } from '../core/errors';
 import { Button, ErrorLine, Field, formatBytes, Section, TopBar } from '../components/ui';
 import { Markdown } from '../markdown/Markdown';
 import { NotificationsSettings } from '../components/NotificationsSettings';
+import { PrivacySettings } from '../components/PrivacySettings';
 import { MIN_PASSWORD } from './Onboarding';
 import pkg from '../../package.json';
 
@@ -37,6 +38,7 @@ export function Settings() {
             )}
           </div>
         </Section>
+        <PrivacySettings />
         <NotificationsSettings />
         <Storage />
         {session.isAdmin && (

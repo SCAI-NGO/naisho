@@ -5,9 +5,10 @@ import { useLive } from '../core/useLive';
 import { cleanName } from '../core/text';
 import { EmptyState, Rivet } from '../components/Ornaments';
 import { formatTime, TopBar } from '../components/ui';
+import { GroupAvatar } from '../components/Messaging';
 
 export function ChatList() {
-  const { data: chats } = useLive((n) => n.chats(), ['chats-changed', 'message']);
+  const { data: chats } = useLive((n) => n.chats(), ['chats-changed', 'message', 'message-updated']);
   return (
     <>
       <TopBar
@@ -27,9 +28,13 @@ export function ChatList() {
         {chats?.map((c) => (
           <li key={c.id}>
             <Link to={`/chat/${encodeURIComponent(c.id)}`} className="flex items-center gap-3 px-4 py-3.5 hover:bg-oil-2">
-              <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full border border-sinew bg-oil-2 font-display text-bone-dim">
-                {c.kind === 'group' ? <GroupGlyph /> : cleanName(c.title).slice(0, 1).toUpperCase()}
-              </span>
+              {c.avatarId ? (
+                <GroupAvatar chat={c} />
+              ) : (
+                <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full border border-sinew bg-oil-2 font-display text-bone-dim">
+                  {c.kind === 'group' ? <GroupGlyph /> : cleanName(c.title).slice(0, 1).toUpperCase()}
+                </span>
+              )}
               <span className="min-w-0 flex-1">
                 <span className="flex items-baseline gap-2">
                   <span className="truncate font-medium text-bone">{cleanName(c.title)}</span>
@@ -40,8 +45,13 @@ export function ChatList() {
                   <span className="truncate text-sm text-bone-dim">
                     {c.lastMessage ? (c.lastMessage.fromSelf ? 'You: ' : '') + c.lastMessage.preview : 'No messages yet'}
                   </span>
+                  {c.mentioned && (
+                    <span className="ml-auto grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-flesh px-1 text-xs font-semibold text-oil" aria-label="You were mentioned">
+                      @
+                    </span>
+                  )}
                   {c.unread > 0 && (
-                    <span className="ml-auto grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-verdigris px-1.5 text-xs font-semibold text-oil" aria-label={`${c.unread} unread`}>
+                    <span className={`${c.mentioned ? '' : 'ml-auto '}grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-verdigris px-1.5 text-xs font-semibold text-oil`} aria-label={`${c.unread} unread`}>
                       {c.unread}
                     </span>
                   )}
