@@ -18,7 +18,7 @@
     "cap:sync": "cap sync android"
   },
   "dependencies": {
-    "@aparajita/capacitor-secure-storage": "^7.1.6",
+    "@aparajita/capacitor-secure-storage": "^8.0.1",
     "@capacitor/android": "^7.6.11",
     "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.6.11",
