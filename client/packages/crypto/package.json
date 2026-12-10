@@ -22,7 +22,7 @@
   "devDependencies": {
     "@types/libsodium-wrappers-sumo": "0.8.2",
     "@types/node": "^22.20.7",
-    "fake-indexeddb": "6.2.8",
+    "fake-indexeddb": "6.2.9",
     "mongodb": "7.9.0",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
