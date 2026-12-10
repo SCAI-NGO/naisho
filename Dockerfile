@@ -5,7 +5,7 @@
 # image it is and is what Dependabot follows.
 
 # rust:1.97-slim-bookworm
-FROM rust:1.97-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS opaque
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS opaque
 WORKDIR /src
 COPY crypto/naisho-opaque crypto/naisho-opaque
 # Locked: exactly the crates in Cargo.lock, or the build fails.
