@@ -19,7 +19,7 @@
   },
   "dependencies": {
     "@aparajita/capacitor-secure-storage": "^7.1.6",
-    "@capacitor/android": "^7.6.11",
+    "@capacitor/android": "^9.1.0",
     "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.6.11",
     "@capacitor/filesystem": "^7.1.9",
