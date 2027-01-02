@@ -22,7 +22,7 @@ RUN dotnet restore server/src/Naisho.Server --locked-mode && \
     dotnet publish server/src/Naisho.Server -c Release -o /app --no-restore -p:Version="$VERSION" -p:SourceRevisionId="$GIT_SHA"
 
 # mcr.microsoft.com/dotnet/aspnet:10.0
-FROM mcr.microsoft.com/dotnet/aspnet:10.0@sha256:1a48394b6f29d3a32c79d9edecd4abda0ecbe8776d567dbfc4590ed6979c740c
+FROM mcr.microsoft.com/dotnet/aspnet:11.0@sha256:529e320c926237e4e65460db697c580d8f83c0c573bb340e6846a7e8d46cb8bf
 ARG VERSION=0.0.0-dev
 ARG GIT_SHA=""
 ARG BUILT_AT=""
